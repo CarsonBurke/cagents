@@ -42,9 +42,9 @@ const OUTDATED_FOR: Duration = Duration::from_secs(10 * 60);
 fn outdated(device: Option<&str>) -> String {
     match device {
         Some(device) => format!(
-            "{device} has an older cagents that can't show its pull requests here. Update {device}, then refresh the project."
+            "{device} has an older cagents that can't show its pull requests here. Update {device} to see them."
         ),
-        None => "This device has an older cagents that can't show its pull requests here. Update it, then refresh the project.".into(),
+        None => "This device has an older cagents that can't show its pull requests here. Update it to see them.".into(),
     }
 }
 

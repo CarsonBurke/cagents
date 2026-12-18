@@ -1374,7 +1374,7 @@ pub enum GitHubError {
     #[error(transparent)]
     Process(#[from] ProcessFailure),
     #[error(
-        "GitHub CLI cannot report active accounts as JSON. Upgrade gh from https://cli.github.com, then refresh"
+        "GitHub CLI cannot report active accounts as JSON. Upgrade gh from https://cli.github.com."
     )]
     UnsupportedAuthStatus { failure: Box<ProcessFailure> },
     #[error("GitHub authentication is required for {host}")]
@@ -1479,13 +1479,23 @@ impl GitHubAvailability {
 
     pub fn guidance(&self) -> String {
         match self {
-            Self::MissingCli => "GitHub CLI was not found on PATH. Install it from https://cli.github.com, then refresh.".into(),
-            Self::UnsupportedCli => "This GitHub CLI does not support gh auth status --json hosts. Upgrade gh from https://cli.github.com, then refresh.".into(),
-            Self::Unauthenticated => "GitHub CLI is not signed in. Run gh auth login in a terminal, then refresh.".into(),
-            Self::NotAssociated => "This repository has no supported GitHub remote. Add a GitHub remote, then refresh.".into(),
+            Self::MissingCli => {
+                "GitHub CLI was not found on PATH. Install it from https://cli.github.com.".into()
+            }
+            Self::UnsupportedCli => {
+                "This GitHub CLI does not support gh auth status --json hosts. Upgrade gh from https://cli.github.com.".into()
+            }
+            Self::Unauthenticated => {
+                "GitHub CLI is not signed in. Run gh auth login in a terminal.".into()
+            }
+            Self::NotAssociated => {
+                "This repository has no supported GitHub remote. Add a GitHub remote to browse pull requests.".into()
+            }
             Self::Loading { .. } => "Connecting to GitHub…".into(),
             Self::RateLimited { limit } => limit.to_string(),
-            Self::Failed { detail } => format!("Could not connect to GitHub: {detail}. Check your connection and refresh to retry."),
+            Self::Failed { detail } => {
+                format!("Could not connect to GitHub: {detail}. Check your connection and try again.")
+            }
             Self::Ready { .. } => self.label().into(),
         }
     }
@@ -1499,9 +1509,9 @@ impl GitHubAvailability {
 
     pub fn label(&self) -> &'static str {
         match self {
-            Self::MissingCli => "Install GitHub CLI from cli.github.com, then refresh.",
-            Self::UnsupportedCli => "Upgrade GitHub CLI from cli.github.com, then refresh.",
-            Self::Unauthenticated => "Sign in with gh auth login, then refresh.",
+            Self::MissingCli => "Install GitHub CLI from cli.github.com.",
+            Self::UnsupportedCli => "Upgrade GitHub CLI from cli.github.com.",
+            Self::Unauthenticated => "Sign in with gh auth login.",
             Self::NotAssociated => "Add a GitHub remote to browse pull requests.",
             Self::Loading { .. } => "Refreshing GitHub.",
             Self::Ready { pull_requests, .. } if pull_requests.is_empty() => {
@@ -1510,7 +1520,7 @@ impl GitHubAvailability {
             Self::Ready { .. } => "GitHub is up to date.",
             Self::RateLimited { .. } => "GitHub rate limit reached. Waiting until reset.",
             Self::Failed { .. } => {
-                "Could not connect to GitHub. Check your connection and refresh."
+                "Could not connect to GitHub. Check your connection and try again."
             }
         }
     }
@@ -2108,7 +2118,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             || latest.head_ref_name != pull_request.head_ref_name
         {
             return Err(GitHubError::Inspection(
-                "The pull request head changed while loading. Refresh to retry.".into(),
+                "The pull request head changed while loading. Try again.".into(),
             ));
         }
         Ok(PullRequestInspection {

@@ -26,8 +26,7 @@ pub const WORKTREE_CHANGED: &str =
 
 /// [`WORKTREE_CHANGED`] as a device daemon from before it was reworded still
 /// sends it.
-const LEGACY_WORKTREE_CHANGED: &str =
-    "The worktree changed before it could be removed. Refresh and retry.";
+const LEGACY_WORKTREE_CHANGED: &str = "The worktree changed before it could be removed. Try again.";
 
 /// Whether a removal's refusal is [`WORKTREE_CHANGED`], in either wording a
 /// daemon may send.

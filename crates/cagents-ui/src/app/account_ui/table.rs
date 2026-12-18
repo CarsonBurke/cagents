@@ -1133,11 +1133,11 @@ fn group<'a>(
             ),
             None if missing => match crate::device::selected() {
                 Some(device) => format!(
-                    "{}. Install it there, then refresh Accounts.",
+                    "{}. Install it there; Accounts will pick it up automatically.",
                     super::missing_device_cli(provider, &device.name)
                 ),
                 None => format!(
-                    "{} CLI not found on PATH. Install it, then refresh Accounts.",
+                    "{} CLI not found on PATH. Install it; Accounts will pick it up automatically.",
                     probe::cli_name(provider)
                 ),
             },
@@ -3822,7 +3822,9 @@ pub(in crate::app) mod tests {
         let texts = texts.0;
         let count = |wanted: &str| texts.iter().filter(|text| text.as_str() == wanted).count();
         assert_eq!(
-            count("Codex CLI not found on PATH. Install it, then refresh Accounts."),
+            count(
+                "Codex CLI not found on PATH. Install it; Accounts will pick it up automatically."
+            ),
             1
         );
         assert_eq!(count("Install Codex"), 1);

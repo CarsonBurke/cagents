@@ -775,7 +775,7 @@ pub(super) fn reconcile<E: ProcessExecutor>(
             != plan.request.expected_head.as_str()
         {
             return Err(
-                "The fetched pull-request head changed; refresh the review before checking it out"
+                "The fetched pull-request head changed; wait for the review to update before checking it out"
                     .into(),
             );
         }

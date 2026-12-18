@@ -202,7 +202,7 @@ pub(super) fn mutation_report(
         )),
         Ok(MutationOutcome::NotApplied { failure }) => Some(format!("{label} failed: {failure}")),
         Ok(MutationOutcome::OutcomeUnknown { failure }) => Some(format!(
-            "{label} may or may not have run: {failure}. Refresh to see what Git holds."
+            "{label} may or may not have run: {failure}. Checking what Git holds now."
         )),
         Err(error) => Some(format!("{label} could not run: {error}")),
     }
@@ -222,7 +222,7 @@ pub(super) fn commit_report(outcome: Result<CommitOutcome, String>) -> (Option<S
         }
         Ok(CommitOutcome::OutcomeUnknown { failure }) => (
             Some(format!(
-                "Commit may or may not have been created: {failure}. Refresh to see what Git holds."
+                "Commit may or may not have been created: {failure}. Checking what Git holds now."
             )),
             false,
         ),
@@ -237,10 +237,10 @@ pub(super) fn push_report(outcome: Result<PushOutcome, String>) -> Option<String
         Ok(PushOutcome::OutcomeUnknown {
             failure: crate::repository::MutationFailure::Reconciliation { reason },
         }) => Some(format!(
-            "Push completed, but its published commit is uncertain: {reason}. Refresh to see what Git holds."
+            "Push completed, but its published commit is uncertain: {reason}. Checking what Git holds now."
         )),
         Ok(PushOutcome::OutcomeUnknown { failure }) => Some(format!(
-            "Push may or may not have reached the remote: {failure}. Refresh to see what Git holds."
+            "Push may or may not have reached the remote: {failure}. Checking what Git holds now."
         )),
         Err(error) => Some(format!("Push could not run: {error}")),
     }
