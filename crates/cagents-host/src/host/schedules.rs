@@ -705,21 +705,21 @@ impl Handle {
         if !chat.handle.takes_courier() {
             return Fired::Waits;
         }
-        let (control, held, provider) = {
+        if host.held_followups().is_held(chat.id) {
+            return Fired::Waits;
+        }
+        let control = host.control_gate().clone();
+        let provider = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                state.control_gate.clone(),
-                state.held_followups.contains_key(&chat.id),
-                state
-                    .chats
-                    .get(&chat.id)
-                    .map(|record| record.session.launch.provider),
-            )
+            state
+                .chats
+                .get(&chat.id)
+                .map(|record| record.session.launch.provider)
         };
         let Some(provider) = provider else {
             return Fired::Waits;
         };
-        if held || agent_execution::usage_limited(provider, &chat.handle, now) {
+        if agent_execution::usage_limited(provider, &chat.handle, now) {
             return Fired::Waits;
         }
         // Never wait behind shutdown's writer, which may be joining this

@@ -934,10 +934,7 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
                 state.forget_client_delivery(client_id);
                 (Vec::new(), false)
             } else {
-                let held_followups = state
-                    .held_followups
-                    .values()
-                    .any(|holders| holders.contains(&client_id));
+                let held_followups = state.held_followups.has_client(client_id);
                 (state.unregister_client(client_id), held_followups)
             }
         };

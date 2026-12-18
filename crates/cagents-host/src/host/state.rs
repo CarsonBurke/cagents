@@ -134,6 +134,82 @@ impl SharedUpgradeEvidence {
     }
 }
 
+/// Leaf-locked map of conversations whose attached windows currently hold
+/// follow-ups written by the person, shared between [`HostLock`] and
+/// [`HostState`] so courier checks, schedule gating, and steady-state yield
+/// maintenance do not serialize on `HostMutex<HostState>`.
+///
+/// Lock order: `HostMutex<HostState>` -> `SharedHeldFollowups`. Never acquire
+/// `HostMutex<HostState>` while holding this lock.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedHeldFollowups(
+    Arc<Mutex<BTreeMap<TerminalId, BTreeSet<ClientId>>>>,
+);
+
+impl SharedHeldFollowups {
+    pub(in crate::host) fn is_held(&self, chat_id: TerminalId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&chat_id)
+    }
+
+    pub(in crate::host) fn has_client(&self, client: ClientId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .any(|holders| holders.contains(&client))
+    }
+
+    pub(in crate::host) fn held_chats(&self) -> Vec<TerminalId> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .keys()
+            .copied()
+            .collect()
+    }
+
+    pub(in crate::host) fn set_held(
+        &self,
+        chat_id: TerminalId,
+        client: ClientId,
+        held: bool,
+    ) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if held {
+            map.entry(chat_id).or_default().insert(client)
+        } else {
+            let changed = map
+                .get_mut(&chat_id)
+                .is_some_and(|holders| holders.remove(&client));
+            if map.get(&chat_id).is_some_and(BTreeSet::is_empty) {
+                map.remove(&chat_id);
+            }
+            changed
+        }
+    }
+
+    pub(in crate::host) fn release_client(&self, client: ClientId) -> bool {
+        let mut map = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut released = false;
+        map.retain(|_, holders| {
+            released |= holders.remove(&client);
+            !holders.is_empty()
+        });
+        released
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn clear_chat(&self, chat_id: TerminalId) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&chat_id);
+    }
+}
+
 /// The host handle shared across client workers, chat actors, and services.
 ///
 /// [`Self::state`] carries the global [`HostMutex`](super::lock::HostMutex) for
@@ -166,6 +242,7 @@ pub(crate) struct HostLock {
     client_standing: SharedClientStanding,
     exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
     chat_inventory_transfers: super::chat::inventory::SharedTransfers,
+    held_followups: SharedHeldFollowups,
 }
 
 impl HostLock {
@@ -194,6 +271,7 @@ impl HostLock {
         let client_standing = state.client_standing.clone();
         let exited_queue_transfers = state.exited_queue_transfers.clone();
         let chat_inventory_transfers = state.chat_inventory_transfers.clone();
+        let held_followups = state.held_followups.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -220,6 +298,7 @@ impl HostLock {
             client_standing,
             exited_queue_transfers,
             chat_inventory_transfers,
+            held_followups,
         }
     }
 
@@ -350,6 +429,10 @@ impl HostLock {
         &self,
     ) -> &super::chat::inventory::SharedTransfers {
         &self.chat_inventory_transfers
+    }
+
+    pub(in crate::host) fn held_followups(&self) -> &SharedHeldFollowups {
+        &self.held_followups
     }
 }
 
@@ -839,7 +922,7 @@ pub(crate) struct HostState {
     pub(super) chats: BTreeMap<TerminalId, super::chat::Record>,
     /// The attached windows holding follow-ups the person wrote for each
     /// conversation's next turn, which the courier lets go first.
-    pub(super) held_followups: BTreeMap<TerminalId, BTreeSet<ClientId>>,
+    pub(super) held_followups: SharedHeldFollowups,
     pub(super) chat_handoffs: BTreeMap<TerminalId, super::chat::TerminalHandoff>,
     /// The exact source a handoff stopped and the execution that may resume it.
     pub(super) direct_chat_resumes: BTreeMap<TerminalId, super::chat::DirectResume>,
@@ -1108,7 +1191,7 @@ impl HostState {
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
             account_reservations: Default::default(),
             chats: BTreeMap::new(),
-            held_followups: BTreeMap::new(),
+            held_followups: SharedHeldFollowups::default(),
             chat_handoffs: BTreeMap::new(),
             direct_chat_resumes: BTreeMap::new(),
             chat_spawning: BTreeMap::new(),
@@ -1948,10 +2031,7 @@ impl HostState {
         if recheck_history {
             self.recheck_history_readers();
         }
-        self.held_followups.retain(|_, holders| {
-            holders.remove(&client_id);
-            !holders.is_empty()
-        });
+        self.held_followups.release_client(client_id);
         // With each terminal's visibility before the disconnect: only a change
         // is sent, as every other writer does. Re-sending Visible while
         // another client still shows the terminal would force a full capture.

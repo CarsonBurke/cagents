@@ -54,7 +54,7 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     let handle = &record.handle;
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
-    if state.held_followups.contains_key(&id)
+    if state.held_followups.is_held(id)
         || state
             .services
             .mailbox()
@@ -110,7 +110,7 @@ fn exited_outdated_candidate(
         || state.native_closing.contains_key(&id)
         || state.chat_handoffs.contains_key(&id)
         || state.chat_close_reservations.contains_key(&id)
-        || state.held_followups.contains_key(&id)
+        || state.held_followups.is_held(id)
         || state
             .services
             .mailbox()

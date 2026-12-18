@@ -1254,17 +1254,7 @@ pub(super) fn process_inner(
             if record.detach(client) {
                 state.recheck_history_readers();
             }
-            let released = state
-                .held_followups
-                .get_mut(&chat_id)
-                .is_some_and(|holders| holders.remove(&client));
-            if state
-                .held_followups
-                .get(&chat_id)
-                .is_some_and(std::collections::BTreeSet::is_empty)
-            {
-                state.held_followups.remove(&chat_id);
-            }
+            let released = state.held_followups.set_held(chat_id, client, false);
             drop(state);
             // A message waiting behind what this window held may go now.
             if released {
@@ -1331,15 +1321,7 @@ pub(super) fn process_inner(
                 return Ok(ServerResponse::Accepted);
             }
             attached_mut(&mut state, client, chat_id)?;
-            let holders = state.held_followups.entry(chat_id).or_default();
-            let changed = if held {
-                holders.insert(client)
-            } else {
-                holders.remove(&client)
-            };
-            if holders.is_empty() {
-                state.held_followups.remove(&chat_id);
-            }
+            let changed = state.held_followups.set_held(chat_id, client, held);
             drop(state);
             // A message waiting behind them may go now.
             if changed && !held {

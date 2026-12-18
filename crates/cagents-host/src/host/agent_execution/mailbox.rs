@@ -562,12 +562,7 @@ fn to_agent(
     // What the person wrote for its conversation goes first, and the message
     // after it, together with any other waiting, as a person's conversation
     // takes messages. Writing does not take the agent over; sending does.
-    if host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .held_followups
-        .contains_key(&session.id)
-    {
+    if host.held_followups().is_held(session.id) {
         return Ok(AgentDelivery::Conversation(Some(Handoff::Held {
             agent: agent.id,
             reason: "A person wrote its conversation a prompt; it receives the message after that"
@@ -2088,7 +2083,7 @@ impl Handle {
             let record = state.chats.get(&session.id)?;
             (
                 record.handle.clone(),
-                state.held_followups.contains_key(&session.id),
+                state.held_followups.is_held(session.id),
             )
         };
         // A conversation at work, or one that has ended, is the run's own
@@ -2122,16 +2117,24 @@ impl Handle {
     /// follow-ups once it no longer does: idle, with a window holding them.
     /// The next time it does, it waits as long again.
     fn forget_yields(&self, host: &SharedHost) {
+        let held_ids = host.held_followups().held_chats();
+        if held_ids.is_empty() {
+            self.0
+                .yielding
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear();
+            return;
+        }
         let held: Vec<(TerminalId, Availability, chat::runtime::Handle)> = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state
-                .held_followups
-                .keys()
+            held_ids
+                .into_iter()
                 .filter_map(|id| {
                     Some((
-                        *id,
-                        state.chat_availability(*id),
-                        state.chats.get(id)?.handle.clone(),
+                        id,
+                        state.chat_availability(id),
+                        state.chats.get(&id)?.handle.clone(),
                     ))
                 })
                 .collect()
@@ -2279,7 +2282,7 @@ impl Handle {
                     (availability != Availability::Exited).then(|| Conversation {
                         id,
                         handle: record.handle.clone(),
-                        held: state.held_followups.contains_key(&id),
+                        held: state.held_followups.is_held(id),
                         availability,
                     })
                 })
