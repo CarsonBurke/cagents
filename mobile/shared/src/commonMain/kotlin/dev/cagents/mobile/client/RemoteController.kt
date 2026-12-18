@@ -455,8 +455,13 @@ class RemoteController(
      * of several photos rather than answer [ErrorCode.UnknownOp].
      */
     suspend fun send(session: String, text: String, mode: SendMode, images: List<ImageAttachment> = emptyList()): Unit {
-        if (images.size > 1 && !_state.value.supports(Feature.MultipleImages)) {
-            throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents takes one photo per message. Update it to send several."))
+        if (images.size > 1) {
+            if (current == null || _state.value.welcome == null) {
+                throw ConnectionLost("Not connected to the computer.", unsent = true)
+            }
+            if (!_state.value.supports(Feature.MultipleImages)) {
+                throw RequestFailed(RemoteError(ErrorCode.UnknownOp, "This computer's cagents takes one photo per message. Update it to send several."))
+            }
         }
         if (images.size > MAX_UPLOAD_IMAGES) {
             throw RequestFailed(RemoteError(ErrorCode.BadRequest, "Up to $MAX_UPLOAD_IMAGES photos go with one message."))

@@ -298,6 +298,16 @@ class RemoteControllerTest {
     }
 
     @Test
+    fun severalPhotosBeforeWelcomeSayNotConnected() = runTest {
+        val controller = controller()
+        controller.start()
+        val photos = listOf(ImageAttachment("a.png", "YQ=="), ImageAttachment("b.png", "Yg=="))
+        val refused = runCatching { controller.send(S, "Which?", SendMode.Send, photos) }
+        val error = assertIs<ConnectionLost>(refused.exceptionOrNull())
+        assertTrue(error.unsent)
+    }
+
+    @Test
     fun backgroundDetachesWhileADetailReadIsWaiting() = runTest {
         val controller = controller()
         controller.start()
