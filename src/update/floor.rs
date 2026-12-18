@@ -1179,10 +1179,14 @@ fn quiesce_inner(
     confirmation::check_cancelled(state, job)?;
     let mut preview = source.observe()?;
     confirmation::check_cancelled(state, job)?;
-    if !confirmed.covers(&preview) {
-        return Err(invalid(
-            "Session ownership changed before stopping the source; review the update again",
-        ));
+    if let Some(gap) = super::worker::pane_inspection_gap(confirmed, &preview) {
+        super::worker::write_job_log(
+            job,
+            &format!("Session ownership changed before stopping the source ({gap})"),
+        );
+        return Err(invalid(format!(
+            "Session ownership changed before stopping the source; review the update again: {gap}"
+        )));
     }
     preview = confirmed.keeping_input_consent(preview, true);
     let acknowledged_only = source.preparation_mode() == PreparationMode::AcknowledgedOnly;

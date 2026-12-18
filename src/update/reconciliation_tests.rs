@@ -700,3 +700,325 @@ fn pane_inspection_allows_benign_churn_and_rejects_newly_blocking_sessions() {
         &base_preview(vec![dup.clone(), dup], vec![])
     ));
 }
+
+#[test]
+fn preview_uncovered_names_top_level_and_session_gaps() {
+    let proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("host-1"),
+        boot_id: crate::model::BootId::new("boot-1"),
+        host_incarnation: crate::model::HostIncarnation::new("inc-1"),
+    };
+    let chat_id = crate::model::TerminalId::new();
+    let console_id = crate::model::TerminalId::new();
+    let base = impact::Preview {
+        from_version: "0.2.15".into(),
+        windows: 1,
+        stopped: vec![],
+        stopped_windows: vec![],
+        labels: source_inspection::ReviewInventory {
+            names: [(console_id, "build shell".into())].into_iter().collect(),
+            details: source_inspection::ReviewDetails {
+                console_capabilities: [(
+                    console_id,
+                    source_inspection::ConsoleReview {
+                        kind: impact::SessionKind::Terminal,
+                        capability: source_inspection::ConsoleCapability::Reconnects,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        editors: vec![],
+        candidate: impact::Candidate {
+            version: "0.2.16".into(),
+            protocol: 210,
+            digest: "digest-a".into(),
+        },
+        replaces_daemon: true,
+        daemon: Some(impact::DaemonImpact {
+            policy: impact::Policy::WhenIdle,
+            capability: crate::terminal_ipc::ShutdownCapability {
+                proof,
+                token: "tok".into(),
+                inventory_generation: 1,
+                live_terminals: 0,
+                background_subagents: 0,
+                background_identity: String::new(),
+                expires_at_unix_ms: i64::MAX,
+            },
+            blockers: vec![],
+            sessions: vec![impact::SessionImpact {
+                id: chat_id,
+                kind: impact::SessionKind::NativeChat,
+                title: "Release triage".into(),
+                identity: "ident-1".into(),
+                disposition: impact::Disposition::Resumes,
+                reason: impact::SessionCause::Detail("resumes".into()),
+                interrupted_subagents: vec![],
+                paired_input_pending: false,
+                input_only_consent: None,
+            }],
+        }),
+    };
+    assert_eq!(base.uncovered(&base), None);
+
+    let mut stopped_pane = base.clone();
+    stopped_pane.stopped.push(source_inspection::StoppedPane {
+        pane: crate::model::TerminalId::new(),
+        kind: source_inspection::StoppedKind::Terminal,
+        label: "deploy shell".into(),
+        reason: "cannot reconnect".into(),
+        recovery: "reopen".into(),
+    });
+    let gap = base.uncovered(&stopped_pane).expect("stopped pane gap");
+    assert!(gap.contains("deploy shell"), "gap: {gap}");
+
+    let mut stopped_window = base.clone();
+    stopped_window
+        .stopped_windows
+        .push(source_inspection::StoppedWindow {
+            window: 2,
+            reason: "unsaved state".into(),
+            recovery: "reopen".into(),
+        });
+    let gap = base.uncovered(&stopped_window).expect("stopped window gap");
+    assert!(gap.contains("window 2"), "gap: {gap}");
+
+    let mut blocked_console = base.clone();
+    blocked_console
+        .labels
+        .details
+        .console_capabilities
+        .get_mut(&console_id)
+        .unwrap()
+        .capability = source_inspection::ConsoleCapability::Blocked;
+    let gap = base.uncovered(&blocked_console).expect("console gap");
+    assert!(gap.contains("build shell"), "gap: {gap}");
+    let gap = pane_inspection_gap(&base, &blocked_console).expect("pane gap");
+    assert!(gap.contains("build shell"), "gap: {gap}");
+
+    let mut changed_candidate = base.clone();
+    changed_candidate.candidate.version = "0.2.17".into();
+    let gap = base.uncovered(&changed_candidate).expect("candidate gap");
+    assert!(gap.contains("0.2.17"), "gap: {gap}");
+
+    let mut changed_session = base.clone();
+    changed_session.daemon.as_mut().unwrap().sessions[0].identity = "ident-2".into();
+    let gap = base.uncovered(&changed_session).expect("session gap");
+    assert!(gap.contains("Release triage"), "gap: {gap}");
+}
+
+#[test]
+fn widening_session_during_pane_inspection_returns_to_review_naming_the_session() {
+    let state = tempfile::tempdir().unwrap();
+    let job_id = uuid::Uuid::new_v4().to_string();
+    let log_path = state.path().join(format!("{job_id}.log"));
+    fs::write(&log_path, b"").unwrap();
+    confirmation::initialize(state.path(), &job_id).unwrap();
+
+    let mut job = UpdateJob {
+        id: job_id.clone(),
+        version: "0.2.16".into(),
+        phase: UpdatePhase::Verifying,
+        message: "Verifying".into(),
+        log_path: log_path.clone(),
+        confirmation: None,
+        refusal: None,
+        in_flight: Vec::new(),
+        recorded_by: None,
+    };
+    write_job(state.path(), &job).unwrap();
+
+    let proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("host-1"),
+        boot_id: crate::model::BootId::new("boot-1"),
+        host_incarnation: crate::model::HostIncarnation::new("inc-1"),
+    };
+    let alpha_id = crate::model::TerminalId::new();
+    let beta_id = crate::model::TerminalId::new();
+    let make_session =
+        |id: crate::model::TerminalId,
+         title: &str,
+         disposition: impact::Disposition,
+         reason: impact::SessionCause| impact::SessionImpact {
+            id,
+            kind: impact::SessionKind::NativeChat,
+            title: title.into(),
+            identity: format!("ident-{id}"),
+            disposition,
+            reason,
+            interrupted_subagents: vec![],
+            paired_input_pending: false,
+            input_only_consent: None,
+        };
+    let make_preview = |sessions: Vec<impact::SessionImpact>| impact::Preview {
+        from_version: "0.2.15".into(),
+        windows: 1,
+        stopped: vec![],
+        stopped_windows: vec![],
+        labels: Default::default(),
+        editors: vec![],
+        candidate: impact::Candidate {
+            version: "0.2.16".into(),
+            protocol: 210,
+            digest: "digest".into(),
+        },
+        replaces_daemon: true,
+        daemon: Some(impact::DaemonImpact {
+            policy: impact::Policy::Interrupt,
+            capability: crate::terminal_ipc::ShutdownCapability {
+                proof: proof.clone(),
+                token: "tok".into(),
+                inventory_generation: 1,
+                live_terminals: 0,
+                background_subagents: 0,
+                background_identity: String::new(),
+                expires_at_unix_ms: i64::MAX,
+            },
+            blockers: vec![],
+            sessions,
+        }),
+    };
+
+    let initial = make_preview(vec![
+        make_session(
+            alpha_id,
+            "Alpha research",
+            impact::Disposition::Resumes,
+            impact::SessionCause::Detail("resumes".into()),
+        ),
+        make_session(
+            beta_id,
+            "Beta deploy",
+            impact::Disposition::Resumes,
+            impact::SessionCause::Detail("resumes".into()),
+        ),
+    ]);
+    let widened = make_preview(vec![
+        make_session(
+            alpha_id,
+            "Alpha research",
+            impact::Disposition::Resumes,
+            impact::SessionCause::AgentRunUnconfirmed {
+                queued_prompts: impact::QueuedPrompts::None,
+            },
+        ),
+        make_session(
+            beta_id,
+            "Beta deploy",
+            impact::Disposition::Resumes,
+            impact::SessionCause::Detail("resumes".into()),
+        ),
+    ]);
+    // After re-confirmation, Beta deploy retires cleanly (shrinking impact).
+    let settled = make_preview(vec![make_session(
+        alpha_id,
+        "Alpha research",
+        impact::Disposition::Resumes,
+        impact::SessionCause::AgentRunUnconfirmed {
+            queued_prompts: impact::QueuedPrompts::None,
+        },
+    )]);
+
+    let released_guards = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct DropCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let state_dir = state.path().to_path_buf();
+    let released_for_worker = released_guards.clone();
+    let worker = std::thread::spawn(move || {
+        let mut attempt = 0usize;
+        let current = std::cell::RefCell::new(initial);
+        let result = confirm_and_inspect_panes(
+            &state_dir,
+            &mut job,
+            true,
+            &mut (),
+            (),
+            |_, _, _| Ok(current.borrow().clone()),
+            |_, job, _confirmed, _drain| {
+                attempt += 1;
+                set_phase(
+                    &state_dir,
+                    job,
+                    UpdatePhase::ClosingWindows,
+                    "Saving and closing all application windows",
+                )?;
+                let guard = DropCounter(released_for_worker.clone());
+                if attempt == 1 {
+                    *current.borrow_mut() = widened.clone();
+                    Ok((widened.clone(), (), guard))
+                } else {
+                    Ok((settled.clone(), (), guard))
+                }
+            },
+        );
+        (result.map(|(confirmed, _, _)| confirmed), attempt)
+    });
+
+    let wait_for_review = |seen_nonce: Option<&str>| -> (UpdateJob, String) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(Some(current)) = read_job(state.path())
+                && current.phase == UpdatePhase::AwaitingConfirmation
+                && let Some(confirmation) = current.active_confirmation()
+                && seen_nonce != Some(confirmation.nonce.as_str())
+            {
+                let nonce = confirmation.nonce.clone();
+                return (current, nonce);
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for review"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let (_first_job, first_nonce) = wait_for_review(None);
+    confirmation::decide_at(
+        state.path(),
+        &job_id,
+        &first_nonce,
+        confirmation::Choice::Confirm,
+    )
+    .unwrap();
+
+    let (second_job, second_nonce) = wait_for_review(Some(&first_nonce));
+    assert_eq!(second_job.phase, UpdatePhase::AwaitingConfirmation);
+    assert!(
+        second_job.message.contains("Alpha research"),
+        "renewed review message should name the changed session: {}",
+        second_job.message
+    );
+    assert_eq!(
+        released_guards.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "prepared window guard must be released before re-review"
+    );
+    let log_text = fs::read_to_string(&log_path).unwrap();
+    assert!(
+        log_text.contains("Alpha research"),
+        "job log should name the changed session: {log_text}"
+    );
+
+    confirmation::decide_at(
+        state.path(),
+        &job_id,
+        &second_nonce,
+        confirmation::Choice::Confirm,
+    )
+    .unwrap();
+
+    let (result, attempts) = worker.join().unwrap();
+    let confirmed = result.expect("renewed review should succeed even when Beta retires");
+    assert_eq!(attempts, 2);
+    assert_eq!(confirmed.daemon.unwrap().sessions.len(), 2);
+}

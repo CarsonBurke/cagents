@@ -904,7 +904,35 @@ impl DaemonImpact {
             || current.len() != observed.sessions.len()
             || previous.keys().any(|key| !current.contains_key(key))
         {
-            return Some("its conversations and terminals are no longer those reviewed".into());
+            let added: Vec<&str> = observed
+                .sessions
+                .iter()
+                .filter(|session| !previous.contains_key(&(session.id, session.kind)))
+                .map(|session| session.title.as_str())
+                .take(3)
+                .collect();
+            let removed: Vec<&str> = self
+                .sessions
+                .iter()
+                .filter(|session| !current.contains_key(&(session.id, session.kind)))
+                .map(|session| session.title.as_str())
+                .take(3)
+                .collect();
+            let mut detail = Vec::new();
+            if !added.is_empty() {
+                detail.push(format!("added: {}", added.join(", ")));
+            }
+            if !removed.is_empty() {
+                detail.push(format!("removed: {}", removed.join(", ")));
+            }
+            return Some(if detail.is_empty() {
+                "its conversations and terminals are no longer those reviewed".into()
+            } else {
+                format!(
+                    "its conversations and terminals are no longer those reviewed ({})",
+                    detail.join("; ")
+                )
+            });
         }
         previous
             .iter()
@@ -2446,23 +2474,48 @@ impl Preview {
         self.consents(observed, Stage::Confirmed)
     }
 
+    /// What [`Self::covers`] finds no longer covered, including top-level
+    /// stopped outcomes, console capabilities, candidate, daemon presence,
+    /// and per-session changes.
+    pub fn uncovered(&self, observed: &Self) -> Option<String> {
+        self.consent_gap(observed, Stage::Confirmed)
+    }
+
     fn consents(&self, observed: &Self, stage: Stage) -> bool {
-        if !super::source_inspection::SourceInspection::same_outcomes(
-            &self.stopped,
-            &self.stopped_windows,
-            &observed.stopped,
-            &observed.stopped_windows,
-        ) || self.labels.details.console_capabilities
-            != observed.labels.details.console_capabilities
-            || self.candidate != observed.candidate
-            || self.replaces_daemon != observed.replaces_daemon
-            || !match (&self.daemon, &observed.daemon) {
-                (None, None) => true,
-                (Some(previous), Some(current)) => previous.consents(current, stage),
-                _ => false,
+        self.consent_gap(observed, stage).is_none()
+    }
+
+    fn consent_gap(&self, observed: &Self, stage: Stage) -> Option<String> {
+        if let Some(gap) = self.stopped_outcome_gap(observed) {
+            return Some(gap);
+        }
+        if let Some(gap) = self.console_capability_gap(observed) {
+            return Some(gap);
+        }
+        if self.candidate != observed.candidate {
+            return Some(if self.candidate.version != observed.candidate.version {
+                format!(
+                    "the target update build changed from {} to {}",
+                    self.candidate.version, observed.candidate.version
+                )
+            } else {
+                format!("the target update build {} changed", self.candidate.version)
+            });
+        }
+        if self.replaces_daemon != observed.replaces_daemon {
+            return Some("whether the update replaces the terminal service changed".into());
+        }
+        match (&self.daemon, &observed.daemon) {
+            (None, None) => {}
+            (Some(previous), Some(current)) => {
+                if let Some(gap) = previous.consent_gap(current, stage) {
+                    return Some(gap);
+                }
             }
-        {
-            return false;
+            (None, Some(_)) => {
+                return Some("the terminal service became active since review".into());
+            }
+            (Some(_), None) => return Some("the terminal service stopped since review".into()),
         }
 
         let mut settled = self.clone();
@@ -2481,7 +2534,10 @@ impl Preview {
                     .iter()
                     .find(|now| now.id == session.id && now.kind == session.kind)
                 else {
-                    return false;
+                    return Some(format!(
+                        "{} is no longer present in the observed sessions",
+                        session.title
+                    ));
                 };
                 // The daemon comparison above proved these are the same owners
                 // and only permitted activity settlement or shrinking task sets.
@@ -2510,6 +2566,171 @@ impl Preview {
                     .clone_from(&now.interrupted_subagents);
             }
         }
-        super::review::Review::from(&settled) == super::review::Review::from(observed)
+        if super::review::Review::from(&settled) != super::review::Review::from(observed) {
+            if let (Some(previous), Some(current)) = (&settled.daemon, &observed.daemon) {
+                for session in &previous.sessions {
+                    if let Some(now) = current
+                        .sessions
+                        .iter()
+                        .find(|now| now.id == session.id && now.kind == session.kind)
+                        && (session.title != now.title || session.reason != now.reason)
+                    {
+                        return Some(format!(
+                            "{}'s review details changed from \"{}\" to \"{}\"",
+                            now.title, session.reason, now.reason
+                        ));
+                    }
+                }
+            }
+            return Some("the update review details changed".into());
+        }
+        None
+    }
+
+    fn stopped_outcome_gap(&self, observed: &Self) -> Option<String> {
+        if super::source_inspection::SourceInspection::same_outcomes(
+            &self.stopped,
+            &self.stopped_windows,
+            &observed.stopped,
+            &observed.stopped_windows,
+        ) {
+            return None;
+        }
+        let mut previous_panes = BTreeMap::new();
+        for pane in &self.stopped {
+            if previous_panes
+                .insert((pane.pane, pane.kind), pane)
+                .is_some()
+            {
+                return Some(format!(
+                    "stopped pane \"{}\" was reported more than once in review",
+                    pane.label
+                ));
+            }
+        }
+        let mut current_panes = BTreeMap::new();
+        for pane in &observed.stopped {
+            if current_panes.insert((pane.pane, pane.kind), pane).is_some() {
+                return Some(format!(
+                    "stopped pane \"{}\" was reported more than once",
+                    pane.label
+                ));
+            }
+        }
+        for (key, pane) in &current_panes {
+            match previous_panes.get(key) {
+                None => {
+                    return Some(format!(
+                        "pane \"{}\" would now be stopped: {}",
+                        pane.label, pane.reason
+                    ));
+                }
+                Some(previous) if previous.reason != pane.reason => {
+                    return Some(format!(
+                        "stopped outcome for pane \"{}\" changed from \"{}\" to \"{}\"",
+                        pane.label, previous.reason, pane.reason
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for (key, pane) in &previous_panes {
+            if !current_panes.contains_key(key) {
+                return Some(format!(
+                    "pane \"{}\" is no longer listed as stopped",
+                    pane.label
+                ));
+            }
+        }
+        let mut previous_windows = BTreeMap::new();
+        for window in &self.stopped_windows {
+            if previous_windows.insert(window.window, window).is_some() {
+                return Some(format!(
+                    "stopped window {} was reported more than once in review",
+                    window.window
+                ));
+            }
+        }
+        let mut current_windows = BTreeMap::new();
+        for window in &observed.stopped_windows {
+            if current_windows.insert(window.window, window).is_some() {
+                return Some(format!(
+                    "stopped window {} was reported more than once",
+                    window.window
+                ));
+            }
+        }
+        for (key, window) in &current_windows {
+            match previous_windows.get(key) {
+                None => {
+                    return Some(format!(
+                        "window {} would now be stopped: {}",
+                        window.window, window.reason
+                    ));
+                }
+                Some(previous) if previous.reason != window.reason => {
+                    return Some(format!(
+                        "stopped outcome for window {} changed from \"{}\" to \"{}\"",
+                        window.window, previous.reason, window.reason
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for (key, window) in &previous_windows {
+            if !current_windows.contains_key(key) {
+                return Some(format!(
+                    "window {} is no longer listed as stopped",
+                    window.window
+                ));
+            }
+        }
+        Some("the stopped panes or windows changed".into())
+    }
+
+    fn console_capability_gap(&self, observed: &Self) -> Option<String> {
+        let previous = &self.labels.details.console_capabilities;
+        let current = &observed.labels.details.console_capabilities;
+        if previous == current {
+            return None;
+        }
+        let label_for = |id: &TerminalId| {
+            observed
+                .labels
+                .names
+                .get(id)
+                .or_else(|| self.labels.names.get(id))
+                .cloned()
+                .unwrap_or_else(|| id.to_string())
+        };
+        for (id, now) in current {
+            match previous.get(id) {
+                None => {
+                    return Some(format!(
+                        "console capability for {} appeared ({:?})",
+                        label_for(id),
+                        now.capability
+                    ));
+                }
+                Some(prev) if prev != now => {
+                    return Some(format!(
+                        "console capability for {} changed from {:?} to {:?}",
+                        label_for(id),
+                        prev.capability,
+                        now.capability
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        for id in previous.keys() {
+            if !current.contains_key(id) {
+                return Some(format!(
+                    "console capability for {} is no longer present",
+                    label_for(id)
+                ));
+            }
+        }
+        Some("console capabilities changed".into())
     }
 }
