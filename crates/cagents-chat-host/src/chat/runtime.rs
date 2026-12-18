@@ -13,6 +13,8 @@ use crate::account::LiveReport;
 use crate::agent::ActivityState;
 use crate::agent_execution::mailbox::{ReceiptLookup, Recognizer as MailboxRecognizer};
 use crate::daemon::owned_children::DetachedWork;
+#[cfg(all(test, target_os = "linux"))]
+use std::process::{Child, Stdio};
 #[cfg(any(test, feature = "test-support"))]
 pub use std::sync::atomic::AtomicUsize;
 use std::{
@@ -27,10 +29,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[cfg(test)]
-use std::{
-    os::unix::process::CommandExt,
-    process::{Child, Command as Process, Stdio},
-};
+use std::{os::unix::process::CommandExt, process::Command as Process};
 mod child_diagnostics;
 mod child_text_copy;
 #[cfg(any(test, feature = "test-support"))]
@@ -46,7 +45,6 @@ use process::{
     ChildGuard, DetachedDecision, QueuedPromptWrite, QueuedWrite, REMAINING_OUTPUT_WAIT,
     limit_to_buffered_pipe_bytes, next_newline, nonblocking, spawn_provider,
 };
-#[cfg(target_os = "linux")]
 mod projection;
 #[cfg(test)]
 pub(crate) use projection::project_events_for_test;
@@ -56,6 +54,7 @@ use projection::{
 };
 #[cfg(test)]
 use projection::{apply_event, subagent, trim_subagents};
+#[cfg(target_os = "linux")]
 mod provider_exec;
 pub use handle::CompactionOwner;
 pub use handle::ReadFailure;
