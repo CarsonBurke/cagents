@@ -180,6 +180,73 @@ fn setup(
     }
     let cancel = cagents::process::CancellationToken::new();
     match command {
+        WorkSetupCommand::Init {
+            project,
+            force,
+            dry_run,
+        } => {
+            let start = match project {
+                Some(path) => path,
+                None => std::env::current_dir()
+                    .map_err(|error| AppError::new("work_setup", error.to_string()))?,
+            };
+            let primary = resolve_primary_checkout(&start)?;
+            let template = cagents::worktree_setup::generate_template(&primary);
+            let path = primary.join(".cagents/worktree.toml");
+            if dry_run {
+                let mut lines = vec![format!("Would write {}:", path.display())];
+                if !template.detected.is_empty() {
+                    lines.push(format!("Detected: {}", template.detected.join(", ")));
+                }
+                lines.push(String::new());
+                lines.push(template.toml.trim_end().to_owned());
+                return Ok(CommandOutput {
+                    command: "work.setup.init",
+                    data: json!({
+                        "primary": primary,
+                        "path": path,
+                        "dry_run": true,
+                        "written": false,
+                        "detected": template.detected,
+                        "copy": template.copy,
+                        "setup": template.setup,
+                        "content": template.toml,
+                    }),
+                    human: lines.join("\n"),
+                });
+            }
+            let written_path = cagents::worktree_setup::write_template(&primary, &template, force)
+                .map_err(setup_error)?;
+            let mut lines = vec![format!("Wrote {}", written_path.display())];
+            if !template.detected.is_empty() {
+                lines.push(format!("Detected: {}", template.detected.join(", ")));
+            }
+            if !template.setup.is_empty() {
+                lines.push(
+                    "Review the file, then run `cagents work setup trust` to approve its setup commands."
+                        .to_owned(),
+                );
+            } else {
+                lines.push(
+                    "Edit the file to add `copy` patterns or `setup` commands, then run `cagents work setup show`."
+                        .to_owned(),
+                );
+            }
+            Ok(CommandOutput {
+                command: "work.setup.init",
+                data: json!({
+                    "primary": primary,
+                    "path": written_path,
+                    "dry_run": false,
+                    "written": true,
+                    "detected": template.detected,
+                    "copy": template.copy,
+                    "setup": template.setup,
+                    "content": template.toml,
+                }),
+                human: lines.join("\n"),
+            })
+        }
         WorkSetupCommand::Show { project } => {
             let start = match project {
                 Some(path) => path,
