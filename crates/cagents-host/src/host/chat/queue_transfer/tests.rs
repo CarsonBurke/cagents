@@ -1,0 +1,1167 @@
+use super::*;
+
+#[test]
+fn pages_belong_to_one_connection_source_receipt_and_offset() {
+    let mut transfers = Transfers::default();
+    let now = Instant::now();
+    let source = TerminalId::new();
+    let bytes = vec![1; EXITED_QUEUE_PAGE_BYTES + 1];
+    let first = transfers.begin(1, source, bytes, now).unwrap();
+    assert_eq!(first.offset, 0);
+    assert_eq!(first.bytes.len(), EXITED_QUEUE_PAGE_BYTES);
+    let next = EXITED_QUEUE_PAGE_BYTES as u32;
+    for (client, source, receipt, offset) in [
+        (2, source, first.receipt, next),
+        (1, TerminalId::new(), first.receipt, next),
+        (1, source, Uuid::new_v4(), next),
+        (1, source, first.receipt, 0),
+    ] {
+        assert!(
+            transfers
+                .read(client, source, receipt, offset, now)
+                .is_err()
+        );
+    }
+    let last = transfers.read(1, source, first.receipt, next, now).unwrap();
+    assert_eq!(last.bytes, [1]);
+    assert_eq!(last.total, first.total);
+    assert!(transfers.read(1, source, first.receipt, next, now).is_err());
+}
+
+#[test]
+fn the_daemon_rejects_a_queue_page_from_another_daemons_proof() {
+    use crate::{
+        host::{
+            client,
+            state::{HostLock, HostState},
+        },
+        model::HostSessionProof,
+        terminal_ipc::{
+            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ProtocolErrorCode, ServerEnvelope,
+            ServerMessage, ServerResponse, read_frame, write_frame,
+        },
+    };
+    use std::{os::unix::net::UnixStream, sync::Arc, thread};
+
+    let client_id = 13;
+    let source = TerminalId::new();
+    let proof = HostSessionProof {
+        host_session_id: "queue-transfer".into(),
+        boot_id: "fixture-boot".into(),
+        host_incarnation: "current-incarnation".into(),
+    };
+    let mut host = HostState::new(proof.clone());
+    let first = host
+        .exited_queue_transfers
+        .begin(
+            client_id,
+            source,
+            vec![1; EXITED_QUEUE_PAGE_BYTES * 2 + 1],
+            Instant::now(),
+        )
+        .unwrap();
+    let host = Arc::new(HostLock::new(host));
+    let (mut request_stream, server_stream) = UnixStream::pair().unwrap();
+    request_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let worker = thread::spawn(move || client::serve(server_stream, client_id, host));
+    let mut request = |request_id, proof, request| {
+        write_frame(
+            &mut request_stream,
+            &ClientEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id,
+                proof,
+                request,
+            },
+        )
+        .unwrap();
+        let reply: ServerEnvelope = read_frame(&mut request_stream).unwrap().unwrap();
+        assert_eq!(reply.request_id, Some(request_id));
+        reply.message
+    };
+    assert!(matches!(
+        request(
+            1,
+            None,
+            ClientRequest::Connect {
+                expected_host: None,
+                resume: Vec::new(),
+            }
+        ),
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+    let read = |offset| ClientRequest::ChatReadExitedQueuePage {
+        source,
+        receipt: first.receipt,
+        offset: offset as u32,
+    };
+    assert!(matches!(
+        request(
+            2,
+            Some(proof.clone()),
+            read(EXITED_QUEUE_PAGE_BYTES)
+        ),
+        ServerMessage::Response { response: ServerResponse::ChatExitedQueuePage { source: actual, page } }
+            if actual == source && page.offset == EXITED_QUEUE_PAGE_BYTES as u32
+    ));
+    assert!(matches!(
+        request(
+            3,
+            Some(HostSessionProof {
+                host_incarnation: "different-incarnation".into(),
+                ..proof
+            }),
+            read(EXITED_QUEUE_PAGE_BYTES * 2)
+        ),
+        ServerMessage::Error(ProtocolError {
+            code: ProtocolErrorCode::ProofMismatch,
+            ..
+        })
+    ));
+    drop(request_stream);
+    worker.join().unwrap();
+}
+
+#[test]
+fn reconnect_recovers_the_prior_exact_queue_while_its_replacement_runs() {
+    use crate::{
+        chat::{
+            QueuedMessage,
+            client::{ClientHandle, Wake},
+        },
+        control::ControlClient,
+        host::{
+            chat::tests::{completion_wake_host, completion_wake_record, direct_completion_actor},
+            client,
+        },
+        model::ChatDraftModel,
+        terminal_ipc::{
+            ClientEnvelope, ClientRequest, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+            ServerResponse, read_frame, write_frame,
+        },
+    };
+    use std::{os::unix::net::UnixStream, sync::Arc, thread};
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let host = completion_wake_host();
+    let id = TerminalId::new();
+    let replacement = Uuid::new_v4();
+    let (handle, launch) = direct_completion_actor("exec /bin/cat", root.path(), |_| {});
+    let original = completion_wake_record(&host, id, replacement, handle.clone(), launch);
+    let (source, archive) = {
+        let mut state = host.lock().unwrap();
+        state.exited_queue_archive =
+            Arc::new(Archive::new(root.path(), state.proof().boot_id.clone()));
+        (
+            state.chats[&id].current_session(),
+            Arc::clone(&state.exited_queue_archive),
+        )
+    };
+    let execution = Uuid::new_v4();
+    let message = QueuedMessage {
+        id: "prior-input".into(),
+        text: "The previous provider died while this was held.".into(),
+        editable: true,
+        delivery: Default::default(),
+        attachments: vec![],
+    };
+    let queue = ExitedQueue {
+        messages: vec![message.clone()],
+        account_scope: None,
+        confirmed_session: source.launch.session_id.clone(),
+    };
+    archive
+        .retain(
+            original.clone(),
+            source.clone(),
+            execution,
+            crate::chat::exited_queue_fingerprint([message.id.as_str()]),
+            &encode(&queue).unwrap(),
+        )
+        .unwrap();
+    let connect = |id| {
+        let (window, daemon) = UnixStream::pair().unwrap();
+        let host = Arc::clone(&host);
+        (
+            window,
+            thread::spawn(move || client::serve(daemon, id, host)),
+        )
+    };
+    // Lose a window after it read the bytes but before its save/ACK.
+    let (window, worker) = connect(91);
+    let mut lost = ControlClient::from_stream(window).unwrap();
+    assert_eq!(
+        lost.read_exited_chat_queue(original).unwrap(),
+        Some(queue.clone())
+    );
+    drop(lost);
+    worker.join().unwrap();
+
+    // Normal attachment ignores a stale draft preference. It may still
+    // return the hosted descriptor but must not announce a prior receipt.
+    let mut altered = source.clone();
+    altered.launch.draft_model = Some(Box::new(ChatDraftModel {
+        session: id,
+        provider: source.launch.provider,
+        model: Some("stale-draft-choice".into()),
+        reasoning: None,
+    }));
+    let (mut window, worker) = connect(94);
+    window
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    for (request_id, proof, request) in [
+        (
+            1,
+            None,
+            ClientRequest::Connect {
+                expected_host: None,
+                resume: Vec::new(),
+            },
+        ),
+        (
+            2,
+            source.proof.clone(),
+            ClientRequest::ChatAttach { session: altered },
+        ),
+    ] {
+        write_frame(
+            &mut window,
+            &ClientEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id,
+                proof,
+                request,
+            },
+        )
+        .unwrap();
+        let reply: ServerEnvelope = read_frame(&mut window).unwrap().unwrap();
+        assert_eq!(reply.request_id, Some(request_id));
+        assert!(matches!(
+            reply.message,
+            ServerMessage::Response {
+                response: ServerResponse::Connected { .. } | ServerResponse::ChatAttached { .. }
+            }
+        ));
+    }
+    drop(window);
+    worker.join().unwrap();
+
+    let (window, worker) = connect(92);
+    let (send, receive) = crossbeam_channel::bounded(1);
+    let native = ClientHandle::fixture_restore_on(window, source.clone(), move |wake| {
+        if let Wake::CompletedQueue {
+            source,
+            messages,
+            current,
+        } = wake
+        {
+            let _ = send.try_send((*source, messages, current));
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        receive.recv_timeout(Duration::from_secs(5)).unwrap(),
+        (source.clone(), vec![message.clone()], false)
+    );
+
+    let (window, history_worker) = connect(93);
+    let mut history = ControlClient::from_stream(window).unwrap();
+    let mut mismatch = source.clone();
+    mismatch
+        .launch
+        .recipe
+        .arguments
+        .push("different exact launch".into());
+    assert!(history.read_exited_chat_queue(mismatch).unwrap().is_none());
+    assert_eq!(
+        history.read_exited_chat_queue(source.clone()).unwrap(),
+        Some(queue)
+    );
+    history
+        .commit_exited_chat_queue(source.clone(), vec!["different-id".into()])
+        .unwrap();
+    assert!(matches!(
+        archive.read(&source, Some(execution)).unwrap(),
+        ReceiptLookup::Found(_)
+    ));
+    history
+        .commit_exited_chat_queue(source.clone(), vec![message.id])
+        .unwrap();
+    assert!(history.read_exited_chat_queue(source).unwrap().is_none());
+    assert_eq!(archive.state.lock().unwrap().bytes, 0);
+    assert_eq!(
+        host.lock().unwrap().chats[&id].execution_instance,
+        replacement
+    );
+    assert!(!handle.is_completed());
+    drop(history);
+    history_worker.join().unwrap();
+    drop(native);
+    worker.join().unwrap();
+    handle.close().unwrap();
+}
+
+#[test]
+fn a_lost_close_reply_does_not_make_the_exact_receipt_unreadable() {
+    use crate::{
+        agent::Provider,
+        chat::{Launch, Session},
+        host::state::{HostLock, HostState},
+        model::{HostSessionProof, LaunchRecipe},
+        terminal_ipc::ProtocolErrorCode,
+    };
+    use std::sync::Arc;
+
+    let proof = HostSessionProof {
+        host_session_id: "completed-archive".into(),
+        boot_id: "test-boot".into(),
+        host_incarnation: "current".into(),
+    };
+    let source = Session {
+        id: TerminalId::new(),
+        launch: Launch {
+            provider: Provider::Antigravity,
+            session_id: Some("ended-thread".into()),
+            recipe: LaunchRecipe {
+                program: "offline-provider".into(),
+                arguments: vec![],
+                working_directory: "/".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            draft_model: None,
+        },
+        proof: Some(proof.clone()),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    };
+    let execution = Uuid::new_v4();
+    let queue = ExitedQueue {
+        messages: vec![crate::chat::QueuedMessage {
+            id: "held-before-exit".into(),
+            text: "Keep this after the original socket closes. ".repeat(1024),
+            editable: true,
+            delivery: Default::default(),
+            attachments: vec![],
+        }],
+        account_scope: None,
+        confirmed_session: source.launch.session_id.clone(),
+    };
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let mut state = HostState::new(proof.clone());
+    let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
+    state.exited_queue_archive = Arc::clone(&archive);
+    let host = Arc::new(HostLock::new(state));
+    archive
+        .retain(
+            source.clone(),
+            source.clone(),
+            execution,
+            crate::chat::exited_queue_fingerprint(["held-before-exit"]),
+            &encode(&queue).unwrap(),
+        )
+        .unwrap();
+    // The old connection and its record are gone. A new connection reads
+    // the exact completed source without depending on the Close reply.
+    let recovered = super::super::completed_queue_page(&host, 7, &source, Some(execution))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        postcard::from_bytes::<ExitedQueue>(&recovered.bytes).unwrap(),
+        queue
+    );
+    // A late completion wake can still name the old execution even when
+    // the daemon has installed a different worker at the same pane ID.
+    host.lock().unwrap().chats.insert(
+        source.id,
+        super::super::Record {
+            execution_instance: Uuid::new_v4(),
+            console_recipe: None,
+            paired_terminal: None,
+            session: source.clone(),
+            handle: crate::chat::runtime::Handle::fixture_failed_remote(),
+            source_process: None,
+            subscribers: Default::default(),
+            observations: Default::default(),
+            completion_observed: false,
+            returning_terminal: false,
+        },
+    );
+    let prior = super::super::completed_queue_page(&host, 7, &source, Some(execution))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        postcard::from_bytes::<ExitedQueue>(&prior.bytes).unwrap(),
+        queue
+    );
+    host.lock().unwrap().remove_chat(source.id);
+
+    assert!(
+        super::super::completed_queue_page(&host, 8, &source, Some(Uuid::new_v4()))
+            .unwrap()
+            .is_none()
+    );
+    let mut mismatched = source.clone();
+    mismatched.launch.recipe.arguments.push("changed".into());
+    assert!(
+        super::super::completed_queue_page(&host, 8, &mismatched, None)
+            .unwrap()
+            .is_none()
+    );
+    // A delayed acknowledgement for a different set of input IDs
+    // must neither reclaim quota nor mark this receipt returned.
+    super::super::commit_completed_queue(&host, &source, vec!["older-id".into()]).unwrap();
+    assert!(matches!(
+        archive.read(&source, Some(execution)).unwrap(),
+        ReceiptLookup::Found(_)
+    ));
+    for _ in 0..2 {
+        super::super::commit_completed_queue(&host, &source, vec!["held-before-exit".into()])
+            .unwrap();
+    }
+    assert_eq!(
+        archive.read(&source, Some(execution)).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+    assert_eq!(archive.state.lock().unwrap().bytes, 0);
+    let mut newer = queue;
+    newer.messages[0].id = "new-input".into();
+    let newer_execution = Uuid::new_v4();
+    let newer_identity = crate::chat::exited_queue_fingerprint(["new-input"]);
+    archive.mark_returned(newer_execution);
+    let retain_newer = || {
+        archive
+            .retain(
+                source.clone(),
+                source.clone(),
+                newer_execution,
+                newer_identity,
+                &encode(&newer).unwrap(),
+            )
+            .unwrap();
+    };
+    retain_newer();
+    assert_eq!(
+        archive.read(&source, Some(newer_execution)).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+    archive.forget_resident(newer_execution);
+    retain_newer();
+    super::super::commit_completed_queue(&host, &source, vec!["held-before-exit".into()]).unwrap();
+    assert!(matches!(
+        archive.read(&source, Some(newer_execution)).unwrap(),
+        ReceiptLookup::Found(_)
+    ));
+
+    mismatched = source;
+    mismatched.proof = Some(HostSessionProof {
+        host_incarnation: "foreign".into(),
+        ..proof.clone()
+    });
+    assert_eq!(
+        super::super::completed_queue_page(&host, 8, &mismatched, Some(newer_execution))
+            .unwrap_err()
+            .code,
+        ProtocolErrorCode::ProofMismatch
+    );
+    mismatched.proof = Some(HostSessionProof {
+        boot_id: "another-boot".into(),
+        ..proof
+    });
+    assert_eq!(
+        super::super::completed_queue_page(&host, 8, &mismatched, None)
+            .unwrap_err()
+            .code,
+        ProtocolErrorCode::ProofMismatch
+    );
+}
+
+fn archived_source() -> Session {
+    use crate::{
+        agent::Provider,
+        chat::Launch,
+        model::{HostSessionProof, LaunchRecipe},
+    };
+    Session {
+        id: TerminalId::from_uuid(Uuid::from_u128(1)),
+        launch: Launch {
+            provider: Provider::Antigravity,
+            session_id: None,
+            recipe: LaunchRecipe {
+                program: "p".into(),
+                arguments: vec![],
+                working_directory: "/".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            draft_model: None,
+        },
+        proof: Some(HostSessionProof {
+            host_session_id: "h".into(),
+            boot_id: "b".into(),
+            host_incarnation: "i".into(),
+        }),
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    }
+}
+
+#[test]
+fn archive_reloads_only_published_private_receipts_for_this_boot() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let original = archived_source();
+    let boot = original.proof.as_ref().unwrap().boot_id.clone();
+    let mut current = original.clone();
+    current.launch.session_id = Some("confirmed-offline-thread".into());
+    let execution = Uuid::new_v4();
+    let bytes = b"opaque queue payload";
+    let archive = Archive::new(root.path(), boot.clone());
+    archive
+        .retain(original.clone(), current.clone(), execution, [1; 32], bytes)
+        .unwrap();
+    let directory = archive.storage.as_ref().unwrap().directory.clone();
+    let path = directory.join(format!("{execution}.receipt"));
+    assert_eq!(
+        directory.metadata().unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let interrupted = directory.join(format!("{STAGING_PREFIX}interrupted"));
+    fs::write(&interrupted, b"partial").unwrap();
+    drop(archive);
+
+    let successor = Archive::new(root.path(), boot);
+    for source in [&original, &current] {
+        assert_eq!(
+            successor.read(source, Some(execution)).unwrap(),
+            ReceiptLookup::Found(bytes.to_vec())
+        );
+        assert_eq!(
+            successor.read(source, Some(Uuid::new_v4())).unwrap(),
+            ReceiptLookup::MissingExecution
+        );
+    }
+    assert!(!interrupted.exists());
+    drop(successor);
+
+    let rebooted = Archive::new(root.path(), BootId::new("different-boot"));
+    assert_eq!(
+        rebooted.read(&current, Some(execution)).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn archive_v1_receipt_golden_bytes() {
+    use std::fmt::Write as _;
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let source = archived_source();
+    let archive = Archive::new(root.path(), "b".into());
+    let execution = Uuid::from_u128(2);
+    let bytes = encode(&ExitedQueue {
+        messages: vec![crate::chat::QueuedMessage::new("q".into(), "x".into())],
+        account_scope: None,
+        confirmed_session: None,
+    })
+    .unwrap();
+    archive
+        .retain(source.clone(), source.clone(), execution, [3; 32], &bytes)
+        .unwrap();
+    let path = archive
+        .storage
+        .as_ref()
+        .unwrap()
+        .directory
+        .join(format!("{execution}.receipt"));
+    let mut actual = String::new();
+    for byte in fs::read(&path).unwrap() {
+        write!(actual, "{byte:02x}").unwrap();
+    }
+    assert_eq!(
+        actual,
+        concat!(
+            "4341475155455545010000007c10000000000000000000000000000000010301",
+            "7000012f00000000010168016201690000001000000000000000000000000000",
+            "00000103017000012f0000000001016801620169000000100000000000000000",
+            "0000000000000002030303030303030303030303030303030303030303030303",
+            "03030303030303030a010171017801010000006c2427def189e527",
+            "29b57c9005a356f232a3d73e2edf661ea54be28ad0e548ec",
+        )
+    );
+    let successor = Archive::new(root.path(), "b".into());
+    assert_eq!(
+        successor.read(&source, Some(execution)).unwrap(),
+        ReceiptLookup::Found(bytes)
+    );
+}
+
+#[test]
+fn archive_reaps_corrupt_receipts_and_old_quarantine() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let source = archived_source();
+    let archive = Archive::new(root.path(), "b".into());
+    let storage = archive.storage.as_ref().unwrap();
+    let good = Uuid::new_v4();
+    archive
+        .retain(source.clone(), source.clone(), good, [0; 32], b"good")
+        .unwrap();
+    let damaged: Vec<_> = [0, 1, 2, 3]
+        .into_iter()
+        .map(|case| {
+            let mut other = source.clone();
+            other.id = TerminalId::new();
+            let receipt = Receipt {
+                original: other.clone(),
+                current: other.clone(),
+                execution: Uuid::new_v4(),
+                queue_identity: [0; 32],
+                size: if case == 3 { usize::MAX } else { 1 },
+            };
+            let (staged, offset) = storage.stage(&receipt, b"x").unwrap();
+            let path = storage
+                .directory
+                .join(format!("{}.receipt", receipt.execution));
+            let file = staged.persist(&path).unwrap();
+            match case {
+                0 => file.write_all_at(&[0], RECEIPT_MAGIC.len() as u64).unwrap(),
+                1 => file.write_all_at(b"y", offset).unwrap(),
+                2 => file.set_len(2).unwrap(),
+                _ => (),
+            }
+            (path, other)
+        })
+        .collect();
+    let quarantined = storage.directory.join("old.invalid");
+    fs::write(&quarantined, b"previously quarantined").unwrap();
+    drop(archive);
+    let successor = Archive::new(root.path(), "b".into());
+    for (path, other) in damaged {
+        assert_eq!(
+            successor.read(&other, None).unwrap(),
+            ReceiptLookup::MissingSource
+        );
+        assert!(!path.exists());
+        assert!(!path.with_extension("invalid").exists());
+    }
+    assert!(!quarantined.exists());
+    assert_eq!(
+        successor.read(&source, Some(good)).unwrap(),
+        ReceiptLookup::Found(b"good".to_vec())
+    );
+    successor.commit(&source, [0; 32]).unwrap();
+    assert_eq!(
+        successor.read(&source, None).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+}
+
+#[test]
+fn archive_restores_newer_receipts_quarantined_by_an_older_daemon() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let archive = Archive::new(root.path(), "b".into());
+    let storage = archive.storage.as_ref().unwrap();
+    crate::secure_file::prepare_private_directory(&storage.directory).unwrap();
+    let future = [&RECEIPT_MAGIC[..], &[RECEIPT_V1 + 1], b"future layout"].concat();
+    let receipt = storage
+        .directory
+        .join(format!("{}.receipt", Uuid::new_v4()));
+    let quarantine = receipt.with_extension("invalid");
+    let mut staged = storage.temporary().unwrap();
+    staged.write_all(&future).unwrap();
+    staged.persist(&quarantine).unwrap();
+
+    // A newer file may already occupy the canonical name. Keep both.
+    let mut staged = storage.temporary().unwrap();
+    staged.write_all(&future).unwrap();
+    let collision = storage
+        .directory
+        .join(format!("{}.receipt", Uuid::new_v4()));
+    let conflicting_quarantine = collision.with_extension("invalid");
+    staged.persist(&conflicting_quarantine).unwrap();
+    let mut staged = storage.temporary().unwrap();
+    let other = [&future[..], b" more"].concat();
+    staged.write_all(&other).unwrap();
+    staged.persist(&collision).unwrap();
+
+    assert!(storage.load(MAX_PENDING_BYTES).unwrap().is_empty());
+    assert_eq!(fs::read(&receipt).unwrap(), future);
+    assert!(!quarantine.exists());
+    assert_eq!(fs::read(&collision).unwrap(), other);
+    assert_eq!(fs::read(&conflicting_quarantine).unwrap(), future);
+}
+
+#[test]
+fn an_unreadable_archive_entry_does_not_block_other_receipts() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let archive = Archive::new(root.path(), "b".into());
+    let source = archived_source();
+    let execution = Uuid::new_v4();
+    archive
+        .retain(source.clone(), source.clone(), execution, [0; 32], b"held")
+        .unwrap();
+    let bad_path = archive
+        .storage
+        .as_ref()
+        .unwrap()
+        .directory
+        .join(format!("{}.receipt", Uuid::new_v4()));
+    let _socket = std::os::unix::net::UnixListener::bind(bad_path).unwrap();
+    drop(archive);
+
+    let successor = Archive::new(root.path(), "b".into());
+    assert_eq!(
+        successor.read(&source, Some(execution)).unwrap(),
+        ReceiptLookup::Found(b"held".to_vec())
+    );
+    let mut another = source;
+    another.id = TerminalId::new();
+    successor
+        .retain(another.clone(), another, Uuid::new_v4(), [0; 32], b"next")
+        .unwrap();
+}
+
+#[test]
+fn archive_recreates_a_removed_directory_and_republishes_open_receipts() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let source = archived_source();
+    let archive = Archive::new(root.path(), "b".into());
+    let previous = Uuid::new_v4();
+    archive
+        .retain(
+            source.clone(),
+            source.clone(),
+            previous,
+            [0; 32],
+            b"held earlier",
+        )
+        .unwrap();
+    let directory = &archive.storage.as_ref().unwrap().directory;
+    fs::remove_dir_all(directory).unwrap();
+    // Another process may already have re-created the path between writes.
+    crate::secure_file::prepare_private_directory(directory).unwrap();
+    let mut other = source.clone();
+    other.id = TerminalId::new();
+    let execution = Uuid::new_v4();
+    archive
+        .retain(other.clone(), other.clone(), execution, [0; 32], b"x")
+        .unwrap();
+    drop(archive);
+    let successor = Archive::new(root.path(), "b".into());
+    assert_eq!(
+        successor.read(&source, Some(previous)).unwrap(),
+        ReceiptLookup::Found(b"held earlier".to_vec())
+    );
+    assert_eq!(
+        successor.read(&other, Some(execution)).unwrap(),
+        ReceiptLookup::Found(b"x".to_vec())
+    );
+}
+
+#[test]
+fn graceful_shutdown_preserves_unlinked_queues_without_another_publication() {
+    use crate::host::state::{HostLock, HostState};
+    use std::sync::Arc;
+
+    for remove_directory in [true, false] {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = archived_source();
+        let proof = source.proof.as_ref().unwrap().clone();
+        let execution = Uuid::new_v4();
+        let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
+        archive
+            .retain(
+                source.clone(),
+                source.clone(),
+                execution,
+                [0; 32],
+                b"return this after daemon replacement",
+            )
+            .unwrap();
+        let directory = &archive.storage.as_ref().unwrap().directory;
+        let path = directory.join(format!("{execution}.receipt"));
+        if remove_directory {
+            fs::remove_dir_all(directory).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+        let mut state = HostState::new(proof.clone());
+        state.exited_queue_archive = Arc::clone(&archive);
+        let host = Arc::new(HostLock::new(state));
+
+        if !remove_directory {
+            // An unrelated file at the receipt path cannot be overwritten
+            // or accepted as our durable copy. Closing the last descriptor
+            // now would leave the successor with neither copy.
+            fs::write(&path, b"unrelated file").unwrap();
+            let mut failure = None;
+            assert!(!crate::host::finish_shutdown_owners(
+                &host,
+                &mut failure,
+                false
+            ));
+            assert!(failure.unwrap().to_string().contains("queued chat input"));
+            assert_eq!(fs::read(&path).unwrap(), b"unrelated file");
+            fs::remove_file(path).unwrap();
+        }
+        let mut failure = None;
+        assert!(crate::host::finish_shutdown_owners(
+            &host,
+            &mut failure,
+            false
+        ));
+        assert!(failure.is_none());
+        drop((host, archive));
+
+        let successor = Archive::new(root.path(), proof.boot_id);
+        assert_eq!(
+            successor.read(&source, Some(execution)).unwrap(),
+            ReceiptLookup::Found(b"return this after daemon replacement".to_vec())
+        );
+    }
+}
+
+#[test]
+fn preservation_requires_a_receipt_the_successor_can_open() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let source = archived_source();
+    let boot = source.proof.as_ref().unwrap().boot_id.clone();
+    let archive = Archive::new(root.path(), boot.clone());
+    let execution = Uuid::new_v4();
+    let bytes = b"retained across shutdown";
+    archive
+        .retain(source.clone(), source.clone(), execution, [0; 32], bytes)
+        .unwrap();
+    let directory = &archive.storage.as_ref().unwrap().directory;
+    let path = directory.join(format!("{execution}.receipt"));
+    let other_name = directory.join("another-link");
+    fs::hard_link(&path, &other_name).unwrap();
+
+    let refusal = archive.preserve_on_exit().unwrap_err();
+    assert!(refusal.to_string().contains("singly linked private file"));
+    assert_eq!(
+        archive.read(&source, Some(execution)).unwrap(),
+        ReceiptLookup::Found(bytes.to_vec())
+    );
+    fs::remove_file(other_name).unwrap();
+    archive.preserve_on_exit().unwrap();
+    drop(archive);
+
+    assert_eq!(
+        Archive::new(root.path(), boot)
+            .read(&source, Some(execution))
+            .unwrap(),
+        ReceiptLookup::Found(bytes.to_vec())
+    );
+}
+
+#[test]
+fn upgrade_refuses_until_every_archived_queue_remains_addressable() {
+    use crate::host::state::{HostLock, HostState, prepare_upgrade_with};
+    use crate::upgrade::handoff::Store;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let source = archived_source();
+    let proof = source.proof.as_ref().unwrap().clone();
+    let archive = Arc::new(Archive::new(root.path(), proof.boot_id.clone()));
+    let other_source = Session {
+        id: TerminalId::new(),
+        ..source.clone()
+    };
+    let first = Uuid::new_v4();
+    let later = Uuid::new_v4();
+    for (source, execution, body) in [
+        (&source, first, b"first receipt".as_slice()),
+        (&other_source, later, b"later receipt"),
+    ] {
+        archive
+            .retain(source.clone(), source.clone(), execution, [0; 32], body)
+            .unwrap();
+    }
+    let directory = &archive.storage.as_ref().unwrap().directory;
+    let first_path = directory.join(format!("{first}.receipt"));
+    let later_path = directory.join(format!("{later}.receipt"));
+    fs::remove_file(&later_path).unwrap();
+    BEFORE_RECEIPT_REPUBLICATION.with(|hook| {
+        hook.replace(Some(Box::new(move || fs::remove_file(first_path).unwrap())));
+    });
+
+    let mut state = HostState::new(proof.clone());
+    state.exited_queue_archive = Arc::clone(&archive);
+    let host = Arc::new(HostLock::new(state));
+    let checkpoint = root.path().join("checkpoint");
+    let attempt = || {
+        let capability = host
+            .lock()
+            .unwrap()
+            .shutdown_preflight(Instant::now())
+            .unwrap()
+            .capability;
+        prepare_upgrade_with(&host, capability, || Store::open(&checkpoint))
+    };
+    let failure = attempt().unwrap_err();
+    assert!(
+        failure
+            .message
+            .contains("completed queue receipt changed during recovery")
+    );
+    assert!(Store::open(&checkpoint).unwrap().load().unwrap().is_none());
+    assert!(later_path.is_file());
+    assert_eq!(
+        archive.read(&source, Some(first)).unwrap(),
+        ReceiptLookup::Found(b"first receipt".to_vec())
+    );
+    assert_eq!(attempt().unwrap(), (0, 0));
+    assert!(Store::open(&checkpoint).unwrap().load().unwrap().is_some());
+    drop((host, archive));
+
+    let successor = Archive::new(root.path(), proof.boot_id);
+    assert_eq!(
+        successor.read(&source, Some(first)).unwrap(),
+        ReceiptLookup::Found(b"first receipt".to_vec())
+    );
+    assert_eq!(
+        successor.read(&other_source, Some(later)).unwrap(),
+        ReceiptLookup::Found(b"later receipt".to_vec())
+    );
+}
+
+#[test]
+fn archive_evicts_returned_receipts_then_its_oldest_at_capacity() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let archive = Archive::new(root.path(), "b".into());
+    let retain = |archive: &Archive, position| {
+        let mut source = archived_source();
+        source.id = TerminalId::from_uuid(Uuid::from_u128(position as u128 + 1));
+        let execution = Uuid::new_v4();
+        archive
+            .retain(source.clone(), source.clone(), execution, [0; 32], b"x")
+            .unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(position as u64 + 1);
+        let state = archive.state.lock().unwrap();
+        let file = &state.entries.last().unwrap().file;
+        file.set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        (source, execution)
+    };
+    let initial: Vec<_> = (0..MAX_ARCHIVED_RECEIPTS)
+        .map(|i| retain(&archive, i))
+        .collect();
+    let storage = archive.storage.as_ref().unwrap();
+    let future_id = Uuid::new_v4();
+    let future = storage.directory.join(format!("{future_id}.receipt"));
+    let future_bytes = [&RECEIPT_MAGIC[..], &[RECEIPT_V1 + 1], b"future layout"].concat();
+    let mut staged = storage.temporary().unwrap();
+    staged.write_all(&future_bytes).unwrap();
+    let file = staged.persist(&future).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+        .unwrap();
+
+    let over_limit = storage
+        .directory
+        .join(format!("{}.receipt", Uuid::new_v4()));
+    let mut staged = storage.temporary().unwrap();
+    staged.write_all(&RECEIPT_MAGIC).unwrap();
+    staged.write_all(&[RECEIPT_V1]).unwrap();
+    let file = staged.persist(&over_limit).unwrap();
+    file.set_times(fs::FileTimes::new().set_modified(SystemTime::UNIX_EPOCH))
+        .unwrap();
+    drop(archive);
+    let successor = Archive::new(root.path(), "b".into());
+    assert!(matches!(
+        successor.read(&initial[0].0, None).unwrap(),
+        ReceiptLookup::Found(_)
+    ));
+    assert!(!over_limit.exists());
+    assert_eq!(fs::read(&future).unwrap(), future_bytes);
+    let mut conflicting = archived_source();
+    conflicting.id = TerminalId::new();
+    assert!(
+        successor
+            .retain(conflicting.clone(), conflicting, future_id, [0; 32], b"x")
+            .is_err()
+    );
+    assert_eq!(fs::read(&future).unwrap(), future_bytes);
+    assert_eq!(
+        successor.state.lock().unwrap().entries.len(),
+        MAX_ARCHIVED_RECEIPTS
+    );
+    assert!(matches!(
+        successor.read(&initial[0].0, None).unwrap(),
+        ReceiptLookup::Found(_)
+    ));
+    successor.mark_returned(initial[1].1);
+    retain(&successor, MAX_ARCHIVED_RECEIPTS);
+    assert_eq!(
+        successor.read(&initial[1].0, None).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+    assert!(matches!(
+        successor.read(&initial[0].0, None).unwrap(),
+        ReceiptLookup::Found(_)
+    ));
+    let (newest, _) = retain(&successor, MAX_ARCHIVED_RECEIPTS + 1);
+    assert_eq!(
+        successor.read(&initial[0].0, None).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+    assert!(matches!(
+        successor.read(&newest, None).unwrap(),
+        ReceiptLookup::Found(_)
+    ));
+    let newest_bytes = successor
+        .state
+        .lock()
+        .unwrap()
+        .entries
+        .last()
+        .unwrap()
+        .disk_bytes();
+    {
+        let _writer = successor.writer.lock().unwrap();
+        successor.trim(newest_bytes).unwrap();
+    }
+    assert_eq!(successor.state.lock().unwrap().entries.len(), 1);
+    drop(successor);
+    let restarted = Archive::new(root.path(), "b".into());
+    assert_eq!(
+        restarted.read(&initial[0].0, None).unwrap(),
+        ReceiptLookup::MissingSource
+    );
+    assert!(matches!(
+        restarted.read(&newest, None).unwrap(),
+        ReceiptLookup::Found(_)
+    ));
+}
+
+#[test]
+fn restore_keeps_smaller_receipts_that_fit_after_a_byte_limit_eviction() {
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let archive = Archive::new(root.path(), "b".into());
+    let mut ids = Vec::new();
+    for (index, payload) in [
+        &b"a"[..],
+        &b"too large for the remaining budget"[..],
+        &b"b"[..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut source = archived_source();
+        source.id = TerminalId::new();
+        let execution = Uuid::new_v4();
+        archive
+            .retain(source.clone(), source, execution, [0; 32], payload)
+            .unwrap();
+        let state = archive.state.lock().unwrap();
+        let entry = state.entries.last().unwrap();
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(index as u64 + 1);
+        entry
+            .file
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        ids.push((execution, entry.disk_bytes()));
+    }
+    let storage = archive.storage.as_ref().unwrap();
+    let restored = storage.load(ids[0].1 + ids[2].1).unwrap();
+    assert_eq!(
+        restored
+            .iter()
+            .map(|entry| entry.receipt.execution)
+            .collect::<Vec<_>>(),
+        [ids[0].0, ids[2].0]
+    );
+    assert!(
+        !storage
+            .directory
+            .join(format!("{}.receipt", ids[1].0))
+            .exists()
+    );
+}
+
+#[test]
+fn archive_acknowledgement_and_resident_return_race_publication() {
+    for mark_resident in [false, true] {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let archive = Archive::new(root.path(), "b".into());
+        let source = archived_source();
+        let execution = Uuid::new_v4();
+        let receipt = Receipt {
+            original: source.clone(),
+            current: source.clone(),
+            execution,
+            queue_identity: [0; 32],
+            size: 1,
+        };
+        let storage = archive.storage.as_ref().unwrap();
+        let path = storage.directory.join(format!("{execution}.receipt"));
+        let writer = archive.writer.lock().unwrap();
+        archive.load().unwrap();
+        let (staged, offset) = storage.stage(&receipt, b"x").unwrap();
+        std::thread::scope(|scope| {
+            let (started, ready) = std::sync::mpsc::channel();
+            let archive = &archive;
+            let source = &source;
+            scope.spawn(move || {
+                if mark_resident {
+                    archive.mark_returned(execution);
+                }
+                assert!(archive.writer.try_lock().is_err());
+                started.send(()).unwrap();
+                archive.commit(source, [0; 32]).unwrap();
+            });
+            ready.recv().unwrap();
+            archive.publish(storage, staged, receipt, offset).unwrap();
+            assert_eq!(path.exists(), !mark_resident);
+            drop(writer);
+        });
+        assert!(!path.exists());
+        let successor = Archive::new(root.path(), "b".into());
+        assert_eq!(
+            successor.read(&source, None).unwrap(),
+            ReceiptLookup::MissingSource
+        );
+    }
+}
+
+#[test]
+fn a_reconnected_resume_gets_a_new_transfer_after_disconnect_or_timeout() {
+    let mut transfers = Transfers::default();
+    let now = Instant::now();
+    let source = TerminalId::new();
+    let bytes = || vec![1; EXITED_QUEUE_PAGE_BYTES + 1];
+    let first = transfers.begin(1, source, bytes(), now).unwrap();
+    transfers.remove(1);
+    let next = EXITED_QUEUE_PAGE_BYTES as u32;
+    assert!(transfers.read(1, source, first.receipt, next, now).is_err());
+
+    let second = transfers.begin(2, source, bytes(), now).unwrap();
+    assert_ne!(second.receipt, first.receipt);
+    let expired = now + PAGE_TIMEOUT;
+    assert!(
+        transfers
+            .read(2, source, second.receipt, next, expired)
+            .unwrap_err()
+            .retryable
+    );
+    assert!(transfers.active.is_empty());
+    let third = transfers.begin(2, source, bytes(), expired).unwrap();
+    assert_ne!(third.receipt, second.receipt);
+    assert_eq!(third.bytes, first.bytes);
+    assert!(
+        transfers
+            .read(2, source, third.receipt, next, expired)
+            .is_ok()
+    );
+}

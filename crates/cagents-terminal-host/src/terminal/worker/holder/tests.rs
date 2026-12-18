@@ -1,0 +1,1932 @@
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancelled_holder_the_reaper_cannot_take_is_still_reaped() {
+    let child = std::process::Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    let reservation = crate::daemon::child_reaper::reserve().unwrap();
+    super::reap_cancelled_holder(child, reservation);
+    // An unreaped child stays in /proc as a zombie; a reaped one is gone.
+    let stat = format!("/proc/{pid}/stat");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while std::path::Path::new(&stat).exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the cancelled holder was left unreaped"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+use super::*;
+
+/// A pin of a child that has already been reaped.
+fn reaped_child_pin() -> PinnedChild {
+    let mut child = Command::new("true").spawn().unwrap();
+    let pin = PinnedChild::of(&child).unwrap();
+    child.wait().unwrap();
+    pin
+}
+
+#[test]
+fn failed_adoption_commit_acknowledgement_keeps_unconsumed_replay() {
+    let (successor, holder) = UnixStream::pair().unwrap();
+    send(&successor, &Request::CommitAdoption, &[]).unwrap();
+    // The request remains queued after close. Darwin can still accept
+    // writes after the peer only shuts down its read half.
+    drop(successor);
+    let body = serde_json::to_vec(&Request::CommitAdoption).unwrap();
+    let mut frame = vec![0; 4 + body.len()];
+    // SAFETY: the buffer is writable, the socket is live, and MSG_PEEK
+    // leaves the queued request available to attend.
+    let queued = unsafe {
+        libc::recv(
+            holder.as_raw_fd(),
+            frame.as_mut_ptr().cast(),
+            frame.len(),
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    assert_eq!(queued, frame.len() as isize);
+    assert_eq!(frame[..4], (body.len() as u32).to_le_bytes());
+    assert_eq!(frame[4..], body);
+    let mut replay = Some(Replay {
+        screen: "screen".into(),
+        output: b"orphan-output".to_vec(),
+        ..Replay::default()
+    });
+    let expected = replay.clone();
+    // An already reaped root is never polled; its pin is ignored.
+    let mut root = PtyRoot {
+        pid: 0,
+        pin: reaped_child_pin(),
+        exit: Some(0),
+        private_tmp: None,
+        activity: None,
+        orphans: None,
+        conversation_reports: None,
+    };
+    let result = attend(&holder, &mut root, &mut None, &mut replay, None);
+    assert!(matches!(result, Attendance::Lost));
+    assert_eq!(replay, expected);
+
+    let (successor, holder) = UnixStream::pair().unwrap();
+    send(&successor, &Request::CommitAdoption, &[]).unwrap();
+    send(&successor, &Request::Release, &[]).unwrap();
+    let result = attend(&holder, &mut root, &mut None, &mut replay, None);
+    assert!(matches!(result, Attendance::Release));
+    assert!(matches!(
+        receive::<Report>(&successor).unwrap(),
+        Some((Report::AdoptionCommitted, _))
+    ));
+    assert!(replay.is_none());
+}
+
+#[test]
+fn registered_orphans_keep_live_and_completed_results_without_a_deadline() {
+    let now = Instant::now();
+    assert_eq!(orphan_deadline(false, now), Some(now + ADOPTION_GRACE));
+    assert_eq!(orphan_deadline(true, now), None);
+    assert_eq!(orphan_deadline(true, now + ADOPTION_GRACE * 100), None);
+}
+
+#[test]
+fn an_older_adopter_receives_only_the_original_terminal_descriptors() {
+    let (successor, holder) = UnixStream::pair().unwrap();
+    // Requests from before report custody do not have an opt-in field.
+    send(
+        &successor,
+        &serde_json::json!({"Attach": {"protocol": PROTOCOL}}),
+        &[],
+    )
+    .unwrap();
+    let report_directory = tempfile::tempdir().unwrap();
+    crate::secure_file::prepare_private_directory(report_directory.path()).unwrap();
+    let mut command = command("true");
+    let endpoint = Endpoint::bind_in(report_directory.path(), &mut command).unwrap();
+    let directory = pin_launch_directory(&command).unwrap();
+    let master = tempfile::tempfile().unwrap();
+    let root = PinnedProcess::open(std::process::id()).unwrap();
+    assert_eq!(
+        hand_over(
+            &holder,
+            master.as_raw_fd(),
+            std::process::id() as i32,
+            &root,
+            None,
+            &Replay::default(),
+            None,
+            &mut None,
+            &directory,
+            false,
+            None,
+            Some(&endpoint),
+        )
+        .unwrap(),
+        Some(false)
+    );
+    let (reply, rights) = receive::<Report>(&successor).unwrap().unwrap();
+    assert!(matches!(
+        reply,
+        Report::Attached {
+            report_token: None,
+            ..
+        }
+    ));
+    assert_eq!(rights.len(), 2 + usize::from(cfg!(target_os = "linux")));
+}
+
+#[test]
+fn an_adopter_that_stops_reading_cannot_hold_the_output_loop_forever() {
+    let (successor, holder) = UnixStream::pair().unwrap();
+    let limit: libc::c_int = 4096;
+    // Keep the kernel buffer much smaller than the bounded replay frame.
+    assert_eq!(
+        unsafe {
+            libc::setsockopt(
+                holder.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&limit as *const libc::c_int).cast(),
+                std::mem::size_of_val(&limit) as _,
+            )
+        },
+        0
+    );
+    send(
+        &successor,
+        &Request::Attach {
+            protocol: PROTOCOL,
+            recovery: None,
+            protect_replay: false,
+            history_version: 0,
+            conversation_reports: false,
+        },
+        &[],
+    )
+    .unwrap();
+    let descriptor = tempfile::tempfile().unwrap();
+    let root = PinnedProcess::open(std::process::id()).unwrap();
+    let directory = pin_launch_directory(&command("true")).unwrap();
+    let started = Instant::now();
+    // The successor stays open and never reads, so only the deadline can
+    // end the handover.
+    let error = crate::test_timing::returns("the handover", move || {
+        hand_over(
+            &holder,
+            descriptor.as_raw_fd(),
+            1,
+            &root,
+            None,
+            &Replay {
+                output: vec![b'x'; DETACHED_OUTPUT],
+                ..Replay::default()
+            },
+            None,
+            &mut None,
+            &directory,
+            false,
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string()
+    });
+    assert_eq!(error, "descriptor frame deadline expired");
+    assert!(started.elapsed() >= HANDOVER_TIMEOUT);
+    drop(successor);
+}
+
+fn command(script: &str) -> CommandBuilder {
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args(["-c", script]);
+    command.cwd("/");
+    command
+}
+
+fn size() -> PtySize {
+    PtySize {
+        rows: 24,
+        cols: 80,
+        pixel_width: 0,
+        pixel_height: 0,
+    }
+}
+
+fn read_until(master: &PtyMaster, needle: &str) -> String {
+    let mut file = File::from(master.duplicate().unwrap());
+    let mut output = Vec::new();
+    let mut buffer = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !String::from_utf8_lossy(&output).contains(needle) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "did not receive {needle:?}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        let mut ready = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Bound test fixture waits even when a shell defers its signal trap.
+        let polled = unsafe {
+            libc::poll(
+                &mut ready,
+                1,
+                remaining.as_millis().min(i32::MAX as u128) as i32,
+            )
+        };
+        if polled == 0 {
+            continue;
+        }
+        if polled < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            panic!("poll fixture: {}", io::Error::last_os_error());
+        }
+        match file.read(&mut buffer) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => output.extend_from_slice(&buffer[..read]),
+        }
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+
+fn holder_pid(held: &Held) -> u32 {
+    held.holder.process.as_ref().unwrap().child.id()
+}
+
+#[cfg(target_os = "linux")]
+fn alive(pid: libc::pid_t) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            let state = stat
+                .rsplit_once(')')?
+                .1
+                .split_whitespace()
+                .next()?
+                .to_owned();
+            Some(state != "Z" && state != "X")
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn alive(pid: libc::pid_t) -> bool {
+    match PinnedProcess::open(pid as u32) {
+        Ok(pin) => !pin.exited().unwrap(),
+        Err(error)
+            if error.raw_os_error() == Some(libc::ESRCH)
+                || error.kind() == io::ErrorKind::NotFound =>
+        {
+            false
+        }
+        Err(error) => panic!("cannot observe process {pid}: {error}"),
+    }
+}
+
+fn wait_gone(pid: libc::pid_t) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "process {pid} outlived its terminal"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_message_carries_its_descriptors() {
+    let (left, right) = UnixStream::pair().unwrap();
+    let (read, write) = std::io::pipe().unwrap();
+    send(
+        &left,
+        &Report::Started {
+            protocol: PROTOCOL,
+            pid: 7,
+            launch_directory: None,
+            root_started: None,
+            adopts_orphans: false,
+            report_token: None,
+        },
+        &[write.as_raw_fd()],
+    )
+    .unwrap();
+    send(&left, &Report::Exited { wait_status: 3 }, &[]).unwrap();
+    drop(write);
+
+    let (report, descriptors) = receive::<Report>(&right).unwrap().unwrap();
+    assert!(matches!(report, Report::Started { pid: 7, .. }));
+    let [passed]: [OwnedFd; 1] = descriptors.try_into().unwrap();
+    let mut passed = std::io::PipeWriter::from(passed);
+    std::io::Write::write_all(&mut passed, b"through").unwrap();
+    drop(passed);
+    let mut text = String::new();
+    (&read).read_to_string(&mut text).unwrap();
+    assert_eq!(text, "through");
+
+    let (report, descriptors) = receive::<Report>(&right).unwrap().unwrap();
+    assert!(matches!(report, Report::Exited { wait_status: 3 }));
+    assert!(descriptors.is_empty());
+    drop(left);
+    assert!(receive::<Report>(&right).unwrap().is_none());
+}
+
+#[test]
+fn pinned_directory_before_launch_survives_replacement_for_relative_program_and_path() {
+    const CHILD: &str = "CAGENTS_PINNED_DIRECTORY_CASE";
+    const PRESENCE: &str = "CAGENTS_PINNED_DIRECTORY_AUTH_PRESENT";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let stdout_path = directory.path().join("stdout.log");
+        let stderr_path = directory.path().join("stderr.log");
+        let present = std::env::var_os(crate::agent_execution::AUTHORITY_ENV).is_some();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "terminal::worker::holder::tests::pinned_directory_before_launch_survives_replacement_for_relative_program_and_path", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").env(PRESENCE, present.to_string())
+            .stdin(Stdio::null())
+            .stdout(File::create(&stdout_path).unwrap())
+            .stderr(File::create(&stderr_path).unwrap()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                break child.wait().unwrap();
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let stdout = std::fs::read_to_string(&stdout_path).unwrap();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+        print!("{stdout}");
+        eprint!("{stderr}");
+        if !status.success() {
+            eprintln!("saved exact child logs: {}", directory.keep().display());
+        }
+        assert!(status.success(), "isolated pinned launch control failed");
+        return;
+    }
+    assert_eq!(
+        std::env::var(PRESENCE).unwrap(),
+        std::env::var_os(crate::agent_execution::AUTHORITY_ENV)
+            .is_some()
+            .to_string()
+    );
+    let original_cwd = File::open(".").unwrap();
+    for relative_path in [false, true] {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let original = directory.path().join("launch");
+        let moved = directory.path().join("moved");
+        std::fs::create_dir_all(original.join("bin")).unwrap();
+        std::fs::write(original.join("payload"), "ORIGINAL_PAYLOAD\n").unwrap();
+        let program = original.join("bin/probe");
+        #[cfg(target_os = "linux")]
+        let stat = "/usr/bin/stat -Lc 'PIN_ID:%d:%i' .";
+        #[cfg(target_os = "macos")]
+        let stat = "/usr/bin/stat -f 'PIN_ID:%d:%i' .";
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\n{{ {stat}; /bin/cat payload; }} > observed\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = CommandBuilder::new(if relative_path {
+            "probe"
+        } else {
+            "./bin/probe"
+        });
+        command.cwd(&original);
+        command.env("PATH", "bin:/usr/bin:/bin");
+        let pin = pin_launch_directory(&command).unwrap();
+        std::fs::rename(&original, &moved).unwrap();
+        std::fs::create_dir_all(original.join("bin")).unwrap();
+        std::fs::write(original.join("payload"), "REPLACEMENT_PAYLOAD\n").unwrap();
+        std::fs::write(
+            original.join("bin/probe"),
+            "#!/bin/sh\nprintf 'REPLACEMENT_EXEC\\n'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            original.join("bin/probe"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        // This is a dedicated exact self-exec case; never a UI/daemon cwd.
+        enter_launch_directory(&mut command, &pin).unwrap();
+        let (parked, mut child, _master) = launch::ParkedRoot::prepare(command, size()).unwrap();
+        parked
+            .start(None, Instant::now() + START_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let output = std::fs::read_to_string(moved.join("observed")).unwrap();
+        assert!(
+            output.contains(&format!("PIN_ID:{}:{}", pin.0.device, pin.0.inode)),
+            "{output}"
+        );
+        assert!(output.contains("ORIGINAL_PAYLOAD"), "{output}");
+        assert!(!output.contains("REPLACEMENT"), "{output}");
+        assert_eq!(
+            crate::agent_execution::DirectoryIdentity::from_metadata(&pin.1.metadata().unwrap()),
+            pin.0
+        );
+        assert_eq!(unsafe { libc::fchdir(original_cwd.as_raw_fd()) }, 0);
+    }
+}
+
+#[test]
+fn terminal_holder_spawns_in_the_directory_passed_by_host() {
+    let directory = tempfile::tempdir().unwrap();
+    let requested = directory.path().join("requested");
+    let original = directory.path().join("original");
+    std::fs::create_dir(&requested).unwrap();
+    let mut command = command("echo started > launch-marker; echo ready; read line");
+    command.cwd(&requested);
+    let (identity, approved) = pin_launch_directory(&command).unwrap();
+    std::fs::rename(&requested, &original).unwrap();
+    std::fs::create_dir(&requested).unwrap();
+
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let held = spawn_recoverable(command, size(), exits, None, false, Some(approved)).unwrap();
+    read_until(&held.master, "ready");
+    assert_eq!(held.launch_directory.as_ref().unwrap().0, identity);
+    assert!(original.join("launch-marker").is_file());
+    assert!(!requested.join("launch-marker").exists());
+}
+
+#[test]
+fn adopted_terminal_transfers_the_same_original_launch_directory_and_child() {
+    let directory = tempfile::tempdir().unwrap();
+    let original = directory.path().join("launch");
+    let moved = directory.path().join("moved");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::write(original.join("payload"), "ORIGINAL_PAYLOAD\n").unwrap();
+    #[cfg(target_os = "linux")]
+    let stat = "/usr/bin/stat -Lc 'PIN_ID:%d:%i' .";
+    #[cfg(target_os = "macos")]
+    let stat = "/usr/bin/stat -f 'PIN_ID:%d:%i' .";
+    let mut command = command(&format!(
+        "echo started >> launches; {stat}; echo ready; read line; /bin/cat payload; echo PIN_DONE"
+    ));
+    command.cwd(&original);
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let mut held = spawn(command, size(), exits).unwrap();
+    let pin = held.launch_directory.as_ref().unwrap().clone();
+    let child = registry::Process::read(held.child.pid()).unwrap();
+    let holder = registry::Process::read(holder_pid(&held) as i32).unwrap();
+    assert!(
+        read_until(&held.master, "ready")
+            .contains(&format!("PIN_ID:{}:{}", pin.0.device, pin.0.inode))
+    );
+    std::fs::rename(&original, &moved).unwrap();
+    std::fs::create_dir(&original).unwrap();
+    std::fs::write(original.join("payload"), "REPLACEMENT_PAYLOAD\n").unwrap();
+    let socket = directory.path().join("holder.sock");
+    held.holder
+        .detach(&socket, b"original screen", None)
+        .unwrap();
+    drop(held);
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let adopted = adopt(&socket, exits).unwrap();
+    assert_eq!(
+        registry::Process::read(adopted.held.child.pid()).unwrap(),
+        child
+    );
+    let peer = peer_credentials(&adopted.held.holder.control).unwrap();
+    assert_eq!(registry::Process::read(peer.pid as i32).unwrap(), holder);
+    let adopted_pin = adopted.held.launch_directory.as_ref().unwrap();
+    assert_eq!(adopted_pin.0, pin.0);
+    assert_eq!(
+        crate::agent_execution::DirectoryIdentity::from_metadata(
+            &adopted_pin.1.metadata().unwrap()
+        ),
+        pin.0
+    );
+    assert_ne!(
+        crate::agent_execution::DirectoryIdentity::from_metadata(
+            &std::fs::metadata(&original).unwrap()
+        ),
+        pin.0
+    );
+    assert_ne!(
+        unsafe { libc::fcntl(adopted_pin.1.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
+        0
+    );
+    let mut writer = File::from(adopted.held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"continue\n").unwrap();
+    let output = read_until(&adopted.held.master, "PIN_DONE");
+    assert!(output.contains("ORIGINAL_PAYLOAD"), "{output}");
+    assert!(!output.contains("REPLACEMENT_PAYLOAD"));
+    assert_eq!(
+        exited
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    drop(adopted);
+    assert_eq!(
+        std::fs::read_to_string(moved.join("launches")).unwrap(),
+        "started\n"
+    );
+    assert_eq!(
+        crate::agent_execution::DirectoryIdentity::from_metadata(&pin.1.metadata().unwrap()),
+        pin.0
+    );
+}
+
+#[test]
+fn anonymous_malformed_pin_refusal_never_releases_the_original() {
+    const CHILD: &str = "CAGENTS_ANONYMOUS_PIN_REFUSAL_CASE";
+    const PRESENCE: &str = "CAGENTS_ANONYMOUS_PIN_REFUSAL_AUTH_PRESENT";
+    if std::env::var_os(CHILD).is_none() {
+        // A pre-fix refusal could signal the socket peer. Keep that peer
+        // in an exact self-exec child, never the parent test process.
+        let directory = tempfile::tempdir().unwrap();
+        let stdout_path = directory.path().join("stdout.log");
+        let stderr_path = directory.path().join("stderr.log");
+        let present = std::env::var_os(crate::agent_execution::AUTHORITY_ENV).is_some();
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "terminal::worker::holder::tests::anonymous_malformed_pin_refusal_never_releases_the_original", "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1").env(PRESENCE, present.to_string())
+            .stdin(Stdio::null())
+            .stdout(File::create(&stdout_path).unwrap())
+            .stderr(File::create(&stderr_path).unwrap()).spawn().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                break child.wait().unwrap();
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let stdout = std::fs::read_to_string(&stdout_path).unwrap();
+        let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+        print!("{stdout}");
+        eprint!("{stderr}");
+        if !status.success() {
+            eprintln!("saved exact child logs: {}", directory.keep().display());
+        }
+        assert!(status.success(), "anonymous pin refusal control failed");
+        return;
+    }
+    assert_eq!(
+        std::env::var(PRESENCE).unwrap(),
+        std::env::var_os(crate::agent_execution::AUTHORITY_ENV)
+            .is_some()
+            .to_string()
+    );
+    let directory = tempfile::tempdir().unwrap();
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = spawn(
+        command("echo ready; read line; echo ORIGINAL_SURVIVED"),
+        size(),
+        exits,
+    )
+    .unwrap();
+    assert!(read_until(&held.master, "ready").contains("ready"));
+    let original_pid = held.child.pid();
+    let master = held.master.duplicate().unwrap();
+    let root = held.child.duplicate_pin().unwrap();
+    let invalid_directory = tempfile::tempfile().unwrap();
+    let expected = pin_launch_directory(&command("true")).unwrap().0;
+    let socket = directory.path().join("anonymous.sock");
+    let listener = crate::descriptor::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        let (control, _) = crate::descriptor::accept(&listener).unwrap();
+        control
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (request, rights) = receive::<Request>(&control).unwrap().unwrap();
+        assert!(matches!(
+            request,
+            Request::Attach {
+                protocol: PROTOCOL,
+                recovery: None,
+                ..
+            }
+        ));
+        assert!(rights.is_empty());
+        crate::descriptor_frame::send_json_with_fds_until(
+            &control,
+            &Report::Attached {
+                protocol: PROTOCOL,
+                pid: original_pid,
+                exited: None,
+                screen: String::new(),
+                output: String::new(),
+                screen_lost: false,
+                replay_history: false,
+                launch_directory: Some(expected),
+                root_started: RootPin::started(&root),
+                adopts_orphans: false,
+                report_token: None,
+            },
+            &[master.as_fd()]
+                .into_iter()
+                .chain(RootPin::rights(&root))
+                .chain([invalid_directory.as_fd()])
+                .collect::<Vec<_>>(),
+            Instant::now() + Duration::from_secs(5),
+            MAX_FRAME as usize,
+            3,
+            crate::descriptor_frame::FrameByteOrder::LittleEndian,
+        )
+        .unwrap();
+        // EOF proves the refused setup dropped the connection without
+        // sending Release/ReleaseProved or any other control request.
+        assert!(receive::<Request>(&control).unwrap().is_none());
+    });
+    let (refused_exits, _refused_exited) = crossbeam_channel::bounded(1);
+    let error = match adopt(&socket, refused_exits) {
+        Ok(_) => panic!("regular file accepted as a launch directory"),
+        Err(error) => error,
+    };
+    assert!(error.contains("launch directory"), "{error}");
+    server.join().unwrap();
+    assert!(alive(original_pid));
+    assert!(!held.child.exited_within(Duration::ZERO).unwrap());
+    let mut input = File::from(held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut input, b"continue\n").unwrap();
+    assert!(read_until(&held.master, "ORIGINAL_SURVIVED").contains("ORIGINAL_SURVIVED"));
+    assert_eq!(
+        exited
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .exit_code(),
+        0
+    );
+    drop(held);
+}
+
+#[test]
+fn legacy_and_malformed_launch_directory_descriptors_never_become_provenance() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = File::open(directory.path()).unwrap();
+    let identity =
+        crate::agent_execution::DirectoryIdentity::from_metadata(&file.metadata().unwrap());
+    // The root is this test process, whose pin Linux sends as a pidfd.
+    let root = PinnedProcess::open(std::process::id()).unwrap();
+    let decode = |protocol, identity, descriptors| {
+        decode_held_descriptors(
+            protocol,
+            std::process::id() as libc::pid_t,
+            RootPin::started(&root),
+            identity,
+            descriptors,
+        )
+    };
+    let fds = |with_directory: bool| {
+        let mut descriptors = vec![OwnedFd::from(tempfile::tempfile().unwrap())];
+        descriptors.extend(
+            RootPin::rights(&root)
+                .into_iter()
+                .map(|right| right.try_clone_to_owned().unwrap()),
+        );
+        if with_directory {
+            descriptors.push(OwnedFd::from(file.try_clone().unwrap()));
+        }
+        descriptors
+    };
+    for protocol in 2..=4 {
+        assert!(decode(protocol, None, fds(false)).unwrap().2.is_none());
+        assert!(decode(protocol, Some(identity), fds(true)).is_err());
+    }
+    for unsupported in [0, 1, 6] {
+        assert!(decode(unsupported, Some(identity), fds(true)).is_err());
+    }
+    assert!(decode(5, None, fds(true)).is_err());
+    assert!(decode(5, Some(identity), fds(false)).is_err());
+    let wrong = crate::agent_execution::DirectoryIdentity {
+        inode: identity.inode.wrapping_add(1),
+        ..identity
+    };
+    assert!(decode(5, Some(wrong), fds(true)).is_err());
+    let mut regular = fds(false);
+    regular.push(OwnedFd::from(tempfile::tempfile().unwrap()));
+    assert!(decode(5, Some(identity), regular).is_err());
+    assert_eq!(
+        decode(5, Some(identity), fds(true)).unwrap().2.unwrap().0,
+        identity
+    );
+    let not_cloexec = File::open(directory.path()).unwrap();
+    assert_eq!(
+        unsafe { libc::fcntl(not_cloexec.as_raw_fd(), libc::F_SETFD, 0) },
+        0
+    );
+    assert!(checked_launch_directory(identity, Arc::new(not_cloexec)).is_err());
+}
+
+#[test]
+fn an_invalid_explicit_launch_directory_refuses_before_any_root_starts() {
+    let directory = tempfile::tempdir().unwrap();
+    let marker = directory.path().join("started");
+    for cwd in [
+        directory.path().join("missing"),
+        directory.path().join("regular"),
+    ] {
+        if cwd.ends_with("regular") {
+            std::fs::write(&cwd, b"not a directory").unwrap();
+        }
+        let mut command = command(r#"printf started > "$PIN_STARTED""#);
+        command.env("PIN_STARTED", &marker);
+        command.cwd(&cwd);
+        let (exits, _exited) = crossbeam_channel::bounded(1);
+        let error = match spawn(command, size(), exits) {
+            Ok(_) => panic!("invalid cwd launched a root"),
+            Err(error) => error,
+        };
+        assert!(error.contains("pin terminal launch directory"), "{error}");
+        assert!(!marker.exists());
+    }
+    // Truly absent cwd retains portable-pty's selected HOME fallback.
+    let mut command = CommandBuilder::new("/bin/sh");
+    command.args(["-c", "stty -echo; echo HOME_PIN_READY; read line"]);
+    command.env("HOME", directory.path());
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = spawn(command, size(), exits).unwrap();
+    assert_eq!(
+        held.launch_directory.as_ref().unwrap().0,
+        crate::agent_execution::DirectoryIdentity::from_metadata(
+            &std::fs::metadata(directory.path()).unwrap()
+        )
+    );
+    read_until(&held.master, "HOME_PIN_READY");
+    let mut writer = File::from(held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"\n").unwrap();
+    assert_eq!(
+        exited
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .exit_code(),
+        0
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn the_exact_pty_foreground_group_can_differ_from_its_root() {
+    let mut fixture = CommandBuilder::new("/bin/bash");
+    fixture.args([
+        "-c",
+        r#"set -m; /bin/bash -c 'printf "job:%d ready\n" "$$"; IFS= read -r line'; printf "job-finished\n""#,
+    ]);
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = spawn(fixture, size(), exits).unwrap();
+    let output = read_until(&held.master, " ready");
+    let job = output
+        .lines()
+        .find_map(|line| line.strip_prefix("job:")?.strip_suffix(" ready"))
+        .unwrap()
+        .parse::<libc::pid_t>()
+        .unwrap();
+    assert_ne!(job, held.child.pid());
+    assert_eq!(held.child.foreground_group(&held.master), Some(job));
+
+    let mut writer = File::from(held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"\n").unwrap();
+    assert!(read_until(&held.master, "job-finished").contains("job-finished"));
+    assert_eq!(
+        exited
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .exit_code(),
+        0
+    );
+}
+
+#[test]
+fn a_held_root_runs_on_the_passed_pty_and_reports_its_exit() {
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = spawn(
+        command("stty -echo; stty size; read line; exit 7"),
+        size(),
+        exits,
+    )
+    .unwrap();
+    assert!(held.child.unreaped());
+    crate::daemon::process_scope::test_support::assert_separate(
+        holder_pid(&held),
+        held.child.pid() as u32,
+    );
+    assert!(read_until(&held.master, "24 80").contains("24 80"));
+
+    held.master
+        .resize(PtySize {
+            rows: 30,
+            cols: 100,
+            ..size()
+        })
+        .unwrap();
+    let mut writer = File::from(held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"\n").unwrap();
+
+    let status = exited
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.exit_code(), 7);
+    assert!(!held.child.unreaped());
+}
+
+#[test]
+fn crash_redraw_notifies_the_live_foreground_without_changing_dimensions() {
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let held = spawn(
+        command("trap 'echo redraw; stty size' WINCH; echo ready; while :; do read line; done"),
+        size(),
+        exits,
+    )
+    .unwrap();
+    read_until(&held.master, "ready");
+    held.master.request_redraw().unwrap();
+    // Some shells defer traps while their read builtin waits for a whole
+    // line. Release that wait; only SIGWINCH can print the redraw marker.
+    let mut input = File::from(held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut input, b"\n").unwrap();
+    let output = read_until(&held.master, "24 80");
+    assert!(output.contains("redraw"));
+    let mut actual: libc::winsize = unsafe { std::mem::zeroed() };
+    assert_eq!(
+        unsafe { libc::ioctl(held.master.as_raw_fd(), libc::TIOCGWINSZ, &mut actual) },
+        0
+    );
+    assert_eq!(
+        (
+            actual.ws_col,
+            actual.ws_row,
+            actual.ws_xpixel,
+            actual.ws_ypixel
+        ),
+        (
+            size().cols,
+            size().rows,
+            size().pixel_width,
+            size().pixel_height
+        )
+    );
+}
+
+#[test]
+fn the_root_leads_its_own_session_apart_from_its_holder() {
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let held = spawn(command("read line"), size(), exits).unwrap();
+    #[cfg(target_os = "linux")]
+    let session = |pid: u32| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let fields: Vec<_> = stat
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .split_whitespace()
+            .collect();
+        (
+            fields[1].parse::<i32>().unwrap(),
+            fields[3].parse::<i32>().unwrap(),
+        )
+    };
+    #[cfg(target_os = "macos")]
+    let session = |pid: u32| {
+        let record = crate::process::table::record(pid as libc::pid_t).unwrap();
+        (record.bsd.pbsi_ppid as libc::pid_t, record.session.unwrap())
+    };
+    let holder = holder_pid(&held);
+    let (holder_parent, holder_session) = session(holder);
+    assert_eq!(holder_parent, std::process::id() as i32);
+    assert_eq!(holder_session, holder as i32);
+    let root = held.child.pid();
+    let (root_parent, root_session) = session(root as u32);
+    assert_eq!(root_parent, holder as i32);
+    assert_eq!(root_session, root);
+}
+
+#[test]
+fn same_parent_detach_adopt_close_reaps_the_original_holder_without_other_waits() {
+    let reaper = crate::daemon::child_reaper::TestService::new(1);
+    let directory = tempfile::tempdir().unwrap();
+    struct Unrelated(Child);
+    impl Drop for Unrelated {
+        fn drop(&mut self) {
+            if !matches!(self.0.try_wait(), Ok(Some(_))) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+    }
+    let mut unrelated = Unrelated(
+        Command::new("/bin/sh")
+            .args(["-c", "exit 23"])
+            .spawn()
+            .unwrap(),
+    );
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let mut terminal = command("printf '%s' \"$TMPDIR\" > \"$1\"; echo ready; read line");
+    let observed_tmp = directory.path().join("tmp-path");
+    terminal.args([std::ffi::OsStr::new("fixture"), observed_tmp.as_os_str()]);
+    terminal.env("XDG_RUNTIME_DIR", directory.path());
+    terminal.env("TMPDIR", directory.path());
+    let mut held = spawn_reserved(
+        terminal,
+        size(),
+        exits,
+        None,
+        true,
+        None,
+        reaper.reserve().unwrap(),
+    )
+    .unwrap();
+    read_until(&held.master, "ready");
+    let private_tmp = PathBuf::from(std::fs::read_to_string(observed_tmp).unwrap());
+    assert!(private_tmp.is_dir());
+    let owner = registry::Process::read(holder_pid(&held) as i32).unwrap();
+    let root = registry::Process::read(held.child.pid()).unwrap();
+    assert_eq!(reaper.free(), 0);
+    let socket = directory.path().join("custody.sock");
+    held.holder.detach(&socket, b"screen", None).unwrap();
+    drop(held);
+    assert!(owner.is_current());
+    assert!(root.is_current());
+    assert!(private_tmp.is_dir(), "the detached root still uses TMPDIR");
+    assert_eq!(reaper.retained_custody_error(), None);
+    assert_eq!(
+        reaper.free(),
+        0,
+        "live original child still owns its spawn credit"
+    );
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let adopted = adopt(&socket, exits).unwrap().held;
+    assert!(
+        adopted.holder.process.is_none(),
+        "adoption must not invent original wait authority"
+    );
+    assert_eq!(adopted.child.pid(), root.pid);
+    assert!(private_tmp.is_dir(), "the adopted root still uses TMPDIR");
+    adopted.child.kill().unwrap();
+    exited
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    // Reaping proves the original child status. Linux reclamation also
+    // needs a stable global census and is covered in codex_temp tests.
+    #[cfg(target_os = "macos")]
+    assert!(
+        private_tmp.is_dir(),
+        "Darwin retains potentially occupied directories"
+    );
+    drop(adopted);
+    reaper.await_free(1);
+    assert!(
+        !owner.is_current(),
+        "same-parent holder was observed but not reaped"
+    );
+    assert!(
+        !root.is_current(),
+        "the terminal holder did not reap its own root"
+    );
+    assert_eq!(
+        unrelated.0.wait().unwrap().code(),
+        Some(23),
+        "another owner's child status was consumed"
+    );
+}
+
+#[test]
+fn detached_holder_transfer_failure_preserves_custody_until_explicit_exact_retry() {
+    let reaper = crate::daemon::child_reaper::TestService::new(1);
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let mut held = spawn_reserved(
+        command("echo ready; read line"),
+        size(),
+        exits,
+        None,
+        false,
+        None,
+        reaper.reserve().unwrap(),
+    )
+    .unwrap();
+    read_until(&held.master, "ready");
+    let owner = registry::Process::read(holder_pid(&held) as i32).unwrap();
+    let root = registry::Process::read(held.child.pid()).unwrap();
+    let socket = directory.path().join("retry.sock");
+    held.holder.detach(&socket, b"screen", None).unwrap();
+    reaper.fail_wake(true);
+    drop(held);
+    assert!(reaper.is_suspended(owner.pid as u32));
+    assert!(
+        reaper
+            .retained_custody_error()
+            .unwrap()
+            .contains("injected")
+    );
+    assert_eq!(reaper.free(), 0);
+    assert!(
+        reaper.reserve().is_err(),
+        "failed handoff must not release admission credit"
+    );
+    assert!(owner.is_current() && root.is_current());
+    // The failure preserves the helper without signalling it. A real
+    // successor can still use its socket, close its root, and release it.
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let adopted = adopt(&socket, exits).unwrap().held;
+    assert!(adopted.holder.process.is_none());
+    let exact_exit = adopted
+        .holder
+        .original_process_descriptor()
+        .unwrap()
+        .unwrap();
+    adopted.child.kill().unwrap();
+    exited
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    drop(adopted);
+    assert!(exact_exit.wait_for_exit(Duration::from_secs(5)).unwrap());
+    assert!(
+        owner.is_current(),
+        "suspended service must not silently reap before recovery"
+    );
+    assert!(reaper.is_suspended(owner.pid as u32));
+    reaper.fail_wake(false);
+    let retry = reaper.retry_preserved().unwrap();
+    assert_eq!((retry.rearmed, retry.retained), (1, 0));
+    assert_eq!(reaper.retained_custody_error(), None);
+    reaper.await_free(1);
+    assert!(!owner.is_current() && !root.is_current());
+    assert!(reaper.reserve().is_ok());
+}
+
+#[test]
+fn failed_terminal_holder_spawn_returns_its_preallocated_child_credit() {
+    let reaper = crate::daemon::child_reaper::TestService::new(1);
+    let directory = tempfile::tempdir().unwrap();
+    let reservation = reaper.reserve().unwrap();
+    assert_eq!(reaper.free(), 0);
+    let result = spawn_original(
+        &mut Command::new(directory.path().join("missing-holder")),
+        reservation,
+    );
+    assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::NotFound));
+    assert_eq!(reaper.free(), 1);
+    assert!(reaper.reserve().is_ok());
+}
+
+#[test]
+fn normal_terminal_holder_close_returns_its_original_child_credit() {
+    let reaper = crate::daemon::child_reaper::TestService::new(1);
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = spawn_reserved(
+        command("echo ready; read line"),
+        size(),
+        exits,
+        None,
+        false,
+        None,
+        reaper.reserve().unwrap(),
+    )
+    .unwrap();
+    read_until(&held.master, "ready");
+    let owner = registry::Process::read(holder_pid(&held) as i32).unwrap();
+    let root = registry::Process::read(held.child.pid()).unwrap();
+    assert_eq!(reaper.free(), 0);
+    // Normal worker shutdown waits for the holder's post-reap root report
+    // before releasing the holder. Raw Held drop only promises a hangup.
+    let root_identity = super::super::RootIdentity::capture(root.pid, None, None).unwrap();
+    super::super::shutdown_child_exit(
+        &held.child,
+        Some(&root_identity),
+        &exited,
+        false,
+        super::super::ShutdownBudget::PATIENT,
+    )
+    .expect("normal shutdown must confirm the exact root was reaped");
+    assert!(!held.child.unreaped());
+    assert_eq!(
+        reaper.free(),
+        0,
+        "the original holder still owns its credit"
+    );
+    drop(held);
+    assert_eq!(reaper.free(), 1);
+    assert!(!owner.is_current());
+    crate::test_timing::eventually("the normal holder close to end its root", || {
+        !root.is_current()
+    });
+}
+
+#[test]
+fn releasing_a_holder_hangs_up_its_terminal() {
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let Held {
+        master,
+        child,
+        holder,
+        ..
+    } = spawn(command("while :; do sleep 1; done"), size(), exits).unwrap();
+    let root = child.pid();
+    let holder_pid = holder.process.as_ref().unwrap().child.id() as libc::pid_t;
+    // The terminal hangs up once its last master closes.
+    drop(master);
+    drop(holder);
+    assert!(!alive(holder_pid));
+    wait_gone(root);
+}
+
+#[test]
+fn a_holder_whose_daemon_vanishes_releases_itself() {
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let Held {
+        master,
+        child,
+        mut holder,
+        ..
+    } = spawn(command("while :; do sleep 1; done"), size(), exits).unwrap();
+    let root = child.pid();
+    let mut process = holder.process.take().unwrap();
+    // A daemon that dies sends nothing; its descriptors simply close.
+    drop(master);
+    let _ = holder.control.shutdown(std::net::Shutdown::Both);
+    drop(holder);
+    let status = process.child.wait().unwrap();
+    assert_eq!(status.code(), Some(0));
+    wait_gone(root);
+}
+
+#[test]
+fn registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_root() {
+    const CHILD: &str = "CAGENTS_HOLDER_CRASH_FIXTURE";
+    const COORDINATOR: &str = "CAGENTS_HOLDER_CRASH_COORDINATOR";
+    if std::env::var_os(CHILD).is_none() && std::env::var_os(COORDINATOR).is_none() {
+        // Receipt validation deliberately discovers the caller's runtime
+        // and actual exclusive lease. Isolate the whole coordinator rather
+        // than changing process-global environment in a parallel test.
+        let directory = tempfile::Builder::new()
+            .prefix("cagents-holder-close-long-runtime-xxxxxxxxxx-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "terminal::worker::holder::tests::registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_root", "--nocapture"])
+            .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", directory.path())
+            .env("XDG_RUNTIME_DIR", directory.path()).env(COORDINATOR, directory.path())
+            .status().unwrap();
+        assert!(
+            status.success(),
+            "isolated holder coordinator failed: {status}"
+        );
+        return;
+    }
+    if let Some(ready) = std::env::var_os(CHILD) {
+        let proof = crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new(uuid::Uuid::new_v4().to_string()),
+            boot_id: crate::daemon::read_boot_id().unwrap(),
+            host_incarnation: crate::model::HostIncarnation::new(uuid::Uuid::new_v4().to_string()),
+        };
+        let paths = crate::daemon::RuntimePaths::discover().unwrap();
+        let recipe = crate::model::LaunchRecipe::shell("/".into()).unwrap();
+        let source = crate::model::TerminalSession {
+            id: crate::model::TerminalId::new(),
+            launch: recipe,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+                host_session_id: proof.host_session_id.clone(),
+                boot_id: proof.boot_id.clone(),
+                host_incarnation: proof.host_incarnation.clone(),
+            },
+        };
+        let recovery = Recovery {
+            source,
+            previous_sources: Vec::new(),
+            relaunches: Vec::new(),
+            options: crate::terminal::TerminalSpawnOptions::default(),
+            execution_environment: None,
+            execution_recipe: None,
+            archived_history: None,
+        };
+        let (exits, _exited) = crossbeam_channel::bounded(1);
+        assert!(
+            spawn_recoverable(
+                command("exit 0"),
+                size(),
+                exits,
+                Some(recovery.clone()),
+                false,
+                None,
+            )
+            .is_err(),
+            "a complete proof without the daemon lease cannot register a holder"
+        );
+        let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
+        let (exits, _exited) = crossbeam_channel::bounded(1);
+        let mut command = command(
+            "echo ready; while read line; do if [ \"$line\" = finish ]; then echo completed-result; exit 7; fi; echo still-running:$line; done",
+        );
+        command.env(REPORTER_ENV, std::env::current_exe().unwrap());
+        let held = spawn_recoverable(command, size(), exits, Some(recovery), false, None).unwrap();
+        assert!(held.conversation_reports.is_some());
+        read_until(&held.master, "ready");
+        crate::daemon::process_scope::test_support::assert_separate(
+            holder_pid(&held),
+            held.child.pid() as u32,
+        );
+        held.master
+            .resize(PtySize {
+                cols: 120,
+                rows: 40,
+                ..size()
+            })
+            .unwrap();
+        std::fs::write(ready, "ready").unwrap();
+        loop {
+            thread::park();
+        }
+    }
+
+    struct Cleanup {
+        daemon: Child,
+        holder: Option<PinnedProcess>,
+    }
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+            if let Some(holder) = &self.holder {
+                let _ = holder.signal(libc::SIGKILL);
+            }
+        }
+    }
+    let directory = PathBuf::from(std::env::var_os(COORDINATOR).expect("isolated coordinator"));
+    let ready = directory.as_path().join("ready");
+    let daemon = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "terminal::worker::holder::tests::registered_holder_survives_sigkill_and_repeated_adoption_without_restarting_root", "--nocapture"])
+        .env_clear().env("PATH", "/usr/bin:/bin").env("HOME", directory.as_path())
+        .env("XDG_RUNTIME_DIR", directory.as_path()).env(CHILD, &ready)
+        .spawn().unwrap();
+    let mut cleanup = Cleanup {
+        daemon,
+        holder: None,
+    };
+    // The fixture starts two holders, one for the deliberate refusal.
+    let deadline = Instant::now() + START_TIMEOUT * 2;
+    while !ready.exists() {
+        assert!(
+            cleanup.daemon.try_wait().unwrap().is_none(),
+            "fixture exited before acknowledgement"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "fixture did not acknowledge its session"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let holders = directory
+        .as_path()
+        .join(crate::instance::runtime_subdirectory())
+        .join("holders");
+    let boot = crate::daemon::read_boot_id().unwrap();
+    let records = registry::discover(&holders, &boot).unwrap();
+    assert_eq!(
+        records.len(),
+        1,
+        "discovery must exist before startup is acknowledged"
+    );
+    let record = records[0].clone();
+    cleanup.holder = Some(PinnedProcess::open(record.holder.pid as u32).unwrap());
+    cleanup.daemon.kill().unwrap();
+    cleanup.daemon.wait().unwrap();
+    assert!(record.holder.is_current());
+    assert!(record.root.is_current());
+    let runtime = directory
+        .as_path()
+        .join(crate::instance::runtime_subdirectory());
+    let paths = crate::daemon::RuntimePaths {
+        directory: runtime.clone(),
+        socket: runtime.join(crate::terminal::ipc::SOCKET_FILE_NAME),
+        lock: runtime.join("cagentsd.lock"),
+    };
+    let replacement = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("replacement"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("replacement"),
+    };
+    let socket = registry::socket(&holders, record.terminal);
+    assert!(
+        inspect(&socket, &record, &replacement).is_err(),
+        "same uid without the daemon lease is not adoption authority"
+    );
+    let lease = crate::daemon::HostLease::acquire(&paths, &replacement).unwrap();
+    let mut reused = record.clone();
+    reused.holder.start += 1;
+    assert!(
+        inspect(&socket, &reused, &replacement).is_err(),
+        "a reused PID is not the recorded holder"
+    );
+    let (mut recovery, screen_lost) = inspect(&socket, &record, &replacement).unwrap();
+    assert_eq!(screen_lost, cfg!(not(target_os = "linux")));
+    assert_eq!((recovery.options.columns, recovery.options.rows), (120, 40));
+    let original = recovery.source.clone();
+    recovery.previous_sources.push(original.clone());
+    recovery.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new("replacement"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("replacement"),
+    };
+    let mut changed = recovery.clone();
+    changed.source.launch.arguments.push("different".into());
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    assert!(adopt_recoverable(&socket, exits, Some(changed)).is_err());
+    assert!(
+        record.root.is_current(),
+        "refusing a changed launch must not release the holder"
+    );
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let adopted = adopt_recoverable(&socket, exits, Some(recovery.clone())).unwrap();
+    assert_eq!(adopted.held.child.pid(), record.root.pid);
+    assert!(adopted.held.conversation_reports.is_some());
+    assert_eq!(adopted.replay_history, cfg!(target_os = "linux"));
+    if let Some(history) = &adopted.held.history {
+        // The direct PTY reads below stand in for an unrecorded reader.
+        history.invalidate();
+    }
+    let Held {
+        master,
+        child,
+        mut holder,
+        ..
+    } = adopted.held;
+    holder.commit_adoption().unwrap();
+    let mut writer = File::from(master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"first\n").unwrap();
+    assert!(read_until(&master, "still-running:first").contains("still-running:first"));
+    drop(master);
+    drop(child);
+    // Simulate the next daemon's abrupt descriptor loss without Release.
+    holder.detached = true;
+    holder.control.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(holder);
+    std::io::Write::write_all(&mut writer, b"rollback-replay\nrollback-replay\n").unwrap();
+    drop(writer);
+    drop(lease);
+    let third = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("third"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("third"),
+    };
+    let lease = crate::daemon::HostLease::acquire(&paths, &third).unwrap();
+    let (mut next, _) = inspect(&socket, &record, &third).unwrap();
+    assert_eq!(next.previous_sources, vec![original.clone()]);
+    let (current_only, _) = inspect_current(&socket, &record, &third).unwrap();
+    assert_eq!(current_only.source, next.source);
+    assert!(current_only.previous_sources.is_empty());
+    assert!(current_only.relaunches.is_empty());
+    next.previous_sources.push(next.source.clone());
+    next.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: crate::model::HostSessionId::new("third"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("third"),
+    };
+    let mut without_immediate_source = next.clone();
+    without_immediate_source.previous_sources.pop();
+    let (exits, _) = crossbeam_channel::bounded(1);
+    assert!(adopt_recoverable(&socket, exits, Some(without_immediate_source)).is_err());
+    assert!(record.root.is_current());
+    // The same successor can retry the identical allocation under its
+    // existing lease, without fabricating a self-alias after a lost ACK.
+    let retry_source = next.source.clone();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let replay = loop {
+        let (exits, _) = crossbeam_channel::bounded(1);
+        let Attachment::Parked(attempt) = attach(&socket, exits, Some(next.clone())).unwrap()
+        else {
+            panic!("the registered v5 holder must be parkable");
+        };
+        let output = attempt.0.output.clone();
+        // Drop the parked custody as an abandoned successor would. No
+        // acknowledgement or read of the PTY can consume its replay.
+        drop(attempt);
+        assert_eq!(next.source, retry_source);
+        assert_eq!(
+            crate::daemon::holder_registry::recovery_candidate(
+                &socket,
+                crate::daemon::holder_registry::Kind::Terminal,
+            )
+            .unwrap(),
+            Some(record.clone()),
+            "adoption rewrote the original holder role/identity"
+        );
+        if output.ends_with(b"\n")
+            && String::from_utf8_lossy(&output)
+                .lines()
+                .filter(|line| *line == "still-running:rollback-replay")
+                .count()
+                == 2
+        {
+            break output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "orphan never buffered the fixture output"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    let (wire, _, _, archives_history) = inspect_replay(&socket, &record, &third, false).unwrap();
+    assert!(archives_history);
+    assert_eq!(wire.previous_sources, next.previous_sources[1..]);
+    assert!(wire.archived_history.is_some());
+    assert_eq!(
+        wire.with_history().unwrap().previous_sources,
+        next.previous_sources
+    );
+    let (exits, _) = crossbeam_channel::bounded(1);
+    let Attachment::Parked(retry) = attach(&socket, exits, Some(next.clone())).unwrap() else {
+        panic!("the next candidate must be able to park the same terminal");
+    };
+    assert_eq!(retry.0.output, replay);
+    drop(retry);
+    let transcript = directory.join("unopened-parked-transcript");
+    let mut session = next.source.clone();
+    session.transcript_path = Some(transcript.clone());
+    let (worker, promotion) = crate::terminal::TerminalHandle::spawn_parked_for_update(
+        session,
+        crate::terminal::TerminalConfig {
+            adoption: Some(socket.clone()),
+            holder_recovery: Some(next.clone()),
+            initially_visible: false,
+            ..Default::default()
+        },
+        None,
+        |_| {},
+        |_| Ok(()),
+    )
+    .unwrap();
+    assert!(worker.is_parked_for_update());
+    assert_eq!(
+        worker.input(b"finish\n".to_vec()),
+        Err(crate::terminal::TerminalSendError::Closed)
+    );
+    assert!(matches!(
+        worker.close_checked(true),
+        crate::terminal_ipc::TerminalCloseResult::Unknown(_)
+    ));
+    assert!(
+        !transcript.exists(),
+        "the candidate did not open a transcript before activation"
+    );
+    drop(promotion);
+    crate::test_timing::eventually("the abandoned parked worker to exit", || {
+        worker.is_completed()
+    });
+    assert!(
+        record.root.is_current(),
+        "dropping the promotion ticket kept the original root"
+    );
+    let (exits, _) = crossbeam_channel::bounded(1);
+    let mut protected =
+        attach_with_replay_protection(&socket, exits, Some(next.clone()), true, false, 0)
+            .unwrap()
+            .into_worker();
+    assert_eq!(protected.output, replay);
+    protected.held.holder.commit_adoption().unwrap();
+    let mut writer = File::from(protected.held.master.duplicate().unwrap());
+    protected.held.holder.leave_for_successor();
+    drop(protected);
+    std::io::Write::write_all(&mut writer, b"fresh-after-ack\n").unwrap();
+    drop(writer);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let (mut adopted, exited) = loop {
+        let (exits, exited) = crossbeam_channel::bounded(1);
+        let adopted =
+            attach_with_replay_protection(&socket, exits, Some(next.clone()), false, false, 0)
+                .unwrap()
+                .into_worker();
+        if String::from_utf8_lossy(&adopted.output)
+            .lines()
+            .any(|line| line == "still-running:fresh-after-ack")
+        {
+            break (adopted, exited);
+        }
+        drop(adopted);
+        assert!(
+            Instant::now() < deadline,
+            "holder did not buffer the fresh tail"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    assert!(adopted.screen.ends_with(&replay));
+    assert!(!String::from_utf8_lossy(&adopted.output).contains("rollback-replay"));
+    assert!(!String::from_utf8_lossy(&adopted.screen).contains("fresh-after-ack"));
+    assert!(adopted.screen_lost);
+    assert_eq!(adopted.held.child.pid(), record.root.pid);
+    adopted.held.holder.commit_adoption().unwrap();
+    let mut writer = File::from(adopted.held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"finish\n").unwrap();
+    // Darwin drains slave output before completing the root's exit.
+    #[cfg(target_os = "macos")]
+    assert!(read_until(&adopted.held.master, "completed-result").contains("completed-result"));
+    assert_eq!(
+        exited
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .exit_code(),
+        7
+    );
+    drop(writer);
+    adopted.held.holder.detached = true;
+    adopted
+        .held
+        .holder
+        .control
+        .shutdown(std::net::Shutdown::Both)
+        .unwrap();
+    drop(adopted);
+    drop(lease);
+    let final_proof = crate::model::HostSessionProof {
+        host_session_id: crate::model::HostSessionId::new("completed"),
+        boot_id: boot.clone(),
+        host_incarnation: crate::model::HostIncarnation::new("completed"),
+    };
+    let _lease = crate::daemon::HostLease::acquire(&paths, &final_proof).unwrap();
+    let (mut completed, _) = inspect(&socket, &record, &final_proof).unwrap();
+    completed.previous_sources.push(completed.source.clone());
+    completed.source.continuity = crate::model::TerminalContinuity::DetachedSameBoot {
+        host_session_id: final_proof.host_session_id.clone(),
+        boot_id: boot,
+        host_incarnation: final_proof.host_incarnation.clone(),
+    };
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let mut restored = adopt_recoverable(&socket, exits, Some(completed)).unwrap();
+    assert_eq!(restored.held.child.pid(), record.root.pid);
+    assert_eq!(
+        exited
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .exit_code(),
+        7
+    );
+    #[cfg(target_os = "linux")]
+    assert!(String::from_utf8_lossy(&restored.output).contains("completed-result"));
+    restored.held.holder.commit_adoption().unwrap();
+    // This fixture has observed the exact root exit and drained retained
+    // output, equivalent to the completed worker's close disposition.
+    restored.held.holder.prove_cleanup();
+    drop(restored);
+    wait_gone(record.root.pid);
+    wait_gone(record.holder.pid);
+    assert!(
+        registry::discover(&holders, &crate::daemon::read_boot_id().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!socket.exists(), "explicit release removes its endpoint");
+    assert!(registry::cleanup::confirmed(&original, &record, &final_proof).unwrap());
+    let mut replacement = record.clone();
+    replacement.holder.start += 1;
+    assert!(
+        !registry::cleanup::confirmed(&original, &replacement, &final_proof).unwrap(),
+        "same terminal descriptor does not prove a different holder's cleanup"
+    );
+    let mut wrong = original.clone();
+    wrong.launch.arguments.push("different".into());
+    assert!(!registry::cleanup::confirmed(&wrong, &record, &final_proof).unwrap());
+    drop(_lease);
+    let retry = crate::model::HostSessionProof {
+        host_incarnation: crate::model::HostIncarnation::new("close-retry"),
+        ..final_proof
+    };
+    let _lease = crate::daemon::HostLease::acquire(&paths, &retry).unwrap();
+    assert!(
+        registry::cleanup::confirmed(&original, &record, &retry).unwrap(),
+        "terminal proof survives the daemon loss between paired cleanup and native receipt confirmation"
+    );
+
+    let unusable_transcript = directory.join("unusable-transcript");
+    std::fs::create_dir(&unusable_transcript).unwrap();
+    let source = crate::model::TerminalSession {
+        id: crate::model::TerminalId::new(),
+        continuity: crate::model::TerminalContinuity::DetachedSameBoot {
+            host_session_id: retry.host_session_id.clone(),
+            boot_id: retry.boot_id.clone(),
+            host_incarnation: retry.host_incarnation.clone(),
+        },
+        transcript_path: Some(unusable_transcript),
+        ..original
+    };
+    let recovery = Recovery {
+        source: source.clone(),
+        previous_sources: Vec::new(),
+        relaunches: Vec::new(),
+        options: Default::default(),
+        execution_environment: None,
+        execution_recipe: None,
+        archived_history: None,
+    };
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let mut held = spawn_recoverable(
+        command("echo ready; read line; [ \"$line\" = finish ]"),
+        size(),
+        exits,
+        Some(recovery.clone()),
+        false,
+        None,
+    )
+    .unwrap();
+    cleanup.holder = Some(PinnedProcess::open(holder_pid(&held)).unwrap());
+    read_until(&held.master, "ready");
+    let socket = registry::socket(&holders, source.id);
+    held.holder.detach(&socket, b"", None).unwrap();
+    drop(held);
+    let (worker, mut promotion) = crate::terminal::TerminalHandle::spawn_parked_for_update(
+        source,
+        crate::terminal::TerminalConfig {
+            adoption: Some(socket),
+            holder_recovery: Some(recovery),
+            initially_visible: false,
+            ..Default::default()
+        },
+        None,
+        |_| {},
+        |_| Ok(()),
+    )
+    .unwrap();
+    promotion.grant().unwrap();
+    crate::test_timing::eventually("promotion despite an unusable transcript", || {
+        promotion.outcome().unwrap().is_some()
+    });
+    assert!(!worker.startup_unresolved());
+    assert!(worker.transcript_location().is_none());
+    let events = worker.events();
+    assert!(events.try_iter().any(|event| matches!(
+        event,
+        crate::terminal::TerminalEvent::Error {
+            operation: "open transcript",
+            ..
+        }
+    )));
+    worker.input(b"finish\n".to_vec()).unwrap();
+    crate::test_timing::eventually("the promoted terminal to accept input and exit", || {
+        events.try_iter().any(|event| {
+            matches!(
+                event,
+                crate::terminal::TerminalEvent::Completed { exit_code: 0, .. }
+            )
+        })
+    });
+}
+
+#[test]
+fn killing_a_held_root_hangs_it_up() {
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = spawn(
+        command("trap 'exit 3' HUP; echo ready; while :; do sleep 1; done"),
+        size(),
+        exits,
+    )
+    .unwrap();
+    read_until(&held.master, "ready");
+    held.child.kill().unwrap();
+    let status = exited
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.exit_code(), 3);
+    // A root that is already gone counts as hung up.
+    held.child.kill().unwrap();
+}
+
+#[test]
+fn a_root_outliving_its_holder_reports_only_its_own_exit() {
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = spawn(
+        command("stty -echo; echo ready; read line; exit 4"),
+        size(),
+        exits,
+    )
+    .unwrap();
+    read_until(&held.master, "ready");
+    let holder = holder_pid(&held) as libc::pid_t;
+    // SAFETY: signals a child this test spawned.
+    assert_eq!(unsafe { libc::kill(holder, libc::SIGKILL) }, 0);
+    // The root keeps its terminal, so its exit is not the holder's.
+    assert!(exited.recv_timeout(Duration::from_millis(300)).is_err());
+    assert!(held.child.unreaped());
+
+    let mut writer = File::from(held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"\n").unwrap();
+    assert!(matches!(
+        exited.recv_timeout(Duration::from_secs(5)),
+        Ok(Ok(None))
+    ));
+    drop(held);
+}
+
+/// Detaches a fresh terminal running `script` onto a socket in `directory`,
+/// once it printed "ready". Returns the socket and the root's pid.
+fn detached(script: &str, directory: &Path) -> (PathBuf, libc::pid_t) {
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let Held {
+        master,
+        child,
+        mut holder,
+        ..
+    } = spawn(command(script), size(), exits).unwrap();
+    read_until(&master, "ready");
+    let socket = directory.join("holder.sock");
+    if let Err(error) = holder.detach(&socket, b"screen", None) {
+        panic!("{error}");
+    }
+    // The daemon's descriptors close with it.
+    (socket, child.pid())
+}
+
+#[test]
+fn a_detached_terminal_keeps_running_for_a_successor_with_its_output() {
+    let directory = tempfile::tempdir_in("/var/tmp").unwrap();
+    let gate = directory.path().join("detached-ready");
+    let ready = directory.path().join("while-away-ready");
+    let script = format!(
+        "echo ready; while [ ! -f {} ]; do sleep 0.01; done; echo while-away; : > {}; read line; echo got:$line; exit 6",
+        gate.display(),
+        ready.display()
+    );
+    let (socket, root) = detached(&script, directory.path());
+    // The initial PTY read cannot accidentally consume while-away output.
+    std::fs::write(gate, b"").unwrap();
+    // The marker follows the PTY write. The holder drains readable output
+    // before answering adoption; elapsed wall time is not readiness.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !ready.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture did not emit detached output"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(alive(root));
+
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let Adopted {
+        held,
+        screen,
+        output,
+        screen_lost,
+        ..
+    } = adopt(&socket, exits).unwrap();
+    assert!(!screen_lost);
+    assert_eq!(held.child.pid(), root);
+    assert!(held.child.unreaped());
+    assert_eq!(screen, b"screen");
+    assert!(
+        String::from_utf8_lossy(&output).contains("while-away"),
+        "{output:?}"
+    );
+    // The holder no longer listens once adopted. It removes its endpoint
+    // after answering, so its successor may look first.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while socket.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the adopted holder kept its endpoint"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+
+    let mut writer = File::from(held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"hello\n").unwrap();
+    assert!(read_until(&held.master, "got:hello").contains("got:hello"));
+    let status = exited
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.exit_code(), 6);
+}
+
+#[test]
+fn a_root_that_exits_while_detached_reports_to_its_successor() {
+    let directory = tempfile::tempdir().unwrap();
+    let (socket, root) = detached("echo ready; sleep 0.2; exit 9", directory.path());
+    wait_gone(root);
+
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let held = adopt(&socket, exits).unwrap().held;
+    let status = exited
+        .recv_timeout(Duration::from_secs(1))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.exit_code(), 9);
+    // Reported once: the holder does not report it again.
+    assert!(exited.recv_timeout(Duration::from_millis(200)).is_err());
+    drop(held);
+}
+
+#[test]
+fn releasing_an_adopted_holder_hangs_up_its_terminal() {
+    let directory = tempfile::tempdir().unwrap();
+    let (socket, root) = detached("echo ready; while :; do sleep 1; done", directory.path());
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let held = adopt(&socket, exits).unwrap().held;
+    assert!(held.holder.pin.is_some());
+    drop(held);
+    wait_gone(root);
+}
+
+#[test]
+fn a_holder_can_be_detached_again_by_its_successor() {
+    // Keep the socket namespace across build-slot resets if a step fails
+    // before both pinned processes have exited.
+    let directory = crate::test_fixture::try_tempdir_in(Path::new("/var/tmp"), "carry-")
+        .unwrap()
+        .keep();
+    eprintln!("Terminal carry fixture: {}", directory.display());
+    let (socket, root) = detached("stty -echo; echo ready; read line; exit 2", &directory);
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let mut held = adopt(&socket, exits).unwrap().held;
+    held.holder
+        .detach(&socket, b"again", None)
+        .expect("detach again from the first successor");
+    drop(held);
+    let (exits, exited) = crossbeam_channel::bounded(1);
+    let Adopted { held, screen, .. } = adopt(&socket, exits).unwrap();
+    assert_eq!(held.child.pid(), root);
+    // Each detach carries its own daemon's screen.
+    assert_eq!(screen, b"again");
+    let terminal_process = held.child.duplicate_pin().unwrap();
+    let holder_process = held.holder.original_process_descriptor().unwrap().unwrap();
+    let mut writer = File::from(held.master.duplicate().unwrap());
+    std::io::Write::write_all(&mut writer, b"\n").unwrap();
+    let status = exited
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(status.exit_code(), 2);
+    drop(writer);
+    drop(held);
+    for (role, process) in [("terminal", terminal_process), ("holder", holder_process)] {
+        assert!(
+            process.wait_for_exit(Duration::from_secs(5)).unwrap(),
+            "the original {role} outlived its terminal carry fixture"
+        );
+    }
+    std::fs::remove_dir_all(&directory).expect("remove settled terminal carry fixture");
+    assert!(!directory.try_exists().unwrap());
+}
+
+#[test]
+fn nothing_adopts_a_holder_that_is_not_listening() {
+    let directory = tempfile::tempdir().unwrap();
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let error = match adopt(&directory.path().join("absent.sock"), exits) {
+        Ok(_) => panic!("an absent holder must not be adopted"),
+        Err(error) => error,
+    };
+    assert!(error.contains("absent.sock"), "{error}");
+}
+
+#[test]
+fn a_root_that_cannot_start_reports_why() {
+    let (exits, _exited) = crossbeam_channel::bounded(1);
+    let error = match spawn(
+        CommandBuilder::new("/nonexistent/cagents-holder-test"),
+        size(),
+        exits,
+    ) {
+        Ok(_) => panic!("a missing program must not start"),
+        Err(error) => error,
+    };
+    assert!(
+        error.starts_with("spawn /nonexistent/cagents-holder-test:"),
+        "{error}"
+    );
+}
