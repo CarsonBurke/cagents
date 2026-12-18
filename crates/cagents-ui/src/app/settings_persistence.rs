@@ -1,0 +1,970 @@
+//! Utility cards, window-view persistence, theme appearance, and settings drafts for [`Cagents`].
+
+use super::*;
+use cosmic::app::Task;
+
+impl Cagents {
+    pub(super) fn utility_card(&self, kind: &CardKind) -> Option<CardId> {
+        self.durable
+            .cards
+            .iter()
+            .find(|card| card.existence.is_open() && card.kind == *kind)
+            .map(|card| card.id)
+    }
+
+    /// Whether the settings pane is the focused card.
+    pub(super) fn settings_card_focused(&self) -> bool {
+        self.workspace
+            .focused()
+            .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
+    }
+
+    pub(super) fn work_card_focused(&self) -> bool {
+        self.workspace
+            .focused()
+            .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Work)))
+    }
+
+    /// Shows the window's one pane of a utility `kind` where the user is.
+    ///
+    /// A utility pane shows application state, not a place, so like a browser
+    /// it is nobody's worktree: in a worktree it joins every worktree's strip,
+    /// and in a channel it joins that channel. Asking for it again from
+    /// somewhere it is not visible moves it here instead of taking the user
+    /// away from their work to wherever it was last opened.
+    pub(super) fn open_utility_card(&mut self, kind: CardKind) -> Task<Message> {
+        debug_assert!(kind.is_utility());
+        let Some(id) = self.utility_card(&kind) else {
+            return self.add_utility_card(kind);
+        };
+        // The pane is on its way out and cannot take focus; asking for it
+        // again means the user wants it after all, so it comes back as soon
+        // as the close lands rather than the request being lost.
+        if self
+            .workspace
+            .pending_close()
+            .is_some_and(|handoff| handoff.unmounting == id)
+        {
+            self.reopen_utility = Some(kind);
+            return Task::none();
+        }
+        let rehome = if self.workspace.order().any(|card| card == id) {
+            Task::none()
+        } else {
+            self.rehome_utility_card(id)
+        };
+        let focus = match self.workspace.focus(id) {
+            // Focusing also hands the pane the keyboard, even when it was
+            // already the focused card.
+            Ok(update) => self.apply_viewport(update, true, DurableChange::None),
+            Err(error) => {
+                self.status = Some(TransientNotice::error(error.to_string()));
+                Task::none()
+            }
+        };
+        let read = self.note_chosen(id);
+        Task::batch([rehome, focus, read])
+    }
+
+    pub(super) fn add_utility_card(&mut self, kind: CardKind) -> Task<Message> {
+        let id = CardId::new();
+        let title = card_kind_labels(Some(&kind)).type_label.to_owned();
+        let runtime = CardRuntime::utility(&kind);
+        let card = CardState {
+            id,
+            generation: self.durable.generation,
+            title: title.clone(),
+            width_fraction: self.new_pane_fraction(self.settings.default_column_fraction),
+            existence: Existence::Open,
+            kind,
+        };
+        let (index, durable_index) = self.pane_insertion_indices();
+        let update = match self.workspace.add_card(
+            WorkspaceCard::new(id, title, CardWidth::Fraction(card.width_fraction))
+                .expect("utility card has a valid width"),
+            index,
+            true,
+        ) {
+            Ok(update) => update,
+            Err(error) => {
+                self.status = Some(TransientNotice::error(error.to_string()));
+                return Task::none();
+            }
+        };
+        let durable = Arc::make_mut(&mut self.durable);
+        durable.cards.insert(durable_index, card);
+        durable.focused = Some(id);
+        self.set_presence(id, Exposure::Visible, Residency::Hot);
+        self.register_channel_card(id);
+        self.cards.insert(id, runtime);
+        // No shared view holds a utility pane, so showing one is saved like
+        // any other move of where this window is.
+        self.apply_viewport(update, true, DurableChange::Navigation)
+    }
+
+    /// Moves an open utility pane into the strip on screen, beside the
+    /// focused card, out of whichever channel held it.
+    pub(super) fn rehome_utility_card(&mut self, id: CardId) -> Task<Message> {
+        let (index, durable_index) = self.pane_insertion_indices();
+        let durable = Arc::make_mut(&mut self.durable);
+        let Some(from) = durable.cards.iter().position(|card| card.id == id) else {
+            return Task::none();
+        };
+        let card = durable.cards.remove(from);
+        let (title, width) = (
+            browser_host::presentation_title(&card.kind, &card.title).to_owned(),
+            card.width_fraction,
+        );
+        let durable_index = if from < durable_index {
+            durable_index - 1
+        } else {
+            durable_index
+        };
+        durable
+            .cards
+            .insert(durable_index.min(durable.cards.len()), card);
+        durable.card_scopes.remove(&id);
+        for channel in &mut durable.channels {
+            channel.cards.retain(|card| *card != id);
+            if channel.focused == Some(id) {
+                channel.focused = channel.cards.first().copied();
+            }
+        }
+        self.register_channel_card(id);
+        let update = match self.workspace.add_card(
+            WorkspaceCard::new(id, title, CardWidth::Fraction(width))
+                .expect("utility card has a valid width"),
+            index,
+            true,
+        ) {
+            Ok(update) => update,
+            Err(error) => {
+                self.status = Some(TransientNotice::error(error.to_string()));
+                return Task::none();
+            }
+        };
+        // Leaving a channel takes nothing out of its view, which never held
+        // the pane: this moves only where the window shows it.
+        self.apply_viewport(update, true, DurableChange::Navigation)
+    }
+
+    pub(super) fn prune_pane_title_overrides(&mut self) {
+        if self.chrome_ui.user_titles.is_empty() {
+            self.chrome_ui.published_titles.clear();
+            if self.chrome_ui.agent_names.is_empty() {
+                return;
+            }
+        }
+        let retained: HashSet<_> = self
+            .durable
+            .cards
+            .iter()
+            .map(|card| card.id)
+            .chain(self.recently_closed.iter().map(|(card, _)| card.id))
+            .collect();
+        if !self.chrome_ui.user_titles.is_empty() {
+            self.chrome_ui
+                .user_titles
+                .retain(|id, _| retained.contains(id));
+            let user_titles = &self.chrome_ui.user_titles;
+            self.chrome_ui
+                .published_titles
+                .retain(|id| user_titles.contains_key(id));
+        }
+        // Only a change bumps the names' revision, which republishes them.
+        if self
+            .chrome_ui
+            .agent_names
+            .keys()
+            .any(|id| !retained.contains(id))
+        {
+            self.chrome_ui
+                .agent_names
+                .retain(|id, _| retained.contains(id));
+        }
+    }
+
+    pub(super) fn capture_window_view(&self) -> WindowView {
+        let mut view = WindowView {
+            user_titles: (*self.chrome_ui.user_titles).clone(),
+            published_titles: self.chrome_ui.published_titles.clone(),
+            projects_sidebar_collapsed: self.chrome_ui.projects_collapsed,
+            sidebar_width: self.settings.sidebar_width,
+            inspector_width: self.settings.inspector_width,
+            context_inspector_open: self
+                .workspace
+                .focused()
+                .is_some_and(|card| self.pane_inspectors.is_open(card)),
+            open_inspectors: Some(self.saved_open_inspectors()),
+            inspector_choices: Some(self.saved_inspector_choices()),
+            context_sections: self.context_sections,
+            sidebar: self.sidebar_state.saved_view(),
+            sidebar_binding: Some(WindowSidebarBinding {
+                worktree: self.sidebar_state.active_worktree().cloned(),
+            }),
+            worktree_offsets: self.worktree_offsets.clone(),
+            channel_offsets: self.channel_offsets.clone(),
+            settings_category: Some(self.settings_category),
+            settings_search: self.settings_search.clone(),
+            acknowledged_merged_worktree_notices: self
+                .project_ui
+                .acknowledged_merged_worktree_notices
+                .clone(),
+            slots: self.slots.clone(),
+        };
+        // The workspace's camera is not the scope's under it.
+        if !self.slots_installed {
+            if let Some(channel) = self.durable.active_channel {
+                view.channel_offsets
+                    .insert(channel, self.workspace.camera().offset());
+            } else if let Some(path) = &self.active_workspace {
+                view.worktree_offsets
+                    .insert(path.clone(), self.workspace.camera().offset());
+            }
+        }
+        #[cfg(test)]
+        terminal_output_tests::record_captured_view(&view.sidebar);
+        view
+    }
+
+    pub(super) fn next_window_view_save(&self) -> WindowViewSave {
+        WindowViewSave {
+            revision: crate::revision::next_revision(),
+            committed: Arc::clone(&self.window_view_save_lane),
+        }
+    }
+
+    pub(super) fn checkpoint_window_view(&mut self) -> Task<Message> {
+        if !std::mem::take(&mut self.window_view_save_pending) {
+            return Task::none();
+        }
+        let Some(session) = &self.session else {
+            return Task::none();
+        };
+        let store = session.operation_store();
+        let view = self.capture_window_view();
+        let save = self.next_window_view_save();
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || save.write(&store, &view))
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            Message::WindowViewSaved(result)
+        })
+    }
+
+    pub(super) fn save_window_view_now(&self) -> Result<(), String> {
+        let Some(session) = &self.session else {
+            return Ok(());
+        };
+        let view = self.capture_window_view();
+        self.next_window_view_save()
+            .write(&session.operation_store(), &view)
+    }
+
+    pub(super) fn capture_settings_save(&mut self) -> Result<SettingsSave, String> {
+        #[cfg(test)]
+        terminal_output_tests::record_settings_capture();
+        if self.settings_write_blocked {
+            return Err(
+                "settings were not loaded successfully; use Reset all settings to replace them"
+                    .to_owned(),
+            );
+        }
+        let path = match self.settings_path.clone() {
+            Some(path) => path,
+            None => settings::default_path().map_err(|error| error.to_string())?,
+        };
+        self.prune_pane_title_overrides();
+        let view = self.capture_window_view();
+        let view_save = self.next_window_view_save();
+        self.settings_save_generation += 1;
+        Ok(SettingsSave {
+            generation: self.settings_save_generation,
+            path,
+            base: Arc::clone(&self.settings_base),
+            desired: self.settings.clone(),
+            view,
+            view_save,
+            store: self.session.as_ref().map(SessionRuntime::operation_store),
+            lane: Arc::clone(&self.settings_save_lane),
+            chat_preferences: self.pending_chat_preferences.clone(),
+            reset_generation: self.settings_reset_generation,
+        })
+    }
+
+    pub(super) fn acknowledge_settings_save(&mut self, saved: SettingsSaved) {
+        if saved.generation >= self.settings_ack_generation {
+            self.settings_ack_generation = saved.generation;
+            self.pending_chat_preferences
+                .retain(|_, generation| *generation > saved.generation);
+            self.settings_base = saved.settings;
+            self.settings_path = Some(saved.path);
+            if self
+                .settings_reset_generation
+                .is_some_and(|generation| saved.generation >= generation)
+            {
+                self.settings_reset_generation = None;
+            }
+        }
+    }
+
+    pub(super) fn save_chat_preference(
+        &mut self,
+        preference: settings::ChatPreference,
+    ) -> Task<Message> {
+        // An unreadable settings file still permits a local choice.
+        if self.settings_path.is_none() || self.settings_write_blocked {
+            return Task::none();
+        }
+        self.pending_chat_preferences
+            .insert(preference, self.settings_save_generation + 1);
+        self.save_settings_task(false)
+    }
+
+    pub(super) fn save_settings_now(&mut self) -> Result<(), String> {
+        let mut settings = self.capture_settings_save();
+        // The final SQLite view does not need a writable settings file or
+        // the settings writer's lock. Reuse the capture when both can save.
+        let view = match &mut settings {
+            Ok(save) => save
+                .store
+                .take()
+                .map_or(Ok(()), |store| save.view_save.write(&store, &save.view)),
+            Err(_) => self.save_window_view_now(),
+        };
+        if let Err(error) = view {
+            tracing::error!(%error, "failed to persist the final window view");
+        }
+        let saved = settings?.run()?;
+        self.acknowledge_settings_save(saved);
+        Ok(())
+    }
+
+    pub(super) fn save_settings_task(&mut self, reset: bool) -> Task<Message> {
+        if reset {
+            self.settings_reset_generation = Some(self.settings_save_generation + 1);
+        }
+        let save = self.capture_settings_save();
+        let generation = self.settings_save_generation;
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || save?.run())
+                .await
+                .map_err(|error| error.to_string())
+                .and_then(|result| result);
+            Message::SettingsSaved { generation, result }
+        })
+    }
+
+    pub(super) fn capture_workspace_save(&mut self) -> Result<WorkspaceSave, String> {
+        self.materialize_replica_snapshot();
+        let flush = self
+            .session
+            .as_ref()
+            .ok_or_else(|| "workspace storage unavailable".to_owned())?
+            .request_flush()?;
+        Ok(WorkspaceSave {
+            settings: self.capture_settings_save()?,
+            flush,
+        })
+    }
+
+    pub(super) fn synchronize_lifecycle_budget(&mut self) {
+        self.lifecycle.update_budget(LifecycleBudget {
+            max_hot_cards: self.settings.max_hot_cards,
+            offscreen_grace: Duration::from_millis(self.settings.hibernation_delay_ms),
+        });
+    }
+
+    /// Re-derives the pending sweep from the manager's own view of the grace,
+    /// so the wakeup lands exactly when the earliest hot offscreen card
+    /// exhausts it.
+    ///
+    /// The pending deadline is kept as a ceiling rather than discarded: a card
+    /// the workspace has already moved offscreen is not counted until a
+    /// reconcile records its exposure, and dropping that wakeup would leave the
+    /// card hot until some unrelated event happened to arm another sweep.
+    pub(super) fn reschedule_offscreen_lifecycle_sweep(&mut self) -> Task<Message> {
+        let now = Instant::now();
+        let derived = self
+            .lifecycle
+            .next_offscreen_sweep_delay(now)
+            .and_then(|delay| now.checked_add(delay));
+        let Some(derived) = derived else {
+            return Task::none();
+        };
+        if sweep_needs_rearming(self.lifecycle_sweep_deadline, derived) {
+            self.arm_lifecycle_sweep(derived)
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn synchronize_terminal_theme(&mut self) {
+        self.apply_terminal_theme(self.effective_terminal_theme());
+    }
+
+    pub(super) fn apply_terminal_theme(&mut self, theme: crate::terminal::TerminalTheme) {
+        for runtime in self.cards.values() {
+            if let CardRuntime::Terminal(surface) = runtime
+                && let Err(error) = surface.set_theme(theme)
+            {
+                self.status = Some(TransientNotice::error(format!(
+                    "Could not apply terminal theme: {error}"
+                )));
+            }
+        }
+    }
+
+    pub(super) fn effective_terminal_theme(&self) -> crate::terminal::TerminalTheme {
+        self.settings.effective_terminal_theme(|| {
+            let theme =
+                crate::theme::resolve_theme(self.settings.app_theme, self.core.system_theme());
+            terminal_pane_colors(theme.cosmic())
+        })
+    }
+
+    pub(super) fn synchronize_appearance(&mut self, previous_scale: f32) -> Task<Message> {
+        self.synchronize_terminal_theme();
+        // COSMIC applies its scale action asynchronously. Use the previous
+        // persisted preference, not Core's possibly not-yet-updated value.
+        self.window_width *= previous_scale / self.settings.ui_scale;
+        self.window_height *= previous_scale / self.settings.ui_scale;
+        #[cfg(target_os = "linux")]
+        for runtime in self.cards.values() {
+            if let CardRuntime::Browser(browser) = runtime {
+                let _ = browser.handle.set_scale_factor(effective_surface_scale(
+                    self.window_scale_factor,
+                    self.settings.ui_scale,
+                ));
+            }
+        }
+        let theme = crate::theme::resolve_theme(self.settings.app_theme, self.core.system_theme());
+        let documents = self.retone_documents(&theme);
+        Task::batch([
+            cosmic::command::set_theme(theme),
+            documents,
+            Task::done(cosmic::Action::Cosmic(cosmic::app::Action::ScaleFactor(
+                self.settings.ui_scale,
+            ))),
+        ])
+    }
+
+    /// Re-renders every open document page for `theme`.
+    ///
+    /// A page's colours are rasterized into it, so the shell changing from
+    /// light to dark leaves exactly the glaring white sheet the adapted tone
+    /// exists to prevent until the page is rendered again. The theme is
+    /// passed rather than read from the global, because the global is set by
+    /// the command this is issued alongside and a page rendered for the
+    /// outgoing theme would be no better than not rendering one at all.
+    pub(super) fn retone_documents(&mut self, theme: &cosmic::Theme) -> Task<Message> {
+        Task::batch(self.cards.iter_mut().filter_map(|(&card, runtime)| {
+            match runtime {
+                CardRuntime::Repository(runtime) => {
+                    Some(repository_task(runtime.retone_document(card, theme)))
+                }
+                #[cfg(target_os = "linux")]
+                CardRuntime::Browser(browser) => browser
+                    .document
+                    .as_mut()
+                    .map(|document| document.retone(card, theme)),
+                _ => None,
+            }
+        }))
+    }
+
+    /// Renders the open document pages again for the theme now in force.
+    ///
+    /// The theme is read from the global here, which is the one case where
+    /// that is the right source: the shell's change has already been applied
+    /// to it by the time anything asks this, and the notice that it changed
+    /// carried no theme this application is allowed to keep.
+    ///
+    /// Terminals that follow the app theme are drawn on the pane's surface,
+    /// which the shell can change without going from light to dark, so they
+    /// take the theme now in force too.
+    pub(super) fn flush_document_tone(&mut self) -> Task<Message> {
+        if !std::mem::take(&mut self.document_tone_stale) {
+            return Task::none();
+        }
+        if self.settings.terminal_theme == crate::terminal::TerminalTheme::Auto {
+            self.synchronize_terminal_theme();
+        }
+        let theme = cosmic::theme::active();
+        self.retone_documents(&theme)
+    }
+
+    /// Notices that the shell went from light to dark, or back.
+    ///
+    /// This watches the same configuration libcosmic watches, because the
+    /// hook libcosmic offers for it hands back a task that libcosmic itself
+    /// then discards on the path a light or dark flip actually takes. A
+    /// message of this application's own reaches `update`, where a returned
+    /// task is honoured.
+    pub(super) fn document_tone_subscription(&self) -> Subscription<Message> {
+        self.core
+            .watch_config::<cosmic::cosmic_theme::ThemeMode>(cosmic::cosmic_theme::THEME_MODE_ID)
+            .map(|_| Message::DocumentToneStale)
+    }
+
+    pub(super) fn refresh_settings_feedback(&mut self) {
+        self.settings_feedback = if let Some(error) = &self.settings_save_error {
+            Some(SettingsFeedback::Error(error.clone()))
+        } else if !self.settings_invalid.is_empty() {
+            Some(SettingsFeedback::Invalid)
+        } else if !self.settings_pending.is_empty()
+            || self.settings_ack_generation < self.settings_save_generation
+        {
+            Some(SettingsFeedback::Pending)
+        } else {
+            Some(SettingsFeedback::Saved)
+        };
+    }
+
+    pub(super) fn queue_setting_input(
+        &mut self,
+        field: SettingsField,
+        value: String,
+    ) -> Task<Message> {
+        self.settings_draft.set(field, value.clone());
+        self.settings_generation = self.settings_generation.wrapping_add(1);
+        let generation = self.settings_generation;
+        self.settings_pending.insert(field, (generation, value));
+        self.refresh_settings_feedback();
+        cosmic::task::future(async move {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            Message::SettingsAutosave { field, generation }
+        })
+    }
+
+    pub(super) fn autosave_setting(
+        &mut self,
+        field: SettingsField,
+        generation: u64,
+    ) -> Task<Message> {
+        if !self
+            .settings_pending
+            .get(&field)
+            .is_some_and(|pending| pending.0 == generation)
+        {
+            return Task::none();
+        }
+        let (_, value) = self
+            .settings_pending
+            .remove(&field)
+            .expect("matched pending draft");
+        self.apply_setting_input(field, value)
+    }
+
+    pub(super) fn settings_blur_pending(&self) -> bool {
+        self.settings_pane_focused
+            && !self.settings_card_focused()
+            && !self.settings_pending.is_empty()
+    }
+
+    /// Commits the pane's drafts when focus leaves it, so an edit is never
+    /// left pending behind a pane the user has moved on from.
+    pub(super) fn flush_settings_on_blur(&mut self) -> Task<Message> {
+        let focused = self.settings_card_focused();
+        let blurred = std::mem::replace(&mut self.settings_pane_focused, focused) && !focused;
+        if blurred {
+            self.flush_settings_drafts()
+        } else {
+            Task::none()
+        }
+    }
+
+    pub(super) fn flush_settings_drafts(&mut self) -> Task<Message> {
+        let mut pending: Vec<_> = self.settings_pending.drain().collect();
+        pending.sort_by_key(|(_, (generation, _))| *generation);
+        Task::batch(
+            pending
+                .into_iter()
+                .map(|(field, (_, value))| self.apply_setting_input(field, value))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Folds drafts still waiting out their debounce into the settings the
+    /// window is about to save on its way out, without the live effects -
+    /// lifecycle sweeps, theme changes, editor auto-saves - that applying
+    /// them normally triggers, since nothing is left to show them.
+    pub(super) fn fold_settings_drafts(&mut self) {
+        let mut pending: Vec<_> = self.settings_pending.drain().collect();
+        pending.sort_by_key(|(_, (generation, _))| *generation);
+        for (field, (_, value)) in pending {
+            if let SettingsDecision::Persist(settings) =
+                settings_update(&self.settings, field, &value)
+            {
+                self.settings = settings;
+            }
+        }
+    }
+
+    /// Retry refused shortcut drafts against the newly saved table. A different
+    /// row may have released the chord they were waiting for.
+    pub(super) fn retry_shortcut_drafts(&mut self) {
+        loop {
+            let mut progressed = false;
+            let fields: Vec<_> = SettingsField::SHORTCUTS
+                .into_iter()
+                .filter(|field| self.settings_invalid.contains_key(field))
+                .collect();
+            for field in fields {
+                let action = field.shortcut_action().expect("shortcut field");
+                let value = self
+                    .settings_draft
+                    .shortcut_value(action)
+                    .expect("registered shortcut")
+                    .to_owned();
+                match settings_update(&self.settings, field, &value) {
+                    SettingsDecision::Persist(settings) => {
+                        self.settings = settings;
+                        self.settings_invalid.remove(&field);
+                        progressed = true;
+                    }
+                    SettingsDecision::Unchanged => {
+                        self.settings_invalid.remove(&field);
+                        progressed = true;
+                    }
+                    SettingsDecision::Invalid(reason) => {
+                        self.settings_invalid.insert(field, reason);
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+    }
+
+    /// Shows the chords of each shortcut row whose binding changed from
+    /// `previous` without being typed there, as turning an experiment on or
+    /// off gives its shortcut its default or takes a clashing chord from it.
+    /// A row `typed` names, or whose draft is waiting to apply or for a
+    /// chord, keeps what was typed.
+    pub(super) fn adopt_changed_shortcuts(
+        &mut self,
+        previous: &AppSettings,
+        typed: impl Fn(SettingsField) -> bool,
+    ) {
+        let (before, after) = (
+            previous.keyboard_shortcuts.actions(),
+            self.settings.keyboard_shortcuts.actions(),
+        );
+        for (index, field) in SettingsField::SHORTCUTS.into_iter().enumerate() {
+            if before[index] != after[index]
+                && !typed(field)
+                && !self.settings_invalid.contains_key(&field)
+                && !self.settings_pending.contains_key(&field)
+            {
+                self.settings_draft
+                    .set(field, cagents::settings::format_chords(after[index]));
+            }
+        }
+    }
+
+    /// Commits refused shortcut drafts the settings now allow, then shows
+    /// what the edit to `edited` and those commits changed in other rows.
+    pub(super) fn settle_shortcut_drafts(&mut self, previous: &AppSettings, edited: SettingsField) {
+        let waiting: HashSet<SettingsField> = self.settings_invalid.keys().copied().collect();
+        self.retry_shortcut_drafts();
+        self.adopt_changed_shortcuts(previous, |field| {
+            field == edited || waiting.contains(&field)
+        });
+    }
+
+    pub(super) fn apply_setting_input(
+        &mut self,
+        field: SettingsField,
+        value: String,
+    ) -> Task<Message> {
+        self.settings_pending.remove(&field);
+        self.settings_draft.set(field, value.clone());
+        match settings_update(&self.settings, field, &value) {
+            SettingsDecision::Invalid(message) => {
+                self.settings_invalid.insert(field, message);
+                self.refresh_settings_feedback();
+                Task::none()
+            }
+            SettingsDecision::Unchanged => {
+                self.settings_invalid.remove(&field);
+                let previous = self.settings.clone();
+                self.settle_shortcut_drafts(&previous, field);
+                let changed = previous != self.settings;
+                let save = if changed || self.settings_save_error.is_some() {
+                    self.save_settings_task(false)
+                } else {
+                    Task::none()
+                };
+                self.refresh_settings_feedback();
+                let effect = if changed {
+                    self.synchronize_settings(&previous)
+                } else {
+                    Task::none()
+                };
+                Task::batch([save, effect])
+            }
+            SettingsDecision::Persist(settings) => {
+                let previous = std::mem::replace(&mut self.settings, settings);
+                self.settings_invalid.remove(&field);
+                self.settle_shortcut_drafts(&previous, field);
+                let save = self.save_settings_task(false);
+                self.refresh_settings_feedback();
+                let effect = self.synchronize_settings(&previous);
+                Task::batch([save, effect])
+            }
+        }
+    }
+
+    /// Applies every live effect of the settings changing from `previous` to
+    /// the ones now in force.
+    ///
+    /// Effects are derived from what changed rather than from which control
+    /// changed it, so a single edit and a wholesale reset reach the same
+    /// state: a reset that skipped one leaves the pane showing a value the
+    /// rest of the application - or the daemon - is not using.
+    pub(super) fn synchronize_settings(&mut self, previous: &AppSettings) -> Task<Message> {
+        self.synchronize_lifecycle_budget();
+        for runtime in self.cards.values_mut() {
+            if let CardRuntime::Chat(runtime) = runtime {
+                runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
+            }
+        }
+        let mut tasks = Vec::new();
+        if previous.inspector_open_by_default != self.settings.inspector_open_by_default {
+            // Panes whose inspector the user never opened or closed follow
+            // the default; the rest keep what was chosen for them.
+            self.set_inspectors_open_by_default(self.settings.inspector_open_by_default);
+            self.sync_pane_inspectors();
+            tasks.push(self.rebind_source_control());
+        }
+        if previous.editor_font_family() != self.settings.editor_font_family()
+            || previous.editor_font_size() != self.settings.editor_font_size()
+        {
+            let font = cagents_ui_terminal::monospace_font(self.settings.editor_font_family());
+            let size = self.settings.editor_font_size();
+            for (&card, runtime) in self.cards.iter_mut() {
+                let runtime = match runtime {
+                    CardRuntime::Repository(runtime) => runtime,
+                    CardRuntime::PullRequests(pane) => &mut pane.runtime,
+                    _ => continue,
+                };
+                runtime.set_editor_font(font, size);
+                tasks.push(repository_task(runtime.refresh_diff_presentation(card)));
+            }
+        }
+        if previous.editor_find_options != self.settings.editor_find_options
+            || previous.editor_replace_preserve_case != self.settings.editor_replace_preserve_case
+        {
+            for (card, runtime) in &mut self.cards {
+                let task = match runtime {
+                    CardRuntime::Repository(runtime) => runtime.update_find_preferences(
+                        *card,
+                        self.settings.editor_find_options,
+                        self.settings.editor_replace_preserve_case,
+                    ),
+                    CardRuntime::PullRequests(pane) => pane.runtime.update_find_preferences(
+                        *card,
+                        self.settings.editor_find_options,
+                        self.settings.editor_replace_preserve_case,
+                    ),
+                    _ => iced::Task::none(),
+                };
+                tasks.push(repository_task(task));
+            }
+        }
+        if previous.keyboard_shortcuts != self.settings.keyboard_shortcuts {
+            self.card_chrome.clear();
+        }
+        if previous.worktree_sort != self.settings.worktree_sort {
+            self.sidebar_state
+                .set_worktree_sort(self.settings.worktree_sort);
+        }
+        self.sync_sidebar_checkouts();
+        tasks.push(self.sync_candidates_enabled());
+        self.sidebar_state
+            .set_show_worktree_changes_icons(self.settings.show_worktree_changes_icons);
+        if previous.app_theme != self.settings.app_theme
+            || previous.ui_scale != self.settings.ui_scale
+        {
+            // Also re-applies the terminal theme.
+            tasks.push(self.synchronize_appearance(previous.ui_scale));
+        } else if previous.terminal_theme != self.settings.terminal_theme {
+            self.synchronize_terminal_theme();
+        }
+        // A named app theme colours code under Match app, so changing the app
+        // theme can change the palette too.
+        let (wrap, syntax_theme) = (self.settings.editor_wrap(), self.settings.syntax_theme());
+        if previous.editor_wrap() != wrap || previous.syntax_theme() != syntax_theme {
+            for (&card, runtime) in self.cards.iter_mut() {
+                let runtime = match runtime {
+                    CardRuntime::Repository(runtime) => runtime,
+                    CardRuntime::PullRequests(pane) => {
+                        pane.review.set_syntax_theme(syntax_theme);
+                        &mut pane.runtime
+                    }
+                    CardRuntime::Chat(runtime) => {
+                        tasks.push(runtime.change_syntax_theme(syntax_theme));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                runtime.set_wrap(wrap);
+                runtime.set_syntax_theme(syntax_theme);
+                // A comparison recoloured in the new palette is requested
+                // again rather than left empty until the next refresh.
+                tasks.push(repository_task(runtime.refresh_diff_presentation(card)));
+            }
+            tasks.push(self.chat_ui.set_parked_syntax_theme(syntax_theme));
+            self.device_ui.set_syntax_theme(syntax_theme);
+        }
+        if previous.diff_hide_unchanged != self.settings.diff_hide_unchanged {
+            for runtime in self.cards.values_mut() {
+                let runtime = match runtime {
+                    CardRuntime::Repository(runtime) => runtime,
+                    CardRuntime::PullRequests(pane) => &mut pane.runtime,
+                    _ => continue,
+                };
+                tasks.push(repository_task(
+                    runtime.set_diff_hide_unchanged(self.settings.diff_hide_unchanged),
+                ));
+            }
+        }
+        if previous.editor_auto_save != self.settings.editor_auto_save {
+            let auto_save = self.settings.editor_auto_save;
+            tasks.extend(self.cards.iter_mut().filter_map(|(&card, runtime)| {
+                let CardRuntime::Repository(runtime) = runtime else {
+                    return None;
+                };
+                runtime.set_auto_save(auto_save);
+                Some(repository_task(runtime.auto_save_task(card)))
+            }));
+        }
+        if previous.show_status_bar != self.settings.show_status_bar {
+            self.account_ui.set_turned_off(&self.settings);
+            self.chrome_ui.close_popup(chrome_ui::Popup::Device);
+            self.chrome_ui.close_popup(chrome_ui::Popup::Phone);
+            tasks.push(self.accounts_surface_changed());
+            tasks.push(self.sync_device_load_watch());
+        } else if self.account_ui.set_turned_off(&self.settings) {
+            // A provider turned back on is read again at once, rather than
+            // showing what it last reported until the next check.
+            tasks.push(self.accounts_surface_changed());
+        }
+        if previous.notifications != self.settings.notifications {
+            self.notification_ui
+                .preferences(self.settings.notifications);
+        }
+        if previous.hibernation_delay_ms != self.settings.hibernation_delay_ms {
+            // Reconciled here rather than through a queued `LifecycleSweep`,
+            // so the manager's exposure is current before the new grace is
+            // re-derived from it.
+            tasks.push(self.lifecycle_sweep());
+            tasks.push(self.reschedule_offscreen_lifecycle_sweep());
+        } else if previous.max_hot_cards != self.settings.max_hot_cards {
+            tasks.push(cosmic::task::message(Message::LifecycleSweep));
+        }
+        // A no-op unless the configured list changed; a reset restores the
+        // built-in list, a different set of processes whenever the user had
+        // configured their own.
+        tasks.push(self.synchronize_language_servers());
+        Task::batch(tasks)
+    }
+
+    /// Rebuilds the language-server manager when the configured list no longer
+    /// describes the processes it is running.
+    ///
+    /// A manager's server set is fixed at construction and its shutdown is
+    /// one-way, so a changed list is a new manager. Every open buffer is
+    /// re-announced to the replacement: leaving them would show the user files
+    /// that look checked and are not.
+    pub(super) fn synchronize_language_servers(&mut self) -> Task<Message> {
+        if self.lsp.servers() == self.settings.language_servers.as_slice()
+            && self.lsp.lifecycle()
+                == (
+                    self.settings.lsp_idle_timeout_seconds.max(1),
+                    self.settings.lsp_max_sessions.clamp(1, 64),
+                )
+        {
+            return Task::none();
+        }
+        // `shutdown` alone moves the sessions into the outgoing manager's own
+        // retiring list and kills nothing, and dropping that manager drops
+        // them unreaped - after which no exit path can reach them, because
+        // every exit path addresses the manager that replaced it.
+        // `begin_shutdown` spawns the reap on the runtime the sessions run on,
+        // so it survives if no new document is opened. New launches wait
+        // for the same reap instead of overlapping a second admission cap.
+        let predecessor = self.lsp.begin_shutdown();
+        self.lsp = LspManager::new(self.settings.language_servers.clone())
+            .with_lifecycle(
+                self.settings.lsp_idle_timeout_seconds,
+                self.settings.lsp_max_sessions,
+            )
+            .after_shutdown(predecessor);
+        self.lsp_contexts.clear();
+        self.lsp_documents.clear();
+        self.lsp_pending_jumps.clear();
+        let cards: Vec<CardId> = self.cards.keys().copied().collect();
+        let mut tasks = Vec::with_capacity(cards.len());
+        for card in cards {
+            if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
+                runtime.set_lsp_document(None);
+                runtime.resync_lsp();
+            }
+            tasks.push(self.drain_lsp_intents(card));
+        }
+        Task::batch(tasks)
+    }
+
+    pub(super) fn settings_reset_on_top(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.browser_import.open() {
+            return false;
+        }
+        self.settings_reset_confirm
+            && !self.automation_approval_open()
+            && self.transient_work_close.is_none()
+            && !self.automation_ui.draft_dialog_open()
+            && !self.device_ui.open
+            && self.chat_ui.image_dialog.is_none()
+            && self.terminal_paste.is_none()
+            && !self.session_recovery.open()
+            && !self.daemon_health_ui.confirmation
+            && self.update_ui.confirmation.is_none()
+            && !self.terminal_close_dialog_visible()
+            && !self.chat_close_dialog_visible()
+    }
+
+    pub(super) fn close_settings_reset(&mut self) -> Task<Message> {
+        if !std::mem::take(&mut self.settings_reset_confirm) {
+            return Task::none();
+        }
+        if let Some(restore) = self.settings_reset_keyboard_nav.take() {
+            self.core.set_keyboard_nav(restore);
+        }
+        let target = if self.settings_card_focused() {
+            widget::Id::new("settings.reset")
+        } else {
+            self.workspace.focused().map_or_else(
+                || widget::Id::new(TOOLBAR_FOCUS_ID),
+                |card| self.card_keyboard_focus(card),
+            )
+        };
+        iced::widget::operation::focus(target).map(cosmic::Action::App)
+    }
+
+    pub(super) fn reset_settings(&mut self) -> Task<Message> {
+        let previous = std::mem::take(&mut self.settings);
+        self.settings_draft = SettingsDraft::from_settings(&self.settings);
+        self.settings_pending.clear();
+        self.settings_invalid.clear();
+        self.settings_write_blocked = false;
+        let save = self.save_settings_task(true);
+        self.refresh_settings_feedback();
+        let effects = self.synchronize_settings(&previous);
+        Task::batch([save, effects])
+    }
+}
