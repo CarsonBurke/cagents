@@ -351,8 +351,8 @@ fn published_native_actor_layout_damage_refuses_before_writable_admission() {
         (
             21,
             "DROP TABLE automation_run_attention;
-              CREATE TABLE automation_run_attention(ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
-                  run TEXT NOT NULL,revision TEXT NOT NULL,event TEXT NOT NULL) STRICT;",
+                  CREATE TABLE automation_run_attention(ordinal INTEGER PRIMARY KEY AUTOINCREMENT,
+                      run TEXT NOT NULL,revision TEXT NOT NULL,event TEXT NOT NULL) STRICT;",
         ),
         (
             21,
@@ -597,9 +597,9 @@ fn console_recovery_records_refuse_downgrade_without_changing_evidence() {
         // Even opaque recovery evidence must be retained, not decoded or
         // discarded by a schema conversion. Keep its actual FK parents.
         db.execute_batch("PRAGMA foreign_keys=ON;
-            INSERT INTO native_actor_ownerships(actor,ownership) VALUES('actor','original ownership');
-            INSERT INTO agents(id,origin,record,closed) VALUES('agent','local','{}',0);
-            INSERT INTO console_relaunches(actor,agent,record) VALUES('actor','agent','original console recovery');").unwrap();
+                INSERT INTO native_actor_ownerships(actor,ownership) VALUES('actor','original ownership');
+                INSERT INTO agents(id,origin,record,closed) VALUES('agent','local','{}',0);
+                INSERT INTO console_relaunches(actor,agent,record) VALUES('actor','agent','original console recovery');").unwrap();
         let before = inspect(&db).unwrap();
         drop(db);
         let original = bytes(&path);
@@ -1043,11 +1043,11 @@ fn published_twenty_six_upgrade_drops_channel_work_and_keeps_its_channel() {
     let db = Connection::open(&path).unwrap();
     db.execute_batch(&format!(
         "INSERT INTO channel_work_entries(channel,incarnation,target,entry,bucket,sequence)
-             VALUES('{channel}',5,'pr','{{}}','ongoing',1);
-         INSERT INTO channel_work_operations(operation,channel,incarnation,record)
-             VALUES('{operation}','{channel}',5,'{{}}');
-         INSERT INTO channel_work_placement_epochs(pane,epoch) VALUES('{pane}',1);
-         UPDATE channel_work_placement_clock SET last_epoch=1 WHERE id=1;",
+                 VALUES('{channel}',5,'pr','{{}}','ongoing',1);
+             INSERT INTO channel_work_operations(operation,channel,incarnation,record)
+                 VALUES('{operation}','{channel}',5,'{{}}');
+             INSERT INTO channel_work_placement_epochs(pane,epoch) VALUES('{pane}',1);
+             UPDATE channel_work_placement_clock SET last_epoch=1 WHERE id=1;",
         operation = uuid::Uuid::new_v4(),
         pane = crate::model::CardId::new(),
     ))
@@ -1097,9 +1097,9 @@ fn legacy_view_conversion_preserves_consumed_rows_and_rejects_unknown_shapes() {
     let (_, channel) = legacy(&path, 6);
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TABLE workspace_views(channel TEXT PRIMARY KEY REFERENCES channels(id),revision INTEGER NOT NULL,panes TEXT NOT NULL,retired TEXT NOT NULL) STRICT;
-        CREATE TABLE workspace_view_panes(id TEXT PRIMARY KEY,channel TEXT NOT NULL REFERENCES workspace_views(channel)) STRICT;
-        CREATE TABLE workspace_view_edits(operation TEXT PRIMARY KEY,channel TEXT NOT NULL REFERENCES workspace_views(channel)) STRICT;
-        PRAGMA user_version=7;").unwrap();
+            CREATE TABLE workspace_view_panes(id TEXT PRIMARY KEY,channel TEXT NOT NULL REFERENCES workspace_views(channel)) STRICT;
+            CREATE TABLE workspace_view_edits(operation TEXT PRIMARY KEY,channel TEXT NOT NULL REFERENCES workspace_views(channel)) STRICT;
+            PRAGMA user_version=7;").unwrap();
     db.execute(
         "INSERT INTO workspace_views VALUES(?1,9,'[]','[\"00000000-0000-4000-8000-000000000071\"]')",
         [channel.to_string()],
@@ -1142,7 +1142,7 @@ fn legacy_view_conversion_preserves_consumed_rows_and_rejects_unknown_shapes() {
             .db
             .query_row(
                 "SELECT s.channel FROM view_operations o JOIN view_scopes s ON s.id = o.scope
-                 WHERE o.operation = 'edit'",
+                     WHERE o.operation = 'edit'",
                 [],
                 |r| r.get::<_, String>(0)
             )
@@ -1448,9 +1448,9 @@ fn command_schema_preserves_immutable_records_through_downgrade() {
     let tx = registry.db.transaction().unwrap();
     tx.execute_batch(
         "INSERT INTO commands(id,name_key,current_revision) VALUES('build','build',1);
-         INSERT INTO command_revisions VALUES('build',1,'{}','{}');
-         INSERT INTO command_proposals VALUES('proposal','owner',1,'{}','{}');
-         UPDATE command_proposals SET pending=0, record='resolved' WHERE id='proposal';",
+             INSERT INTO command_revisions VALUES('build',1,'{}','{}');
+             INSERT INTO command_proposals VALUES('proposal','owner',1,'{}','{}');
+             UPDATE command_proposals SET pending=0, record='resolved' WHERE id='proposal';",
     )
     .unwrap();
     tx.commit().unwrap();
@@ -1569,7 +1569,7 @@ fn command_names_are_unique_until_the_command_is_removed() {
     let tx = registry.db.transaction().unwrap();
     tx.execute_batch(
         "INSERT INTO commands(id,name_key,current_revision) VALUES('first','build',1);
-         INSERT INTO command_revisions VALUES('first',1,'{}','{}');",
+             INSERT INTO command_revisions VALUES('first',1,'{}','{}');",
     )
     .unwrap();
     assert!(
@@ -1583,8 +1583,8 @@ fn command_names_are_unique_until_the_command_is_removed() {
     );
     tx.execute_batch(
         "UPDATE commands SET removed=1 WHERE id='first';
-         INSERT INTO commands(id,name_key,current_revision) VALUES('second','Build',1);
-         INSERT INTO command_revisions VALUES('second',1,'{}','{}');",
+             INSERT INTO commands(id,name_key,current_revision) VALUES('second','Build',1);
+             INSERT INTO command_revisions VALUES('second',1,'{}','{}');",
     )
     .unwrap();
     tx.commit().unwrap();

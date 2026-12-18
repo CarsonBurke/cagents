@@ -1135,7 +1135,7 @@ fn attention_staging_failure_rolls_back_direct_start_failure_and_dispatch_cancel
             .db
             .execute_batch(
                 "CREATE TEMP TRIGGER fail_attention BEFORE INSERT ON automation_run_attention
-            BEGIN SELECT RAISE(ABORT, 'fixture attention staging failure'); END;",
+                BEGIN SELECT RAISE(ABORT, 'fixture attention staging failure'); END;",
             )
             .unwrap();
         if dispatch_cancellation {
@@ -3785,7 +3785,7 @@ fn precheck_block_and_exact_cleanup_attention_roll_back_with_their_lifecycle_wri
     let audit = registry.automation_audit(created.id, None, 100).unwrap();
     registry.db.execute_batch(
         "CREATE TEMP TRIGGER refuse_attention_insert BEFORE INSERT ON main.automation_notifications
-         BEGIN SELECT RAISE(ABORT, 'fixture attention publication failure'); END;",
+             BEGIN SELECT RAISE(ABORT, 'fixture attention publication failure'); END;",
     ).unwrap();
     let error = registry
         .interrupt_automation_precheck(claim.firing.id, "private shell diagnostic".into(), 300)
@@ -3834,7 +3834,7 @@ fn precheck_block_and_exact_cleanup_attention_roll_back_with_their_lifecycle_wri
     let audit = registry.automation_audit(created.id, None, 100).unwrap();
     registry.db.execute_batch(
         "CREATE TEMP TRIGGER refuse_attention_retirement BEFORE DELETE ON main.automation_notifications
-         BEGIN SELECT RAISE(ABORT, 'fixture exact retirement failure'); END;",
+             BEGIN SELECT RAISE(ABORT, 'fixture exact retirement failure'); END;",
     ).unwrap();
     let error = registry
         .finish_automation_precheck(claim.firing.id, Outcome::Passed, 400)
@@ -3981,7 +3981,7 @@ fn failed_project_pause_attention_keeps_project_definition_and_audit_at_one_comm
     let audit = registry.automation_audit(created.id, None, 100).unwrap();
     registry.db.execute_batch(
         "CREATE TEMP TRIGGER refuse_project_attention BEFORE INSERT ON main.automation_notifications
-         BEGIN SELECT RAISE(ABORT, 'fixture project attention failure'); END;",
+             BEGIN SELECT RAISE(ABORT, 'fixture project attention failure'); END;",
     ).unwrap();
     let error = registry
         .apply(&ModelEdit::CloseProject {
@@ -4269,8 +4269,8 @@ fn a_saved_definition_that_can_no_longer_start_pauses_its_automation() {
             firing.diagnostic.as_deref(),
             Some(
                 "Claude Code has no permission mode \"never\"; choose default, manual, auto, \
-                 acceptEdits, plan, dontAsk or bypassPermissions. Edit the automation's \
-                 permission mode to run it again."
+                     acceptEdits, plan, dontAsk or bypassPermissions. Edit the automation's \
+                     permission mode to run it again."
             )
         );
         let automation = registry.automation(created.id).unwrap();

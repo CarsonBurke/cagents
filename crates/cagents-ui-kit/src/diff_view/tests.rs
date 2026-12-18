@@ -350,7 +350,7 @@ fn what_a_kept_grammar_costs_the_process() {
     let trimmed = resident_mib();
     println!(
         "resident {before:.1} MiB before, {kept:.1} MiB kept, {released:.1} MiB released, \
-         {trimmed:.1} MiB after a {:.1} ms malloc_trim",
+             {trimmed:.1} MiB after a {:.1} ms malloc_trim",
         trim.as_secs_f64() * 1e3
     );
 }
@@ -2508,7 +2508,7 @@ fn benchmark_50k_line_rust_diff_timing_and_memory() {
         / (1024.0 * 1024.0);
     eprintln!(
         "50k Rust diff bench: gutter={gutter_ms:.2}ms, cold_full={cold_ms:.2}ms, warm_edit={warm_ms:.2}ms | \
-         rows={:.2}MiB (owned_strings={owned_line_bytes}B), old_syntax={:.2}MiB, new_syntax={:.4}MiB, total_model={total_mib:.2}MiB",
+             rows={:.2}MiB (owned_strings={owned_line_bytes}B), old_syntax={:.2}MiB, new_syntax={:.4}MiB, total_model={total_mib:.2}MiB",
         (inline_bytes + split_bytes) as f64 / (1024.0 * 1024.0),
         old_syntax_bytes as f64 / (1024.0 * 1024.0),
         new_syntax_bytes as f64 / (1024.0 * 1024.0),

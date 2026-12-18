@@ -1285,7 +1285,7 @@ fn a_message_for_a_waiting_agent_ends_its_wait() {
         )),
         format!(
             "hint: `cagents reply {} MESSAGE` answers it; \
-             `cagents agent wait 1a2b3c4d` waits again",
+                 `cagents agent wait 1a2b3c4d` waits again",
             cagents::agent_execution::mailbox::short(waited.messages[0].id)
         )
     );
@@ -1761,10 +1761,10 @@ fn readable_agent_list_labels_waiting_and_uncertain_results_with_an_empty_state(
     assert_eq!(
         human,
         "AGENT     NAME           PROVIDER  STATE              RUN\n\
-         abcdef00  reviewer next  claude    Waiting for input  12345678\n\
-         (project at /repo)\n\
-         hint: `cagents agent status abcdef00` shows its latest result; \
-         `cagents agent requests abcdef00` lists what it asks"
+             abcdef00  reviewer next  claude    Waiting for input  12345678\n\
+             (project at /repo)\n\
+             hint: `cagents agent status abcdef00` shows its latest result; \
+             `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
     assert!(list_human(&[entry], &[], "cagents").contains("Outcome uncertain"));
@@ -1797,11 +1797,11 @@ fn agent_rows_are_placed_by_project() {
     assert_eq!(
         human,
         "AGENT       PROVIDER  STATE      RUN         DIRECTORY\n\
-         abcdef00-0  claude    Running    12345678-0  .worktrees/fix\n\
-         abcdef00-1  claude    Succeeded  99999999-0\n\
-         (project Repo at /repo)\n\
-         hint: `cagents agent status AGENT` shows its latest result; \
-         `cagents agent wait abcdef00-0` waits for its run",
+             abcdef00-0  claude    Running    12345678-0  .worktrees/fix\n\
+             abcdef00-1  claude    Succeeded  99999999-0\n\
+             (project Repo at /repo)\n\
+             hint: `cagents agent status AGENT` shows its latest result; \
+             `cagents agent wait abcdef00-0` waits for its run",
         "prefixes never end at a hyphen, and the primary checkout needs no directory"
     );
     let mut elsewhere = second;
@@ -2144,7 +2144,7 @@ fn several_runs_share_one_hint() {
     assert_eq!(
         super::super::format::hint(&runs_steps("cagents", &statuses, handles)),
         "hint: `cagents transcript AGENT` reads its conversation; \
-         `cagents agent requests 9c0d1e2f` lists what it asks"
+             `cagents agent requests 9c0d1e2f` lists what it asks"
     );
     let status = statuses[0].lines(
         false,

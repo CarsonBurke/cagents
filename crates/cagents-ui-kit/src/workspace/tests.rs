@@ -1098,7 +1098,7 @@ fn restored_fractional_panes_remain_disjoint_through_every_close_frame() {
     // its second pane. Keep the f32 values serialized by the workspace.
     let fractions: Vec<f32> = serde_json::from_str(
         "[0.66666668653488159,0.5,0.5634920597076416,0.579365074634552,
-          0.5,0.3333333432674408,0.3333333432674408,0.3333333432674408,0.5,0.5]",
+              0.5,0.3333333432674408,0.3333333432674408,0.3333333432674408,0.5,0.5]",
     )
     .unwrap();
     let widths = fractions
@@ -1750,7 +1750,7 @@ fn strip_workload() {
 
     eprintln!(
         "strip workload, {PANES} panes: focus {focus:.2} us, width preset {cycle:.2} us, \
-         drag step {drag:.2} us, viewport reflow {reflow:.2} us"
+             drag step {drag:.2} us, viewport reflow {reflow:.2} us"
     );
 }
 

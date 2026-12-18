@@ -678,7 +678,7 @@ fn diagnostics_read_in_file_order_and_carry_their_own_position() {
             at: LspPosition::new(2, 0)
         }),
         "a row must carry the position it displays, not a place in a list \
-         the server can replace before the press arrives"
+             the server can replace before the press arrives"
     );
     assert_eq!(facts[1].value, "later");
     assert_eq!(

@@ -1734,11 +1734,11 @@ fn an_omp_session_without_a_mode_works_in_its_settings_mode() {
     // Names the mode in the last configuration file, else the profile's
     // file, else the directory's `mode`.
     let script = "#!/bin/sh\n\
-         [ \"$*\" = 'config get tools.approvalMode --json' ] || exit 2\n\
-         file=mode\n\
-         [ -n \"$OMP_PROFILE\" ] && file=\"$OMP_PROFILE\"\n\
-         [ -n \"$PI_CONFIG_FILES\" ] && file=\"${PI_CONFIG_FILES##*:}\"\n\
-         printf '{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}' \"$(cat \"$file\")\"\n";
+             [ \"$*\" = 'config get tools.approvalMode --json' ] || exit 2\n\
+             file=mode\n\
+             [ -n \"$OMP_PROFILE\" ] && file=\"$OMP_PROFILE\"\n\
+             [ -n \"$PI_CONFIG_FILES\" ] && file=\"${PI_CONFIG_FILES##*:}\"\n\
+             printf '{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}' \"$(cat \"$file\")\"\n";
     // A parallel test's fork can hold this process's writer open while
     // the script runs, which fails with ETXTBSY; a short-lived shell owns
     // the only one.

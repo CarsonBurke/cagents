@@ -1256,8 +1256,8 @@ impl Delivering {
         fault
             .execute_batch(&format!(
                 "CREATE TRIGGER fail_claim_release BEFORE UPDATE OF state ON messages
-                 WHEN OLD.state = 'delivered' AND NEW.state = 'pending' AND OLD.id = '{id}'
-                 BEGIN SELECT RAISE(ABORT, 'fixture claim release unavailable'); END;"
+                     WHEN OLD.state = 'delivered' AND NEW.state = 'pending' AND OLD.id = '{id}'
+                     BEGIN SELECT RAISE(ABORT, 'fixture claim release unavailable'); END;"
             ))
             .unwrap();
         fault

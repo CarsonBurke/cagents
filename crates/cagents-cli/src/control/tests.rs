@@ -1964,7 +1964,7 @@ fn project_list_answers_in_sidebar_order_and_tells_no_source_apart() {
     assert_eq!(
         output.human, "/window/.git\twindow\n/alpha/.git\talpha\n/shell/.git\tshell",
         "the arranged project, then the rest by path, one tab-separated line each, whoever \
-         opened them"
+             opened them"
     );
     assert_eq!(
         output.data["projects"],

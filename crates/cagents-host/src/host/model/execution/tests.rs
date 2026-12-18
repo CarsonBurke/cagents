@@ -28,17 +28,17 @@ fn archived_rows_do_not_consume_the_agent_inventory_limit() {
         .db
         .execute(
             "WITH RECURSIVE numbers(n) AS (
-             VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1024
-         ), archived(id, session) AS (
-             SELECT printf('00000000-0000-4000-8000-%012x', n),
-                    printf('10000000-0000-4000-8000-%012x', n) FROM numbers
-         )
-         INSERT INTO agents(id,origin,record,session_id,closed,workspace_visible)
-         SELECT archived.id, ?2, json_set(agents.record,
-                '$.id', archived.id, '$.origin', json(?2),
-                '$.session.Chat.id', archived.session, '$.process_end', archived.session),
-                archived.session, 0, 0
-         FROM agents CROSS JOIN archived WHERE agents.id=?1",
+                 VALUES(1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1024
+             ), archived(id, session) AS (
+                 SELECT printf('00000000-0000-4000-8000-%012x', n),
+                        printf('10000000-0000-4000-8000-%012x', n) FROM numbers
+             )
+             INSERT INTO agents(id,origin,record,session_id,closed,workspace_visible)
+             SELECT archived.id, ?2, json_set(agents.record,
+                    '$.id', archived.id, '$.origin', json(?2),
+                    '$.session.Chat.id', archived.session, '$.process_end', archived.session),
+                    archived.session, 0, 0
+             FROM agents CROSS JOIN archived WHERE agents.id=?1",
             params![standalone.id.to_string(), origin],
         )
         .unwrap();
@@ -78,9 +78,9 @@ fn a_hosting_agent_without_a_run_has_no_latest_run_state() {
         .db
         .execute(
             "INSERT INTO agents(id,origin,record,session_id,closed,workspace_visible)
-             SELECT ?2, origin, json_set(record, '$.id', ?2, '$.session.Chat.id', ?3),
-                    ?3, 0, 1
-             FROM agents WHERE id=?1",
+                 SELECT ?2, origin, json_set(record, '$.id', ?2, '$.session.Chat.id', ?3),
+                        ?3, 0, 1
+                 FROM agents WHERE id=?1",
             params![hosting.id.to_string(), agent, session],
         )
         .unwrap();
@@ -317,8 +317,8 @@ fn execution_delta_rolls_back_with_failed_retirement() {
         .db
         .execute_batch(
             "CREATE TEMP TRIGGER refuse_delta_close
-        BEFORE UPDATE ON agents WHEN NEW.closed=1 BEGIN
-        SELECT RAISE(ABORT,'delta fixture refuses close'); END;",
+            BEFORE UPDATE ON agents WHEN NEW.closed=1 BEGIN
+            SELECT RAISE(ABORT,'delta fixture refuses close'); END;",
         )
         .unwrap();
     assert!(
@@ -2807,7 +2807,7 @@ fn process_retirement_and_automation_attention_commit_or_roll_back_together() {
         .db
         .execute_batch(
             "CREATE TEMP TRIGGER fail_attention BEFORE INSERT ON automation_run_attention
-        BEGIN SELECT RAISE(ABORT, 'fixture attention staging failure'); END;",
+            BEGIN SELECT RAISE(ABORT, 'fixture attention staging failure'); END;",
         )
         .unwrap();
     assert!(registry.retire_agent_process(&retained, 500).is_err());
@@ -4296,7 +4296,7 @@ fn failed_implicit_agent_acceptance_rolls_back_its_channel() {
         .db
         .execute_batch(
             "CREATE TEMP TRIGGER refuse_run BEFORE INSERT ON main.agent_runs
-         BEGIN SELECT RAISE(ABORT, 'fixture run failure'); END;",
+             BEGIN SELECT RAISE(ABORT, 'fixture run failure'); END;",
         )
         .unwrap();
     let error = registry
@@ -4591,7 +4591,7 @@ fn failed_acceptance_rolls_back_its_fresh_channel_and_capacity_reservation() {
         .db
         .execute_batch(
             "CREATE TRIGGER refuse_run BEFORE INSERT ON agent_runs
-         BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
+             BEGIN SELECT RAISE(ABORT, 'fixture write failure'); END;",
         )
         .unwrap();
     assert!(
@@ -5886,7 +5886,7 @@ fn downgrading_ends_runs_waiting_to_carry_on() {
     assert_eq!(
         db.query_row(
             "SELECT count(*) FROM sqlite_schema WHERE name LIKE 'agent_run_update_resumption%'
-                 OR name LIKE 'agent_run_update_forgone%'",
+                     OR name LIKE 'agent_run_update_forgone%'",
             [],
             |row| row.get::<_, i64>(0)
         )
@@ -5977,7 +5977,7 @@ fn continuation_replaces_the_uncertain_slot_and_keeps_the_old_run() {
         .db
         .execute_batch(
             "CREATE TEMP TRIGGER refuse_continuation BEFORE INSERT ON agent_run_continuations
-         BEGIN SELECT RAISE(ABORT, 'fixture refused continuation'); END;",
+             BEGIN SELECT RAISE(ABORT, 'fixture refused continuation'); END;",
         )
         .unwrap();
     assert!(submit(&mut registry, &Origin::User, interrupted.id).is_err());

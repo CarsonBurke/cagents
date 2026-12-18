@@ -1269,7 +1269,7 @@ fn the_grid_pitch_follows_the_font_family() {
             metrics.family == family,
             family_is_fixed_pitch(DEFAULT_FONT_SIZE, family),
             "{family} must be drawn with exactly when every face of it \
-             measures fixed-pitch"
+                 measures fixed-pitch"
         );
     }
 
@@ -1282,7 +1282,7 @@ fn the_grid_pitch_follows_the_font_family() {
             metrics.family == name,
             family_is_fixed_pitch(DEFAULT_FONT_SIZE, intern_family(name)),
             "{name} names no installed family and must only be drawn with \
-             if whatever answered for it holds the grid"
+                 if whatever answered for it holds the grid"
         );
     }
     assert_eq!(

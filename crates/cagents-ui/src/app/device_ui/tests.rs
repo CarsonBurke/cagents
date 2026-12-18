@@ -2852,14 +2852,14 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     // still offers the new-branch dialog, saying why.
     recreate(&mut app);
     let elsewhere = "feat/reporting is already checked out at /srv/device-only/other; use \
-                     that worktree or switch its branch first.";
+                         that worktree or switch its branch first.";
     reply(&mut app, Err(Unanswered::Refused(elsewhere.into())));
     assert!(app.device_ui.open);
     assert_eq!(
         app.device_ui.notice.clone(),
         Some(format!(
             "recreate-test couldn't recreate reporting where it was: {elsewhere} Make it on \
-             a new branch below."
+                 a new branch below."
         ))
     );
     let source = app.device_ui.worktree_source.as_ref().unwrap();
@@ -2982,7 +2982,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
         app.device_ui.notice.as_deref(),
         Some(
             "reporting's branch feat/reporting no longer exists on recreate-test. Make it on \
-             a new branch below."
+                 a new branch below."
         )
     );
     let source = app.device_ui.worktree_source.as_ref().unwrap();
@@ -3030,7 +3030,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
         app.device_ui.notice.as_deref(),
         Some(
             "recreate-test no longer records which branch reporting was on. Make it on a new \
-             branch below."
+                 branch below."
         )
     );
     let source = app
@@ -4037,8 +4037,8 @@ fn files_opens_the_saved_file_in_this_computers_app() {
         app.device_ui.notice.as_deref(),
         Some(
             "Opened first as saved on the device, without your unsaved edits here; \
-             save first to include them. The copy is read-only: the device runs an older \
-             cagents that can't take edits back; update it from the device banner."
+                 save first to include them. The copy is read-only: the device runs an older \
+                 cagents that can't take edits back; update it from the device banner."
         )
     );
     assert!(
@@ -4230,7 +4230,7 @@ fn a_file_files_cannot_show_offers_this_computers_app() {
             app.device_ui.notice.as_deref(),
             Some(
                 "Opened a read-only copy of report.pdf: only text files up to 512 KiB \
-                 save back to the device."
+                     save back to the device."
             )
         );
 

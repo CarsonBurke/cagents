@@ -34,7 +34,7 @@ fn summary_title_is_held_to_its_lines() {
     assert!(line > 0.0);
     let long = height(
         "Pack my box with five dozen liquor jugs. Sphinx of black quartz, \
-         judge my vow. The five boxing wizards jump quickly over the lazy dog.",
+             judge my vow. The five boxing wizards jump quickly over the lazy dog.",
     );
     assert_eq!(long, SUMMARY_TITLE_LINES as f32 * line);
 }

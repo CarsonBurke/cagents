@@ -152,12 +152,12 @@ fn omp_fixture(root: &std::path::Path) -> String {
 import json, sys, uuid
 identity = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else str(uuid.uuid4())
 with open("launches", "a") as launches:
-launches.write(identity + "\n")
+    launches.write(identity + "\n")
 print(json.dumps({"type": "ready"}), flush=True)
 for line in sys.stdin:
-request = json.loads(line)
-data = {"sessionId": identity, "messages": []}
-print(json.dumps({"type": "response", "id": request["id"], "command": request["type"], "success": True, "data": data}), flush=True)
+    request = json.loads(line)
+    data = {"sessionId": identity, "messages": []}
+    print(json.dumps({"type": "response", "id": request["id"], "command": request["type"], "success": True, "data": data}), flush=True)
 "#).unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
     executable.to_string_lossy().into_owned()

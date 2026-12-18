@@ -1135,8 +1135,8 @@ fn periodic_reads_follow_interest_not_the_worktree_count() {
         reads(&state, SHOWN_STALE),
         [(false, BTreeSet::from([worked, looked_at, out_of_sight]))],
         "a row come into view, or a checkout worked in out of sight, is \
-         read once its status is old; the watched one and the 797 neither \
-         shown nor worked in never are"
+             read once its status is old; the watched one and the 797 neither \
+             shown nor worked in never are"
     );
     // A row that stays in view is not read again on a timer.
     state.shown = shown.clone();
@@ -2278,12 +2278,12 @@ fn a_push_or_a_listed_change_asks_about_that_branch_alone() {
         r#"#!/bin/sh
 out= branches=
 for arg do
-case $arg in
-    b[0-9]*=*)
-        out="$out\"${arg%%=*}\":{\"nodes\":[]},"
-        branches="$branches ${arg#*=}"
-        ;;
-esac
+    case $arg in
+        b[0-9]*=*)
+            out="$out\"${arg%%=*}\":{\"nodes\":[]},"
+            branches="$branches ${arg#*=}"
+            ;;
+    esac
 done
 [ -z "$branches" ] || echo "${branches# }" >> "$(dirname "$0")/asked"
 printf '{"data":{"repository":{%s}}}\n' "${out%,}"
@@ -2395,14 +2395,14 @@ fn periodic_archive_refresh_keeps_only_unanswered_proofs() {
         r#"#!/bin/sh
 out=
 for arg do
-case $arg in
-    b[0-9]*=feature)
-        result="$(dirname "$0")/feature.json"
-        [ -f "$result" ] || continue
-        out="$out\"${arg%%=*}\":{\"nodes\":$(cat "$result")},"
-        ;;
-    b[0-9]*=*) out="$out\"${arg%%=*}\":{\"nodes\":[]}," ;;
-esac
+    case $arg in
+        b[0-9]*=feature)
+            result="$(dirname "$0")/feature.json"
+            [ -f "$result" ] || continue
+            out="$out\"${arg%%=*}\":{\"nodes\":$(cat "$result")},"
+            ;;
+        b[0-9]*=*) out="$out\"${arg%%=*}\":{\"nodes\":[]}," ;;
+    esac
 done
 printf '{"data":{"repository":{%s}}}\n' "${out%,}"
 "#,

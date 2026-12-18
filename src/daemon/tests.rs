@@ -1158,7 +1158,7 @@ impl StopFixture {
         let script = r#"import fcntl,json,os,signal,socket,sys
 mode=sys.argv[3]
 def say(line):
-os.write(1, (line+'\n').encode())
+    os.write(1, (line+'\n').encode())
 terminate={signal.SIGTERM}
 assert signal.getsignal(signal.SIGTERM)==signal.SIG_IGN
 # Deliver a stop synchronously. A Python handler can become pending just
@@ -1174,33 +1174,33 @@ json.dump({'pid':os.getpid(), 'proof':json.loads(sys.argv[4])}, f);f.flush()
 listener=socket.socket(socket.AF_UNIX)
 listener.bind(sys.argv[2]);listener.listen(4)
 def release():
-listener.close()
-if mode!='leftover':
-    os.unlink(sys.argv[2])
-f.close()
+    listener.close()
+    if mode!='leftover':
+        os.unlink(sys.argv[2])
+    f.close()
 say('ready')
 signals=0
 if mode!='replacement':
-assert signal.sigwait(terminate)==signal.SIGTERM
-signals=1
-say('stopping')
-if mode in ('normal','leftover'):
-    release()
-    sys.exit(0)
-for line in sys.stdin:
-if line.strip()=='release':
-    release()
-    if mode=='transfer':
-        say('released')
-    else:
+    assert signal.sigwait(terminate)==signal.SIGTERM
+    signals=1
+    say('stopping')
+    if mode in ('normal','leftover'):
+        release()
         sys.exit(0)
-elif line.strip()=='park':
-    listener.close();os.unlink(sys.argv[2])
-    say('parked')
-elif line.strip()=='signals':
-    say('signals:'+str(signals+int(signal.SIGTERM in signal.sigpending())))
-elif line.strip()=='exit':
-    sys.exit(0)
+for line in sys.stdin:
+    if line.strip()=='release':
+        release()
+        if mode=='transfer':
+            say('released')
+        else:
+            sys.exit(0)
+    elif line.strip()=='park':
+        listener.close();os.unlink(sys.argv[2])
+        say('parked')
+    elif line.strip()=='signals':
+        say('signals:'+str(signals+int(signal.SIGTERM in signal.sigpending())))
+    elif line.strip()=='exit':
+        sys.exit(0)
 "#;
         // Keep the fixture a direct child while exercising the SIG_IGN
         // disposition that can survive exec from its launcher.

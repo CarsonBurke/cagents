@@ -302,7 +302,7 @@ fn distinct_reasons_stay_distinct_and_the_widest_leads() {
             ),
             (
                 "Pull requests for project-01 could not be read: \
-                 gh is not signed in to github.example.com"
+                     gh is not signed in to github.example.com"
                     .to_owned(),
                 vec!["project-01"],
             ),
@@ -1833,8 +1833,8 @@ fn board_frame_workload() {
             }
             eprintln!(
                 "work {name}, {cards} cards: rebuilt frame {build:.3} ms view, build and \
-                 layout + {draw:.3} ms draw; scrolled frame {:.3} ms mean, {:.3} ms worst; \
-                 a gesture's first wheel {:.3} ms",
+                     layout + {draw:.3} ms draw; scrolled frame {:.3} ms mean, {:.3} ms worst; \
+                     a gesture's first wheel {:.3} ms",
                 millis(total) / FRAMES as f64,
                 millis(worst),
                 millis(started) / GESTURES as f64,

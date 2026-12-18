@@ -1076,8 +1076,8 @@ fn a_message_groups_state_counts_what_its_verb_does_not_and_fits_its_row() {
 fn a_command_of_several_invocations_draws_each_in_order() {
     let (runtime, _handle) = super::super::view::prepared_runtime_for_test(&[]);
     let command = "cagents send bf9d5bc6 - <<'EOF'\nHeads-up: **build** fixed\nEOF\n\
-                   cagents send 85652355 - <<'EOF'\nThought: rank by recency\nEOF\n\
-                   cagents send 0badc0de - <<'EOF'\nNever sent\nEOF";
+                       cagents send 85652355 - <<'EOF'\nThought: rank by recency\nEOF\n\
+                       cagents send 0badc0de - <<'EOF'\nNever sent\nEOF";
     let item = |status: ToolStatus, output: &str| {
         let mut item = running_command("multi", command);
         if let ItemContent::Command {
@@ -1377,24 +1377,24 @@ fn a_message_a_terminal_agents_hook_takes_reads_as_queued() {
 #[test]
 fn a_rows_text_reads_as_the_message_without_its_markdown() {
     let message = "The checkout moved, so **a few things** need to follow it:\n\n\
-        1. The repository is now at `/srv/repos/t3code`.\n\
-        2. Re-run `pnpm install` [there](https://example.com).\n\n\
-        - keep `.env.local`\n\n\
-        ```sh\ncd /srv/repos/t3code\n```\n\nThen report back.";
+            1. The repository is now at `/srv/repos/t3code`.\n\
+            2. Re-run `pnpm install` [there](https://example.com).\n\n\
+            - keep `.env.local`\n\n\
+            ```sh\ncd /srv/repos/t3code\n```\n\nThen report back.";
     assert_eq!(
         plain(message),
         "The checkout moved, so a few things need to follow it:\n\n\
-         1. The repository is now at /srv/repos/t3code.\n\
-         2. Re-run pnpm install there.\n\n\
-         • keep .env.local\n\n\
-         cd /srv/repos/t3code\n\n\
-         Then report back."
+             1. The repository is now at /srv/repos/t3code.\n\
+             2. Re-run pnpm install there.\n\n\
+             • keep .env.local\n\n\
+             cd /srv/repos/t3code\n\n\
+             Then report back."
     );
     assert_eq!(
         one_line_of(&plain(message)),
         "The checkout moved, so a few things need to follow it: 1. The repository is \
-         now at /srv/repos/t3code. 2. Re-run pnpm install there. • keep .env.local cd \
-         /srv/repos/t3code Then report back."
+             now at /srv/repos/t3code. 2. Re-run pnpm install there. • keep .env.local cd \
+             /srv/repos/t3code Then report back."
     );
     // Only what a tooltip can show is read.
     assert!(plain(&"word ".repeat(10_000)).len() <= 4 * TIP_CHARS);
@@ -1508,13 +1508,13 @@ fn a_rows_tooltip_names_a_cut_agent_whole_and_where_several_agents_open() {
     assert_eq!(
         tip,
         "Message to release-notes\n\
-         Not sent: No agent named 'release-notes' is reachable.\n\
-         The repo is now at /srv/repos/t3code."
+             Not sent: No agent named 'release-notes' is reachable.\n\
+             The repo is now at /srv/repos/t3code."
     );
     assert_eq!(
         name,
         "Message to release-notes · Not sent · No agent named 'release-notes' is \
-         reachable. · The repo is now at /srv"
+             reachable. · The repo is now at /srv"
     );
     // One that reached several agents does not claim there is none.
     let several = Row {

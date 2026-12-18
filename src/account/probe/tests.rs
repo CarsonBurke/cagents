@@ -80,7 +80,7 @@ async fn a_probe_never_runs_inside_the_session_cagents_was_started_from() {
         return;
     }
     let script = "[ -z \"${CLAUDECODE+x}${CLAUDE_CODE_MESSAGING_SOCKET+x}${CODEX_ESCALATE_SOCKET+x}\" ] || exit 17\n\
-                  [ \"$CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION\" = 10 ] || exit 18";
+                      [ \"$CLAUDE_CODE_MAX_SUBAGENTS_PER_SESSION\" = 10 ] || exit 18";
     let output = command(&Account::system(Provider::Claude), Path::new("/bin/sh"))
         .args(["-c", script])
         .output()
@@ -1269,12 +1269,12 @@ async fn the_cli_is_looked_for_where_the_readers_shell_would_look() {
         &shell,
         format!(
             "#!/bin/sh\n\
-             [ \"$1 $2\" = '{expected_flags}' ] || exit 9\n\
-             [ -z \"${{DISPLAY-}}${{WAYLAND_DISPLAY-}}${{SSH_ASKPASS-}}\" ] || exit 8\n\
-             printf '%s' \"$3\" > '{}'\n\
-             printf 'Welcome back\\0__cagents_path__'\n\
-             sleep 30 &\n\
-             PATH='relative:{}' eval \"$3\"\n",
+                 [ \"$1 $2\" = '{expected_flags}' ] || exit 9\n\
+                 [ -z \"${{DISPLAY-}}${{WAYLAND_DISPLAY-}}${{SSH_ASKPASS-}}\" ] || exit 8\n\
+                 printf '%s' \"$3\" > '{}'\n\
+                 printf 'Welcome back\\0__cagents_path__'\n\
+                 sleep 30 &\n\
+                 PATH='relative:{}' eval \"$3\"\n",
             asked.display(),
             bin.display()
         ),

@@ -486,7 +486,7 @@ fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
     assert_eq!(
         app.project_removal_note(removal),
         "Terminals and chats in this folder, including detached sessions, will close. \
-         Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk."
+             Couldn’t read this project. No folder found at /mnt/docs. Any project files stay on disk."
     );
 
     // The checkout loads while the dialog is open.
@@ -503,7 +503,7 @@ fn an_unavailable_shared_project_is_removed_through_the_same_confirmation() {
     assert_eq!(
         app.project_removal_note(app.project_ui.remove_dialog.as_ref().unwrap()),
         "Terminals and chats in this folder, including detached sessions, will close. \
-         The folder and its files stay on disk.",
+             The folder and its files stay on disk.",
         "a folder that loaded is kept again"
     );
     drop(app.handle_project_action(Action::ConfirmRemove));
@@ -4459,7 +4459,7 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
     assert!(
         failure.starts_with(
             "Could not check whether detached HEAD 0123456789ab has commits on no branch, \
-             tag or remote, so the worktree was kept:"
+                 tag or remote, so the worktree was kept:"
         ),
         "{failure}"
     );
@@ -4469,8 +4469,8 @@ fn deletion_keeps_commits_only_a_detached_head_holds() {
         refusal,
         format!(
             "Detached HEAD {short} has 2 commits on no branch, tag or remote, which deleting \
-             the worktree would lose. Keep them on a branch first, for example with \
-             `git branch NAME {short}`."
+                 the worktree would lose. Keep them on a branch first, for example with \
+                 `git branch NAME {short}`."
         )
     );
     assert!(detached.is_dir());

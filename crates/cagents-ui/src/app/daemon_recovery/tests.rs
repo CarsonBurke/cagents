@@ -1009,7 +1009,7 @@ fn retry_refuses_beside_a_live_darwin_conversation_writer() {
         .arg(
             r#"import os, sys
 if os.fork():
-os._exit(0)
+    os._exit(0)
 os.setsid()
 os.execl(sys.argv[1], 'codex', 'resume', sys.argv[2], sys.argv[3])
 "#,

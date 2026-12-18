@@ -2236,7 +2236,7 @@ fn codex_pane_missing_capabilities_uses_execution_evidence() {
             processes.path().join("net/unix"),
             format!(
                 "Num       RefCount Protocol Flags    Type St Inode Path\n\
-                 0000000000000000: 00000002 00000000 00010000 0001 01 4242 {}\n",
+                     0000000000000000: 00000002 00000000 00010000 0001 01 4242 {}\n",
                 std::path::Path::new(&path).display()
             ),
         )

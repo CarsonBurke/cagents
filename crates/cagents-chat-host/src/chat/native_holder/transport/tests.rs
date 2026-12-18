@@ -62,12 +62,12 @@ fn confirmed_app_server_can_outlive_its_launcher_and_is_still_closed() {
             r#"
 import os, pathlib, time
 if os.fork() == 0:
-os.setsid()
-pathlib.Path('server').write_text(str(os.getpid()))
-os.execl('/bin/sleep', 'sleep', '20')
+    os.setsid()
+    pathlib.Path('server').write_text(str(os.getpid()))
+    os.execl('/bin/sleep', 'sleep', '20')
 deadline = time.monotonic() + 15
 while not pathlib.Path('exit-launcher').exists() and time.monotonic() < deadline:
-time.sleep(0.02)
+    time.sleep(0.02)
 "#
             .into(),
         ],
@@ -428,14 +428,14 @@ fn idle_reaping_preserves_a_live_provider_and_its_live_adopted_tool() {
         // tool reads the test-owned pipe; no duration determines its exit.
         let script = r#"
 while IFS=: read -r field value; do
-if [ "$field" = SigBlk ]; then printf '%s\n' "$value" > "$1/provider-mask"; fi
+    if [ "$field" = SigBlk ]; then printf '%s\n' "$value" > "$1/provider-mask"; fi
 done < "/proc/$$/status"
 /bin/sh -c '
-exec 3<&0
-/bin/sleep 60 </dev/null 3<&- &
-echo $! > "$1/live"
-/bin/sh -c "echo ready > \"\$1/tool-ready\"; read -r token" fixture "$1" <&3 3<&- &
-echo $! > "$1/tool"
+    exec 3<&0
+    /bin/sleep 60 </dev/null 3<&- &
+    echo $! > "$1/live"
+    /bin/sh -c "echo ready > \"\$1/tool-ready\"; read -r token" fixture "$1" <&3 3<&- &
+    echo $! > "$1/tool"
 ' fixture "$1"
 echo ready > "$1/ready"
 exec /bin/sleep 60
@@ -595,12 +595,12 @@ fn post_child_census_failure_preserves_live_ownership_and_services_control() {
             arguments: vec![
                 "-c".into(),
                 r#"/bin/sh -c '
-                    exec 3<&0
-                    /bin/sleep 60 </dev/null 3<&- & echo $! > "$1/live"
-                    /bin/sh -c "echo ready > \"\$1/tool-ready\"; read -r token" fixture "$1" <&3 3<&- & echo $! > "$1/tool"
-                ' fixture "$1"
-                echo ready > "$1/ready"
-                exec /bin/sleep 60"#
+                        exec 3<&0
+                        /bin/sleep 60 </dev/null 3<&- & echo $! > "$1/live"
+                        /bin/sh -c "echo ready > \"\$1/tool-ready\"; read -r token" fixture "$1" <&3 3<&- & echo $! > "$1/tool"
+                    ' fixture "$1"
+                    echo ready > "$1/ready"
+                    exec /bin/sleep 60"#
                     .into(),
                 "fixture".into(),
                 directory.path().to_str().unwrap().into(),
