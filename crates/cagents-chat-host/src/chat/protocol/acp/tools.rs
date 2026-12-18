@@ -6,7 +6,9 @@
 //! call's merged state so that every revision can be shown whole, and so
 //! that an update that arrives before the call it revises, or a late copy of
 //! the call itself, cannot take a finished step back to running.
+use super::super::spill::{Bodies, Body};
 use crate::chat::{ChangeKind, CommandAction, FileChange, ItemContent, ToolStatus};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -46,22 +48,68 @@ impl CallState {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CallBody {
+    /// Text the call produced, from its `content` blocks.
+    output: Option<String>,
+    /// A form answer recorded by the client, independent of provider content.
+    question_record: Option<String>,
+    diffs: Option<Vec<FileChange>>,
+    locations: Vec<String>,
+    /// Raw JSON strings for `rawInput` and `rawOutput` (`None` when `Null`) so
+    /// bodies serialize through the non-self-describing `postcard` spill cache.
+    input_json: Option<String>,
+    raw_output_json: Option<String>,
+}
+
+impl CallBody {
+    fn input_value(&self) -> Value {
+        self.input_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    fn raw_output_value(&self) -> Value {
+        self.raw_output_json
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or(Value::Null)
+    }
+
+    fn byte_len(&self) -> usize {
+        let diffs = self.diffs.as_ref().map_or(0, |diffs| {
+            diffs.len() * std::mem::size_of::<FileChange>()
+                + diffs
+                    .iter()
+                    .map(|change| {
+                        change.path.len()
+                            + match &change.kind {
+                                ChangeKind::Renamed { from } => from.len(),
+                                _ => 0,
+                            }
+                    })
+                    .sum::<usize>()
+        });
+        let locations: usize = self.locations.iter().map(String::len).sum();
+        std::mem::size_of::<Self>()
+            + self.output.as_ref().map_or(0, String::len)
+            + self.question_record.as_ref().map_or(0, String::len)
+            + self.input_json.as_ref().map_or(0, String::len)
+            + self.raw_output_json.as_ref().map_or(0, String::len)
+            + diffs
+            + locations
+    }
+}
+
+#[derive(Default)]
 struct Call {
     title: String,
     /// The tool's own name, which Antigravity sends beside its title.
     name: String,
     kind: String,
     state: CallState,
-    /// Text the call produced, from its `content` blocks.
-    output: Option<String>,
-    /// A form answer recorded by the client, independent of provider content.
-    question_record: Option<String>,
     looked_up_question: bool,
-    diffs: Option<Vec<FileChange>>,
-    locations: Vec<String>,
-    input: Value,
-    raw_output: Value,
     /// The agent has reported it running, not only waiting to run.
     started: bool,
     /// The agent went on while it ran: it runs in the background.
@@ -69,17 +117,32 @@ struct Call {
     /// The reader refused it, so it will not run, whatever the agent
     /// later reports of it.
     declined: bool,
+    body: Body<CallBody>,
 }
 
-#[derive(Default)]
 pub(super) struct Calls {
     calls: HashMap<String, Call>,
     order: VecDeque<String>,
     /// Calls the reader can still answer, which must retain their transcript.
     requests: HashSet<String>,
+    /// Bounded resident cache + disk spill shared across all live call bodies.
+    bodies: Bodies,
     /// Calls with a live start observation and no later stop or approval.
     confirmed_work: usize,
     evicted: bool,
+}
+
+impl Default for Calls {
+    fn default() -> Self {
+        Self {
+            calls: HashMap::new(),
+            order: VecDeque::new(),
+            requests: HashSet::new(),
+            bodies: Bodies::new("ACP"),
+            confirmed_work: 0,
+            evicted: false,
+        }
+    }
 }
 
 impl Calls {
@@ -130,6 +193,8 @@ impl Calls {
             self.order.push_back(id.to_owned());
         }
         let call = self.calls.entry(id.to_owned()).or_default();
+        let mut body = self.bodies.load(&call.body).unwrap_or_default();
+        let mut body_changed = false;
         if let Some(title) = update["title"].as_str() {
             call.title = title.to_owned();
         }
@@ -158,22 +223,26 @@ impl Calls {
         }
         if let Some(content) = update["content"].as_array() {
             let (output, diffs) = contents(content);
-            call.output = Some(output);
-            call.diffs = (!diffs.is_empty()).then_some(diffs);
+            body.output = Some(output);
+            body.diffs = (!diffs.is_empty()).then_some(diffs);
+            body_changed = true;
         }
         if let Some(locations) = update["locations"].as_array() {
-            call.locations = locations
+            body.locations = locations
                 .iter()
                 .filter_map(|location| location["path"].as_str())
                 .take(MAX_DIFFS)
                 .map(str::to_owned)
                 .collect();
+            body_changed = true;
         }
         if !update["rawInput"].is_null() {
-            call.input = update["rawInput"].clone();
+            body.input_json = serde_json::to_string(&update["rawInput"]).ok();
+            body_changed = true;
         }
         if !update["rawOutput"].is_null() {
-            call.raw_output = update["rawOutput"].clone();
+            body.raw_output_json = serde_json::to_string(&update["rawOutput"]).ok();
+            body_changed = true;
         }
         let notice = update["sessionUpdate"].as_str();
         if !call.looked_up_question
@@ -183,15 +252,21 @@ impl Calls {
                 || (new && notice == Some("tool_call_update")))
             && let Some((records, session)) = questions
         {
-            if call.question_record.is_none() {
-                call.question_record = records.load(session, id);
-                if call.question_record.is_some() && call.name.is_empty() {
-                    call.name = "ask_question".to_owned();
+            if body.question_record.is_none() {
+                body.question_record = records.load(session, id);
+                if body.question_record.is_some() {
+                    body_changed = true;
+                    if call.name.is_empty() {
+                        call.name = "ask_question".to_owned();
+                    }
                 }
             }
             call.looked_up_question = true;
         }
-        Some((format!("tool:{id}"), call.content()))
+        if body_changed {
+            self.bodies.replace(&mut call.body, &body, body.byte_len());
+        }
+        Some((format!("tool:{id}"), call.content(&body)))
     }
 
     fn evict_one(&mut self) {
@@ -210,6 +285,7 @@ impl Calls {
         let oldest = self.order.remove(index).unwrap();
         let call = self.calls.remove(&oldest).unwrap();
         self.confirmed_work -= usize::from(call.working());
+        self.bodies.remove(call.body);
         self.evicted = true;
     }
 
@@ -223,8 +299,9 @@ impl Calls {
         questions: Option<(&super::antigravity_records::Records, &str)>,
     ) -> Option<(String, ItemContent)> {
         let call = self.calls.get_mut(id)?;
-        if call.question_record.is_some()
-            || call
+        let mut body = self.bodies.load(&call.body).unwrap_or_default();
+        if body.question_record.is_some()
+            || body
                 .output
                 .as_ref()
                 .is_some_and(|output| !output.is_empty())
@@ -236,11 +313,12 @@ impl Calls {
         {
             let answer = bounded(answer);
             records.save(session, id, &answer);
-            call.question_record = Some(answer);
+            body.question_record = Some(answer);
         } else {
-            call.output = Some(answer);
+            body.output = Some(answer);
         }
-        Some((format!("tool:{id}"), call.content()))
+        self.bodies.replace(&mut call.body, &body, body.byte_len());
+        Some((format!("tool:{id}"), call.content(&body)))
     }
 
     /// Marks every command still running as running in the background, as
@@ -308,7 +386,8 @@ impl Calls {
         }
         call.started = false;
         call.state = CallState::Known(ToolStatus::Running);
-        Some((format!("tool:{id}"), call.content()))
+        let body = self.bodies.load(&call.body).unwrap_or_default();
+        Some((format!("tool:{id}"), call.content(&body)))
     }
 
     pub fn settle_request(
@@ -318,7 +397,8 @@ impl Calls {
     ) -> Option<(String, ItemContent)> {
         let call = self.calls.get_mut(id)?;
         let before = usize::from(call.working());
-        let content = call.settle(CallState::Known(status))?;
+        let body = self.bodies.load(&call.body).unwrap_or_default();
+        let content = call.settle(CallState::Known(status), &body)?;
         self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
         Some((format!("tool:{id}"), content))
     }
@@ -342,7 +422,8 @@ impl Calls {
                 continue;
             };
             let before = usize::from(call.working());
-            if let Some(content) = call.settle(state) {
+            let body = self.bodies.load(&call.body).unwrap_or_default();
+            if let Some(content) = call.settle(state, &body) {
                 self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
                 stopped.push((format!("tool:{id}"), content));
             }
@@ -356,7 +437,8 @@ impl Calls {
         let Some(call) = self.calls.get(id) else {
             return String::new();
         };
-        if let Some(diffs) = &call.diffs {
+        let body = self.bodies.load(&call.body).unwrap_or_default();
+        if let Some(diffs) = &body.diffs {
             return diffs
                 .iter()
                 .map(|change| change.path.as_str())
@@ -364,11 +446,11 @@ impl Calls {
                 .join("\n");
         }
         if call.kind == "execute"
-            && let Some(command) = command_line(&call.input)
+            && let Some(command) = command_line(&body.input_value())
         {
             return command;
         }
-        call.locations.join("\n")
+        body.locations.join("\n")
     }
 
     pub fn title(&self, id: &str) -> Option<&str> {
@@ -381,16 +463,25 @@ impl Calls {
     /// Evidence from the latest version of each call. Missing older calls
     /// could hide contrary evidence.
     pub fn evidence(&self) -> Option<impl Iterator<Item = String> + '_> {
-        (!self.evicted).then(|| {
-            self.calls.values().flat_map(|call| {
-                let paths = call
-                    .locations
-                    .iter()
-                    .map(String::as_str)
-                    .chain(call.diffs.iter().flatten().map(|diff| diff.path.as_str()));
-                evidence_from(&call.input, &call.kind, &call.title, paths)
-            })
-        })
+        if self.evicted || self.calls.values().any(|call| call.body.is_unavailable()) {
+            return None;
+        }
+        let mut items = Vec::new();
+        for call in self.calls.values() {
+            let body = self.bodies.load(&call.body)?;
+            let paths = body
+                .locations
+                .iter()
+                .map(String::as_str)
+                .chain(body.diffs.iter().flatten().map(|diff| diff.path.as_str()));
+            items.extend(evidence_from(
+                &body.input_value(),
+                &call.kind,
+                &call.title,
+                paths,
+            ));
+        }
+        Some(items.into_iter())
     }
 }
 
@@ -399,34 +490,36 @@ impl Call {
         self.started && self.state.status() == ToolStatus::Running && !self.declined
     }
 
-    fn settle(&mut self, state: CallState) -> Option<ItemContent> {
+    fn settle(&mut self, state: CallState, body: &CallBody) -> Option<ItemContent> {
         if !self.state.status().is_live() && !matches!(self.state, CallState::ParentReplied) {
             return None;
         }
         let changed = self.state.status().is_live() || self.state.status() != state.status();
         self.state = state;
-        changed.then(|| self.content())
+        changed.then(|| self.content(body))
     }
 
     fn is_question(&self) -> bool {
         self.name == "ask_question" || self.title == "Run ask_question"
     }
 
-    fn content(&self) -> ItemContent {
+    fn content(&self, body: &CallBody) -> ItemContent {
         let status = self.state.status();
-        if let Some(diffs) = &self.diffs {
+        if let Some(diffs) = &body.diffs {
             return ItemContent::Changes {
                 changes: diffs.clone(),
                 status,
             };
         }
-        let output = self
+        let input = body.input_value();
+        let raw_output_value = body.raw_output_value();
+        let output = body
             .question_record
             .as_ref()
-            .or(self.output.as_ref())
+            .or(body.output.as_ref())
             .filter(|output| !output.is_empty())
             .cloned()
-            .unwrap_or_else(|| raw_output(&self.raw_output));
+            .unwrap_or_else(|| raw_output(&raw_output_value));
         let action = match self.kind.as_str() {
             "execute" => Some(CommandAction::Run),
             "read" => Some(CommandAction::Read),
@@ -436,13 +529,13 @@ impl Call {
         match action {
             Some(action) => {
                 let command = match action {
-                    CommandAction::Run => command_line(&self.input),
+                    CommandAction::Run => command_line(&input),
                     _ => None,
                 }
                 .unwrap_or_else(|| self.title.clone());
                 let label = match action {
                     // A read is labelled by what it read.
-                    CommandAction::Read => self
+                    CommandAction::Read => body
                         .locations
                         .first()
                         .cloned()
@@ -456,10 +549,10 @@ impl Call {
                 ItemContent::Command {
                     label,
                     command,
-                    working_directory: self.input["cwd"].as_str().unwrap_or_default().to_owned(),
+                    working_directory: input["cwd"].as_str().unwrap_or_default().to_owned(),
                     action,
                     status,
-                    exit_code: exit_code(&self.raw_output),
+                    exit_code: exit_code(&raw_output_value),
                     duration_ms: None,
                     output: match action {
                         CommandAction::Run => super::super::terminal_output::display(output),
@@ -479,10 +572,10 @@ impl Call {
                 } else {
                     self.title.clone()
                 },
-                input: if self.input.is_null() {
+                input: if input.is_null() {
                     String::new()
                 } else {
-                    serde_json::to_string_pretty(&self.input).unwrap_or_default()
+                    serde_json::to_string_pretty(&input).unwrap_or_default()
                 },
                 output,
                 status,
@@ -675,4 +768,77 @@ fn bounded_to(mut text: String, limit: usize) -> String {
         text.push_str("\n[Output truncated]");
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chat::protocol::spill::RESIDENT_BYTES;
+    use serde_json::json;
+
+    #[test]
+    fn large_tool_calls_spill_within_resident_budget_and_preserve_sparse_updates() {
+        let mut calls = Calls::default();
+        let big = "x".repeat(512 * 1024);
+
+        for index in 0..8 {
+            let id = format!("call-{index}");
+            let update = json!({
+                "toolCallId": id,
+                "title": format!("Run command {index}"),
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": { "command": format!("echo {index}"), "cwd": "/tmp" },
+                "content": [{ "type": "content", "content": { "type": "text", "text": big } }],
+            });
+            let _ = calls.merge(true, &update, None).unwrap();
+        }
+
+        assert!(
+            calls.bodies.resident_bytes <= RESIDENT_BYTES,
+            "resident bytes {} exceeded budget {RESIDENT_BYTES}",
+            calls.bodies.resident_bytes
+        );
+        assert!(
+            calls.calls.values().any(|call| call.body.is_spilled()),
+            "overflowing tool bodies should spill to disk"
+        );
+
+        // A sparse completion update on a spilled call retains its command, cwd,
+        // and previously recorded output losslessly.
+        let spilled_id = calls
+            .calls
+            .iter()
+            .find(|(_, call)| call.body.is_spilled())
+            .map(|(id, _)| id.clone())
+            .unwrap();
+        let (_, item) = calls
+            .merge(
+                true,
+                &json!({
+                    "toolCallId": spilled_id,
+                    "status": "completed",
+                    "rawOutput": { "exitCode": 0 },
+                }),
+                None,
+            )
+            .unwrap();
+        match item {
+            ItemContent::Command {
+                command,
+                working_directory,
+                output,
+                status,
+                exit_code,
+                ..
+            } => {
+                assert!(command.starts_with("echo "));
+                assert_eq!(working_directory, "/tmp");
+                assert_eq!(output.len(), big.len());
+                assert_eq!(status, ToolStatus::Succeeded);
+                assert_eq!(exit_code, Some(0));
+            }
+            other => panic!("expected Command, got {other:?}"),
+        }
+    }
 }
