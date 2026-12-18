@@ -801,11 +801,7 @@ impl Handle {
 /// leaving any newer replacement unread.
 pub(super) fn acknowledge_predecessors(host: &SharedHost, session: TerminalId) {
     let notifications = host.services().notifications();
-    let registry = host
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .execution_registry
-        .clone();
+    let registry = host.services().execution_registry();
     let (Some(notifications), Some(registry), Some(path)) =
         (notifications, registry, journal_path())
     else {

@@ -37,12 +37,7 @@ pub(in crate::host) fn interactive(
         ClientRequest::ChatClose { chat_id } => (*chat_id, false),
         _ => return apply(request),
     };
-    let registry = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone();
-    let Some(registry) = registry else {
+    let Some(registry) = host.services().execution_registry() else {
         return apply(request);
     };
     let unavailable =

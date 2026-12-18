@@ -124,13 +124,9 @@ fn binding_owns_work(
 /// An older typed request may still be in flight when a pane accepts a newer
 /// first send. Its capacity reservation and the writer make that race atomic.
 fn allocation_writer(host: &SharedHost) -> Option<super::super::agent_execution::SharedRegistry> {
-    if let Some(writer) = host.services().workspace_registry() {
-        return Some(writer);
-    }
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone()
+    host.services()
+        .workspace_registry()
+        .or_else(|| host.services().execution_registry())
 }
 
 pub(super) fn validate_known_allocation(

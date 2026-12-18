@@ -132,11 +132,7 @@ pub(in crate::host) fn recognizer(
 ) -> Option<Arc<Recognizer>> {
     let seal = host.services().mailbox_seal()?;
     let frames = host.services().delivered_frames();
-    let registry = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone();
+    let registry = host.services().execution_registry();
     let Some(frames) = frames else {
         return Some(Arc::new(seal.recognizer()));
     };
@@ -3090,8 +3086,8 @@ mod tests {
                 .install_model(crate::host::model::Registry::at(&path).unwrap())
         );
         {
-            let state = host.lock().unwrap();
-            let registry = state.execution_registry.as_ref().unwrap().lock().unwrap();
+            let registry = host.services().execution_registry().unwrap();
+            let registry = registry.lock().unwrap();
             assert!(registry.message(message.id).unwrap().is_none());
         }
         let tampered = prompt_item(prompt.text.replace("Keep this", "Change this"));
@@ -3120,10 +3116,13 @@ mod tests {
         };
         let host = crate::host::service::test_host();
         {
-            let mut state = host.lock().unwrap();
-            state.execution_registry = Some(Arc::new(Mutex::new(
-                crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-            )));
+            let state = host.lock().unwrap();
+            state
+                .services
+                .set_execution_registry(Some(Arc::new(Mutex::new(
+                    crate::host::model::Registry::at(&directory.path().join("model.sqlite3"))
+                        .unwrap(),
+                ))));
             state
                 .services
                 .set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
@@ -3166,10 +3165,13 @@ mod tests {
         std::fs::create_dir(&runtime).unwrap();
         let host = crate::host::service::test_host();
         {
-            let mut state = host.lock().unwrap();
-            state.execution_registry = Some(Arc::new(Mutex::new(
-                crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-            )));
+            let state = host.lock().unwrap();
+            state
+                .services
+                .set_execution_registry(Some(Arc::new(Mutex::new(
+                    crate::host::model::Registry::at(&directory.path().join("model.sqlite3"))
+                        .unwrap(),
+                ))));
             state
                 .services
                 .set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
@@ -3933,8 +3935,10 @@ mod tests {
         use crate::agent_execution::{Compaction, CompactionState, Operation, Reply};
         let fixture = Delivering::new(&[]);
         {
-            let mut state = fixture.host.lock().unwrap();
-            state.execution_registry = Some(fixture.registry.clone());
+            let state = fixture.host.lock().unwrap();
+            state
+                .services
+                .set_execution_registry(Some(fixture.registry.clone()));
             state.services.set_mailbox(Some(fixture.courier.clone()));
         }
         let target = fixture.session.to_string();
@@ -3993,8 +3997,10 @@ mod tests {
         use crate::agent_execution::{CompactionState, Operation, Reply};
         let fixture = Delivering::new(&[]);
         {
-            let mut state = fixture.host.lock().unwrap();
-            state.execution_registry = Some(fixture.registry.clone());
+            let state = fixture.host.lock().unwrap();
+            state
+                .services
+                .set_execution_registry(Some(fixture.registry.clone()));
             state.services.set_mailbox(Some(fixture.courier.clone()));
         }
         let request = |operation| {
@@ -4044,8 +4050,10 @@ mod tests {
         use crate::chat::runtime::courier_tests::RequestRaceFixture;
         let fixture = Delivering::new(&[]);
         {
-            let mut state = fixture.host.lock().unwrap();
-            state.execution_registry = Some(fixture.registry.clone());
+            let state = fixture.host.lock().unwrap();
+            state
+                .services
+                .set_execution_registry(Some(fixture.registry.clone()));
             state.services.set_mailbox(Some(fixture.courier.clone()));
         }
         let compact = || {
@@ -4290,8 +4298,10 @@ mod tests {
         };
         let successor = TerminalId::new();
         {
-            let mut state = fixture.host.lock().unwrap();
-            state.execution_registry = Some(fixture.registry.clone());
+            let state = fixture.host.lock().unwrap();
+            state
+                .services
+                .set_execution_registry(Some(fixture.registry.clone()));
             state.services.set_mailbox(Some(fixture.courier.clone()));
         }
         drop(
@@ -4463,7 +4473,10 @@ mod tests {
 
     fn refused_messages_recover(late: bool) {
         let mut fixture = Delivering::new(&["First", "Second"]);
-        fixture.host.lock().unwrap().execution_registry = Some(fixture.registry.clone());
+        fixture
+            .host
+            .services()
+            .set_execution_registry(Some(fixture.registry.clone()));
         let fault = fixture.block_claim_release(fixture.messages[1].id);
 
         if late {
@@ -4791,8 +4804,10 @@ mod tests {
         let reopened = crate::host::model::Registry::at(&path).unwrap();
         fixture.registry = Arc::new(Mutex::new(reopened));
         {
-            let mut state = fixture.host.lock().unwrap();
-            state.execution_registry = Some(fixture.registry.clone());
+            let state = fixture.host.lock().unwrap();
+            state
+                .services
+                .set_execution_registry(Some(fixture.registry.clone()));
             state
                 .services
                 .set_mailbox_seal(Some(fixture.courier.0.seal.clone()));
@@ -4824,7 +4839,10 @@ mod tests {
     #[test]
     fn the_courier_wakes_at_a_claim_retry_deadline_without_an_edge() {
         let fixture = Delivering::new(&["Refused"]);
-        fixture.host.lock().unwrap().execution_registry = Some(fixture.registry.clone());
+        fixture
+            .host
+            .services()
+            .set_execution_registry(Some(fixture.registry.clone()));
         fixture.actor.set_persons_queue(true);
         let claim = fixture
             .registry
@@ -5049,7 +5067,9 @@ mod tests {
 
     impl Delivering {
         fn hold_fallback_steer(&self) {
-            self.host.lock().unwrap().execution_registry = Some(self.registry.clone());
+            self.host
+                .services()
+                .set_execution_registry(Some(self.registry.clone()));
             self.courier.0.state.lock().unwrap().fail_answer_spawn = true;
             self.actor.set_state("busy");
             self.actor.set_state("steer-late");

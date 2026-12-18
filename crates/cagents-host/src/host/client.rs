@@ -2774,7 +2774,7 @@ fn process_admitted_request(
                     let state = host.lock().unwrap_or_else(|p| p.into_inner());
                     state.ensure_retention_available(&presence.sessions)?;
                     (
-                        state.execution_registry.clone(),
+                        state.services.execution_registry(),
                         state.partition_notification_sessions(&presence),
                     )
                 };

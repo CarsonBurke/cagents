@@ -71,7 +71,8 @@ impl Fixture {
         let host = Arc::new(HostLock::new(HostState::new(proof.clone())));
         let store =
             super::super::model::Registry::at(&root.join("lost-codex-owner.sqlite")).unwrap();
-        host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(store)));
+        host.services()
+            .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(store))));
         let id = TerminalId::new();
         let allocation = root.join(format!("cagents-codex-{id}"));
         std::fs::create_dir(&allocation).unwrap();
@@ -1133,13 +1134,7 @@ fn bound_agent(fixture: &Fixture, root: &std::path::Path) -> crate::agent_execut
         Destination, HostedSession, Origin, Spec, Submit, Surface, Target,
     };
     let directory = fixture.source.launch.recipe.working_directory.clone();
-    let registry = fixture
-        .host
-        .lock()
-        .unwrap()
-        .execution_registry
-        .clone()
-        .unwrap();
+    let registry = fixture.host.services().execution_registry().unwrap();
     let mut registry = registry.lock().unwrap();
     registry
         .apply(&crate::workspace_model::ModelEdit::OpenProject {
@@ -1406,13 +1401,7 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
 }
 
 fn agent_closed(fixture: &Fixture, id: crate::model::AgentId) -> bool {
-    let registry = fixture
-        .host
-        .lock()
-        .unwrap()
-        .execution_registry
-        .clone()
-        .unwrap();
+    let registry = fixture.host.services().execution_registry().unwrap();
     let registry = registry.lock().unwrap();
     registry.agent(id).unwrap().closed
         && registry
@@ -1637,13 +1626,7 @@ fn a_codex_agent_whose_provider_survives_keeps_the_refusal() {
     let accepted = bound_agent(&fixture, &root);
     fixture.record(exited(i32::MAX - 1), current());
     close_retained_from_pane(&fixture.host, &fixture.source).unwrap_err();
-    let registry = fixture
-        .host
-        .lock()
-        .unwrap()
-        .execution_registry
-        .clone()
-        .unwrap();
+    let registry = fixture.host.services().execution_registry().unwrap();
     assert!(
         !registry
             .lock()

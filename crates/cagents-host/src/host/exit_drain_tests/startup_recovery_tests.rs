@@ -800,7 +800,7 @@ fn completed_failed_startup_metadata_waits_for_exact_host_close_before_retiremen
         assert!(state.terminal_retirements.is_empty());
         state.detach(0, original.session.id).unwrap();
         assert!(!state.descriptor(0, original.session.id).unwrap().attached);
-        state.execution_registry.clone().unwrap()
+        state.services.execution_registry().unwrap()
     };
     assert!(
         registry

@@ -159,7 +159,9 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
         let instance = state.chats[&chat].execution_instance;
         let work = state.chat_work(chat, instance);
         state.idle_adoptions.insert(chat, work);
-        state.execution_registry = Some(Arc::new(Mutex::new(registry)));
+        state
+            .services
+            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
     }
 
     let send = || {
@@ -178,8 +180,8 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
     {
         host.services()
             .set_chat_deliveries(Some(Arc::new(Deliveries::in_memory().unwrap())));
-        let mut state = host.lock().unwrap();
-        state.execution_registry = None;
+        let state = host.lock().unwrap();
+        state.services.set_execution_registry(None);
     }
     assert_eq!(send().unwrap_err(), unavailable(DELIVERY_NOT_SENT));
     assert!(host.lock().unwrap().idle_adoptions[&chat].is_idle());
@@ -1155,7 +1157,8 @@ fn retained_cache_reads_keep_agent_ownership_for_commands_and_deliveries() {
         Some(agent.clone())
     );
     let registry = Arc::new(std::sync::Mutex::new(registry));
-    host.lock().unwrap().execution_registry = Some(registry.clone());
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
     let assert_owned = || {
         let registry = registry.lock().unwrap();
         assert!(!registry.agent_is_interactive(agent.id).unwrap());

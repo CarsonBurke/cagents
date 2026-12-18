@@ -4359,7 +4359,7 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
     let deadline = Instant::now() + Duration::from_secs(30);
     let (proof, registry) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(registry) = state.execution_registry.clone() else {
+        let Some(registry) = state.services.execution_registry() else {
             // A damaged model still permits exact orphan-terminal recovery.
             // Preserve native history until its registry can be opened; do not
             // prevent the recovery-only listener from exposing checked Close.
@@ -4824,7 +4824,7 @@ pub(in crate::host) fn defer_proved_shutdown(
     let proof = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !state.workspace_reopening
-            || state.execution_registry.is_some()
+            || state.services.execution_registry().is_some()
             || state.workspace_deferred_native.get(&requested.id) != Some(&identity.instance)
         {
             return Ok(false);

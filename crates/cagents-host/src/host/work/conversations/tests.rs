@@ -2342,7 +2342,8 @@ fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
             .changed
     );
     let host = crate::host::service::test_host();
-    host.lock().unwrap().execution_registry = Some(registry.clone());
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
     let mut store =
         super::super::store::Store::open(&directory.path().join("work.sqlite3")).unwrap();
     let snapshot = facts("/w/app").project.unwrap().snapshot.unwrap();
@@ -2450,7 +2451,8 @@ fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_r
     }
 
     let host = test_host();
-    host.lock().unwrap().execution_registry = Some(registry.clone());
+    host.services()
+        .set_execution_registry(Some(registry.clone()));
     let work = Handle::load(Arc::downgrade(&host), Some(persisted), 7);
     let scanner = Scanner::default();
     assert!(scanner.refresh_projects(&work, &host));
