@@ -55,8 +55,11 @@ for _ in $(seq 50); do
     sleep 4
     "$ne" drive hover 1,1 >/dev/null 2>&1
     sleep 1
-    row=$("$ne" drive observe 2>/dev/null | grep -E 'New channel|Review the translation' | head -1 |
-        sed -E 's/^ *\[t[0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
+    # The row is named in the accessibility tree ([aN]) or read from the
+    # screen ([tN]).
+    row=$("$ne" drive observe 2>/dev/null | grep -F 'Review the translation' |
+        grep -v 'Delete channel' | head -1 |
+        sed -E 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+).*/\1 \2 \3 \4/' |
         awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}')
     [ -n "$row" ] || continue
     "$ne" drive click "$row" >/dev/null 2>&1
