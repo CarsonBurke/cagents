@@ -3646,21 +3646,52 @@ impl Cagents {
                 // the message, where the next key edits text and Ctrl+Z can
                 // take the removal back; so does a tray left empty.
                 // An image the text names stands in it as a chip, so the
-                // keyboard goes to that chip rather than to a tray tile.
+                // keyboard goes to the nearest placed chip (never an unplaced
+                // off-screen chip) or back to the composer text.
+                let composer = card_control_id(target.card, "chat-composer");
                 let len = runtime.attachments.len();
-                let id = match removal {
+                match removal {
                     Removal::Key if len > 0 => {
-                        let next = &runtime.attachments[index.min(len - 1)];
-                        match (runtime.inline_occurrences(next), &next.reference) {
-                            (Some(_), Some(reference)) => {
-                                view::inline_chip_id(target.card, reference.number, 0)
+                        let anchor = index.min(len - 1);
+                        let mut order = Vec::with_capacity(len);
+                        order.push(anchor);
+                        for distance in 1..len {
+                            if let Some(after) = anchor.checked_add(distance).filter(|&i| i < len) {
+                                order.push(after);
                             }
-                            _ => view::attachment_tile_id(target.card, index.min(len - 1)),
+                            if let Some(before) = anchor.checked_sub(distance) {
+                                order.push(before);
+                            }
                         }
+                        let mut candidates = Vec::new();
+                        for attachment_index in order {
+                            let attachment = &runtime.attachments[attachment_index];
+                            match (
+                                runtime.inline_occurrences(attachment),
+                                &attachment.reference,
+                            ) {
+                                (Some(occurrences), Some(reference)) => {
+                                    for occurrence in 0..occurrences {
+                                        candidates.push(view::inline_chip_id(
+                                            target.card,
+                                            reference.number,
+                                            occurrence,
+                                        ));
+                                    }
+                                }
+                                _ => candidates
+                                    .push(view::attachment_tile_id(target.card, attachment_index)),
+                            }
+                        }
+                        return iced::runtime::task::widget(FocusNearest {
+                            candidates,
+                            fallback: composer,
+                            best: None,
+                        })
+                        .map(cosmic::Action::App);
                     }
-                    _ => card_control_id(target.card, "chat-composer"),
-                };
-                return iced::widget::operation::focus(id).map(cosmic::Action::App);
+                    _ => return iced::widget::operation::focus(composer).map(cosmic::Action::App),
+                }
             }
             Action::ComposerCopied(target) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
@@ -4291,5 +4322,47 @@ impl Cagents {
             }
         }
         Task::none()
+    }
+}
+
+/// Focuses the first candidate id that is currently present in the focusable
+/// widget tree, falling back to `fallback` (the composer text editor) when
+/// none of the candidates are placed in view.
+struct FocusNearest {
+    candidates: Vec<iced::widget::Id>,
+    fallback: iced::widget::Id,
+    best: Option<usize>,
+}
+
+impl<T: 'static> iced::advanced::widget::Operation<T> for FocusNearest {
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<T>)) {
+        visit(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&iced::widget::Id>,
+        _: iced::Rectangle,
+        _: &mut dyn iced::advanced::widget::operation::Focusable,
+    ) {
+        let Some(id) = id else {
+            return;
+        };
+        let limit = self.best.unwrap_or(self.candidates.len());
+        if let Some(rank) = self.candidates[..limit]
+            .iter()
+            .position(|candidate| candidate == id)
+        {
+            self.best = Some(rank);
+        }
+    }
+
+    fn finish(&self) -> iced::advanced::widget::operation::Outcome<T> {
+        use iced::advanced::widget::operation::{Outcome, focusable};
+        let target = self
+            .best
+            .and_then(|rank| self.candidates.get(rank))
+            .unwrap_or(&self.fallback);
+        Outcome::Chain(Box::new(focusable::focus(target.clone())))
     }
 }
