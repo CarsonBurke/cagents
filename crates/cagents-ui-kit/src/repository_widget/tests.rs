@@ -15798,3 +15798,20 @@ fn reload_keeps_the_readers_place_and_the_buffer_on_screen() {
         assert_eq!(runtime.editor_text().unwrap(), before, "dirty: {dirty}");
     }
 }
+
+/// A pane with no file points to where its files are listed: the
+/// application's inspector, or a standalone editor's sidebar, which has no
+/// inspector.
+#[test]
+fn the_empty_file_hint_names_where_this_window_lists_files() {
+    let (mut runtime, _) = RepositoryRuntime::selection_fixture(CardId::new(), "old.txt");
+    assert_eq!(
+        super::view::empty_file_hint(&runtime),
+        "Choose a file from Files in the inspector."
+    );
+    runtime.set_standalone(true);
+    assert_eq!(
+        super::view::empty_file_hint(&runtime),
+        "Choose a file from the sidebar."
+    );
+}

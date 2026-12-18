@@ -162,6 +162,9 @@ pub(super) struct PaneInspectors {
     /// What the last incremental sync caught up with, until the inspectors
     /// themselves change.
     synced: Option<Synced>,
+    /// The pane whose overlay stepped aside for a file opened from it, so
+    /// its content, not its toggle, takes the keyboard once the slide ends.
+    uncovered: Option<CardId>,
 }
 
 /// What an incremental sync of the inspectors depends on besides the durable
@@ -390,6 +393,7 @@ impl PaneInspectors {
         now: Instant,
     ) -> bool {
         let from = self.progress(card, frame);
+        self.uncovered = None;
         let pane = self.panes.entry(card).or_default();
         self.restored.remove(&card);
         if pane.shown() == open {
@@ -500,6 +504,7 @@ impl PaneInspectors {
     /// was, so widening the pane docks the inspector as before. Returns
     /// whether anything changed.
     pub(super) fn expand(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
+        self.uncovered = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -526,6 +531,7 @@ impl PaneInspectors {
     /// not collapsed, as Escape closes it again instead. Returns whether
     /// anything changed.
     pub(super) fn collapse(&mut self, card: CardId, frame: Option<Instant>, now: Instant) -> bool {
+        self.uncovered = None;
         let from = self.progress(card, frame);
         let Some(pane) = self.panes.get_mut(&card) else {
             return false;
@@ -1188,6 +1194,40 @@ impl Cagents {
         Task::batch([viewport, self.rebind_source_control()])
     }
 
+    /// Puts away the inspector laid over a narrow pane's content for a file
+    /// or change opened in that pane, as [`Self::close_pane_inspector_overlay`]
+    /// does for Escape, except that the keyboard goes to what opened rather
+    /// than to the toggle, once the panel has slid away.
+    pub(super) fn uncover_pane(&mut self, card: CardId) -> Task<Message> {
+        if !self.pane_inspectors.is_open(card)
+            || self.pane_inspector_layout(card) != Some(InspectorLayout::Overlay)
+        {
+            return Task::none();
+        }
+        let frame = self.frame_clock.frame();
+        let now = Instant::now();
+        if self.pane_inspectors.is_expanded(card) {
+            if !self.pane_inspectors.collapse(card, frame, now) {
+                return Task::none();
+            }
+            self.pane_inspectors.uncovered = Some(card);
+            self.frame_clock.reset();
+            self.sync_pane_inspectors();
+            return self.rebind_source_control();
+        }
+        let narrow = self.pane_too_narrow(card);
+        if !self
+            .pane_inspectors
+            .set_open(card, false, narrow, frame, now)
+        {
+            return Task::none();
+        }
+        self.pane_inspectors.uncovered = Some(card);
+        self.frame_clock.reset();
+        self.owe_projection(OwedProjection::full().saving_view());
+        Task::none()
+    }
+
     pub(super) fn advance_pane_inspector_transitions(&mut self, now: Instant) -> Task<Message> {
         // The pane's own toggle replaces the outgoing panel's once the slide
         // ends. Focus it, unless the user has moved to another pane or
@@ -1204,12 +1244,15 @@ impl Cagents {
         self.sync_pane_inspectors();
         // A frame skips the rebind, and a closed inspector no longer pins
         // the panels to the work it showed.
-        let focus = closing_overlay
-            .filter(|card| self.pane_inspector_layout(*card).is_none())
-            .map_or_else(Task::none, |card| {
-                workspace_widget::focus_if_unheld(self.pane_inspector_toggle_id(card))
-                    .map(cosmic::Action::App)
-            });
+        let focus = match closing_overlay.filter(|card| self.pane_inspector_layout(*card).is_none())
+        {
+            Some(card) if self.pane_inspectors.uncovered.take() == Some(card) => {
+                self.focus_pane_keyboard(card)
+            }
+            Some(card) => workspace_widget::focus_if_unheld(self.pane_inspector_toggle_id(card))
+                .map(cosmic::Action::App),
+            None => Task::none(),
+        };
         Task::batch([self.rebind_source_control(), focus])
     }
 

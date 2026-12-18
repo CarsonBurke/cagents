@@ -33,10 +33,9 @@ pub fn view_with_review<'a>(
             )
             .center(Length::Fill)
             .into(),
-            FileListState::Ready(_) => information_state(
-                "No file selected",
-                "Choose a file from Files in the inspector.",
-            ),
+            FileListState::Ready(_) => {
+                information_state("No file selected", empty_file_hint(runtime))
+            }
         }
     };
     // Ordinary columns reconcile children through Tree::diff, including tag
@@ -968,10 +967,7 @@ pub(super) fn editor_surface(
     runtime: &RepositoryRuntime,
 ) -> Element<'_, RepositoryAction> {
     let content = match &runtime.document {
-        DocumentState::None => information_state(
-            "No file selected",
-            "Choose a file from Files in the inspector.",
-        ),
+        DocumentState::None => information_state("No file selected", empty_file_hint(runtime)),
         // A Reload keeps the buffer it may replace on screen, as it was,
         // until the file is read: the reader's place and the editor's
         // layout stay put rather than flashing through a spinner.
@@ -4368,4 +4364,14 @@ fn information_state_height<'a>(
         .detail(detail.into())
         .height(height)
         .into()
+}
+
+/// Where a pane with no file sends the reader for one: the pane's inspector
+/// in the application, the sidebar in a standalone editor window.
+pub(super) fn empty_file_hint(runtime: &RepositoryRuntime) -> &'static str {
+    if runtime.standalone {
+        "Choose a file from the sidebar."
+    } else {
+        "Choose a file from Files in the inspector."
+    }
 }

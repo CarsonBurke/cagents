@@ -275,11 +275,11 @@ impl Cagents {
 
     /// Focuses the repository pane a panel row opens its file or change in.
     /// An inspector laid over that pane's content, which the row was likely
-    /// picked from, closes as Escape closes it, so what opens is in sight
-    /// rather than behind the list.
+    /// picked from, steps aside so what opens is in sight rather than behind
+    /// the list, and the keyboard follows it there.
     pub(super) fn reveal_repository_pane(&mut self, card: CardId) -> Task<Message> {
         let focus = self.focus_pane(card);
-        let uncover = self.close_pane_inspector_overlay(card);
+        let uncover = self.uncover_pane(card);
         Task::batch([focus, uncover])
     }
 

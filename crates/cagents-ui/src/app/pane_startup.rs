@@ -708,10 +708,11 @@ impl Cagents {
 
     /// What to do first when [`Self::editor_worktree`] finds none.
     pub(super) fn editor_unavailable_reason(&self) -> &'static str {
-        if self.sidebar_model.projects.is_empty() {
-            "Open a project to browse its files"
-        } else {
-            "Open a channel in the project you want to browse"
+        match self.sidebar_model.projects.len() {
+            0 => "Open a project to browse its files",
+            // Its worktrees are still being read.
+            1 => "Open a channel in the project to browse its files",
+            _ => "Open a channel in the project you want to browse",
         }
     }
 

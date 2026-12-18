@@ -5283,8 +5283,19 @@ fn new_editor_in_a_narrow_pane_lists_its_files_over_it_until_one_is_picked() {
     );
 
     let key = app.editor_worktree().expect("the editor's worktree");
-    drop(app.route_panel_open_in(&key, &RepoPath::parse("README.md").unwrap(), Some(editor)));
-    app.settle_pane_inspectors();
+    let pick = app.route_panel_open_in(&key, &RepoPath::parse("README.md").unwrap(), Some(editor));
+    frames.settle(&mut app, pick);
+    let slid = app.advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    frames.settle(&mut app, slid);
+    assert_eq!(
+        frames.focused,
+        Some(app.card_keyboard_focus(editor)),
+        "the keyboard follows the file into the editor, not to the inspector's toggle"
+    );
+    assert_ne!(
+        frames.focused,
+        Some(card_control_id(editor, "inspector.toggle"))
+    );
     assert_eq!(
         app.pending_panel_open.as_ref().map(|open| open.card),
         Some(editor),
