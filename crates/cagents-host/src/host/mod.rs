@@ -1208,7 +1208,7 @@ fn adopt_workspace_after_reopen(
     if stopping() {
         return true;
     }
-    let control_gate = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).control_gate);
+    let control_gate = Arc::clone(host.control_gate());
     let Some(admission) = control_gate.try_shared() else {
         return false;
     };

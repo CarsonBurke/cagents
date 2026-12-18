@@ -474,6 +474,9 @@ mod tests {
             assert!(worker_host.services().notifications().is_none());
             let _ = worker_host.services().prompt_cache();
             worker_host.tally_updates().notify_one();
+            assert!(worker_host.control_gate().try_shared().is_some());
+            drop(worker_host.account_reservations().lock().unwrap());
+            worker_host.agent_activity_wake().notify();
             worker_host
                 .services()
                 .set_schedules_failed(Some("db unavailable".into()));

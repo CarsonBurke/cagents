@@ -24,12 +24,7 @@ pub(super) fn select(
     ceiling: Option<&Ceiling>,
     override_account: Option<&AccountId>,
 ) -> Result<(Spec, RoutingDecision, ReservationGuard), RunError> {
-    let reservations = std::sync::Arc::clone(
-        &host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .account_reservations,
-    );
+    let reservations = std::sync::Arc::clone(host.account_reservations());
     let accounts = AccountSelection::installation().map_err(RunError::Unavailable)?;
     let mut routing = Routing::lock(&reservations);
     let accounts = accounts.with_load(host, &mut routing);

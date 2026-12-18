@@ -700,11 +700,7 @@ impl Handle {
     }
 
     fn tick_under_control(&self, host: &SharedHost) -> Result<Option<Duration>, String> {
-        let control = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .control_gate
-            .clone();
+        let control = Arc::clone(host.control_gate());
         // Final update admission must exclude claims and receipt acceptance,
         // not just the eventual process spawn. Never wait behind shutdown's
         // writer: it may be joining this coordinator while dropping Broker.

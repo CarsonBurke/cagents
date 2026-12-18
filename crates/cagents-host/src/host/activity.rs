@@ -303,12 +303,7 @@ pub(super) struct Monitor {
 
 impl Monitor {
     pub(super) fn start(host: &SharedHost) -> io::Result<Self> {
-        let wake = Arc::clone(
-            &host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .agent_activity_wake,
-        );
+        let wake = Arc::clone(host.agent_activity_wake());
         let (jobs, received) = crossbeam_channel::bounded::<Candidate>(WORKERS);
         let (completed, results) = crossbeam_channel::unbounded();
         let mut workers = Vec::new();

@@ -152,12 +152,7 @@ pub(in crate::host) fn install(host: &SharedHost) {
 }
 
 pub(super) fn refresh(host: &SharedHost, target: Target) -> Result<Option<Dormant>, ProtocolError> {
-    let gate = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .control_gate
-        .clone();
-    let _control = gate.shared();
+    let _control = host.control_gate().shared();
     let writer = writer(host)?;
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     let id = match target {
@@ -324,12 +319,7 @@ pub(super) fn name_dormant(
     dormant: &Dormant,
     title: String,
 ) -> Result<(), ProtocolError> {
-    let gate = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .control_gate
-        .clone();
-    let _control = gate.shared();
+    let _control = host.control_gate().shared();
     let writer = writer(host)?;
     let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     if registry
