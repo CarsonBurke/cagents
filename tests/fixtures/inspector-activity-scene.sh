@@ -51,7 +51,7 @@ log() { printf '== %s %s\n' "$(date +%T)" "$*"; }
 locate() {
     "$ne" drive observe 2>/dev/null |
         sed -nE 's/^ *\[[at][0-9]+\] +([0-9]+), +([0-9]+) +([0-9]+)x([0-9]+) +(.*)$/\1 \2 \3 \4 \5/p' |
-        grep -E -- "$1" | tail -1 |
+        grep -E -- "$1" | sort -k1,1n | tail -1 |
         awk '{printf "%d,%d", $1 + $3 / 2, $2 + $4 / 2}'
 }
 shot() {
@@ -129,7 +129,7 @@ if ! "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
 fi
 shot activity-chat
 
-press 'Profile the render loop · '
+press 'Profile the render loop'
 wait_for 'frame_times' 10
 shot activity-subagent
 "$ne" nested niri msg action set-column-width "$narrow_width" >/dev/null 2>&1 ||
