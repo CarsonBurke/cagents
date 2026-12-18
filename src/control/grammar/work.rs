@@ -86,6 +86,17 @@ pub enum WorkSetupCommand {
         #[arg(long)]
         skip: bool,
     },
+    /// Copy approved files and run trusted `.cagents/worktree.toml` setup commands in a linked worktree.
+    Run {
+        /// Path to the linked worktree to set up.
+        worktree: PathBuf,
+        /// Repository or primary checkout path (default: inferred from the worktree).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Skip copying and command execution without modifying the worktree.
+        #[arg(long)]
+        skip: bool,
+    },
 }
 
 #[derive(Debug, clap::Args)]

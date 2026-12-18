@@ -341,6 +341,128 @@ fn setup(
                 human: lines.join("\n"),
             })
         }
+        WorkSetupCommand::Run {
+            worktree,
+            project,
+            skip,
+        } => {
+            let start = project.as_deref().unwrap_or(worktree.as_path());
+            let primary = resolve_primary_checkout(start)?;
+            let Some(plan) = cagents::worktree_setup::load(&primary).map_err(setup_error)? else {
+                return Ok(CommandOutput {
+                    command: "work.setup.run",
+                    data: json!({
+                        "primary": primary,
+                        "worktree": worktree,
+                        "configured": false,
+                        "executed": false,
+                        "prepared": null,
+                    }),
+                    human: format!("No .cagents/worktree.toml in {}", primary.display()),
+                });
+            };
+            let prepared =
+                cagents::worktree_setup::prepare(&primary, &worktree, &plan, skip, &cancel)
+                    .map_err(setup_error)?;
+            if prepared.skipped {
+                return Ok(CommandOutput {
+                    command: "work.setup.run",
+                    data: json!({
+                        "primary": primary,
+                        "worktree": worktree,
+                        "configured": true,
+                        "fingerprint": plan.fingerprint,
+                        "executed": false,
+                        "prepared": prepared,
+                    }),
+                    human: format!("Skipped worktree setup for {}", worktree.display()),
+                });
+            }
+            let Some(recipe) = prepared.command.as_deref() else {
+                return Ok(CommandOutput {
+                    command: "work.setup.run",
+                    data: json!({
+                        "primary": primary,
+                        "worktree": worktree,
+                        "configured": true,
+                        "fingerprint": plan.fingerprint,
+                        "executed": false,
+                        "prepared": prepared,
+                    }),
+                    human: format!(
+                        "Prepared {} ({} copied, {} skipped, {} missing); no setup commands configured",
+                        worktree.display(),
+                        prepared.copied.len(),
+                        prepared.skipped_paths.len(),
+                        prepared.missing_patterns.len()
+                    ),
+                });
+            };
+            let mut command = std::process::Command::new("/bin/sh");
+            command.arg("-c").arg(recipe).current_dir(&worktree);
+            for key in [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_COMMON_DIR",
+                "GIT_OBJECT_DIRECTORY",
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                "GIT_PREFIX",
+            ] {
+                command.env_remove(key);
+            }
+            let output = command.output().map_err(|error| {
+                AppError::new(
+                    "work_setup_failed",
+                    format!("Failed to launch worktree setup command: {error}"),
+                )
+            })?;
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            let exit_code = output.status.code();
+            if !output.status.success() {
+                let detail = stderr.trim();
+                let message = if detail.is_empty() {
+                    format!(
+                        "Worktree setup command failed in {} (status: {}); worktree and completed copies were kept",
+                        worktree.display(),
+                        output.status
+                    )
+                } else {
+                    format!(
+                        "Worktree setup command failed in {} (status: {}): {detail}",
+                        worktree.display(),
+                        output.status
+                    )
+                };
+                return Err(AppError::new("work_setup_failed", message));
+            }
+            let mut lines = vec![format!(
+                "Completed worktree setup in {} ({} copied, {} skipped, {} missing)",
+                worktree.display(),
+                prepared.copied.len(),
+                prepared.skipped_paths.len(),
+                prepared.missing_patterns.len()
+            )];
+            if !stdout.trim().is_empty() {
+                lines.push(stdout.trim_end().to_owned());
+            }
+            Ok(CommandOutput {
+                command: "work.setup.run",
+                data: json!({
+                    "primary": primary,
+                    "worktree": worktree,
+                    "configured": true,
+                    "fingerprint": plan.fingerprint,
+                    "executed": true,
+                    "exit_code": exit_code,
+                    "stdout": stdout,
+                    "stderr": stderr,
+                    "prepared": prepared,
+                }),
+                human: lines.join("\n"),
+            })
+        }
     }
 }
 
@@ -2259,5 +2381,121 @@ mod tests {
         )
         .unwrap();
         assert_eq!(skipped.data["prepared"]["skipped"], true);
+    }
+
+    #[test]
+    fn work_setup_run_enforces_trust_executes_recipe_and_preserves_worktree_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let canonical_root = std::fs::canonicalize(tmp.path()).unwrap();
+        let (primary, linked) = init_setup_repo(&canonical_root);
+        let user = local_user_context();
+
+        std::fs::create_dir_all(primary.join(".cagents")).unwrap();
+        std::fs::write(
+            primary.join(".cagents/worktree.toml"),
+            "copy = [\".env\"]\nsetup = [\"printf '%s' ok > setup-ran.txt\", \"echo ran-ok\"]\n",
+        )
+        .unwrap();
+        std::fs::write(primary.join(".env"), "TOKEN=abc\n").unwrap();
+
+        // Untrusted run must be refused without executing commands.
+        let untrusted = match execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Run {
+                    worktree: linked.clone(),
+                    project: None,
+                    skip: false,
+                },
+            },
+            &user,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("run must refuse untrusted setup"),
+        };
+        assert_eq!(untrusted.kind, "work_setup_trust_required");
+        assert!(!linked.join("setup-ran.txt").exists());
+
+        // --skip short-circuits even before execution.
+        let skipped = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Run {
+                    worktree: linked.clone(),
+                    project: None,
+                    skip: true,
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(skipped.data["executed"], false);
+        assert_eq!(skipped.data["prepared"]["skipped"], true);
+
+        // Trust and run end-to-end.
+        execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Trust {
+                    project: Some(primary.clone()),
+                    fingerprint: None,
+                },
+            },
+            &user,
+        )
+        .unwrap();
+
+        let ran = execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Run {
+                    worktree: linked.clone(),
+                    project: None,
+                    skip: false,
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        assert_eq!(ran.data["executed"], true);
+        assert_eq!(ran.data["exit_code"], 0);
+        assert_eq!(
+            std::fs::read_to_string(linked.join(".env")).unwrap(),
+            "TOKEN=abc\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(linked.join("setup-ran.txt")).unwrap(),
+            "ok"
+        );
+        assert!(ran.data["stdout"].as_str().unwrap().contains("ran-ok"));
+
+        // A failing command returns work_setup_failed and preserves the worktree and copies.
+        std::fs::write(
+            primary.join(".cagents/worktree.toml"),
+            "copy = [\".env\"]\nsetup = \"echo boom >&2; exit 7\"\n",
+        )
+        .unwrap();
+        execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Trust {
+                    project: Some(primary.clone()),
+                    fingerprint: None,
+                },
+            },
+            &user,
+        )
+        .unwrap();
+        let failed = match execute_with_context(
+            WorkCommand::Setup {
+                command: WorkSetupCommand::Run {
+                    worktree: linked.clone(),
+                    project: None,
+                    skip: false,
+                },
+            },
+            &user,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("failing setup command must return error"),
+        };
+        assert_eq!(failed.kind, "work_setup_failed");
+        assert!(failed.message.contains("boom"));
+        assert!(linked.join(".env").exists());
     }
 }
