@@ -1,0 +1,200 @@
+//! Test-only helpers for inspecting and driving chat panes.
+
+use super::*;
+
+/// The permission mode draft `card` shows in its footer, and the launch its
+/// first message would start.
+#[cfg(test)]
+pub(in crate::app) fn draft_launch_for_test(
+    app: &Cagents,
+    card: CardId,
+) -> (Option<String>, chat::Session) {
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("a draft has a chat runtime");
+    };
+    assert!(runtime.choosing(), "the draft can still change its options");
+    (
+        runtime.snapshot.permission_mode.clone(),
+        runtime.session.clone(),
+    )
+}
+
+/// Opens a prepared live chat on `card` whose `turns` answers each link to
+/// three pull requests, from #1000 up in `acme/widgets`, shown or not.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn open_linked_chat_for_test(
+    app: &mut Cagents,
+    card: CardId,
+    turns: usize,
+    shown: bool,
+) {
+    let mut runtime = view::linked_runtime_for_test(turns);
+    runtime.target.card = card;
+    runtime.visible.store(shown, Ordering::Relaxed);
+    app.cards.insert(card, CardRuntime::Chat(Box::new(runtime)));
+}
+
+/// Runs every chat's queued preparation and installs what it prepared.
+#[cfg(all(test, feature = "measurements"))]
+pub(in crate::app) fn drain_preparation_for_test(app: &mut Cagents) {
+    for runtime in app.cards.values_mut() {
+        if let CardRuntime::Chat(runtime) = runtime {
+            preparation::drain_fixture(runtime);
+        }
+    }
+}
+
+/// The reason draft `card` last failed to start, which it shows.
+#[cfg(test)]
+pub(in crate::app) fn draft_error_for_test(app: &mut Cagents, card: CardId) -> &mut Option<String> {
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        panic!("a draft has a chat runtime");
+    };
+    &mut runtime.error
+}
+
+/// Gives `card`, which has no chat runtime, `text` written but not sent, as
+/// the last runtime it had left it.
+#[cfg(test)]
+pub(in crate::app) fn leave_unsent_for_test(app: &mut Cagents, card: CardId, text: &str) {
+    assert!(!matches!(app.cards.get(&card), Some(CardRuntime::Chat(_))));
+    app.chat_ui.drafts.insert(card, text.into());
+}
+
+/// Runs `during` while draft `card`'s file chooser is open, then dismisses the
+/// chooser as its dialog would.
+#[cfg(test)]
+pub(in crate::app) fn with_attachment_chooser_open_for_test(
+    app: &mut Cagents,
+    card: CardId,
+    during: impl FnOnce(&mut Cagents),
+) {
+    let _admission = attachment_draft::test_admission();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        panic!("a draft has a chat runtime");
+    };
+    let ticket = runtime.begin_attachment_choice().unwrap();
+    during(app);
+    drop(app.update(Message::ChatUi(Action::Attached(ticket, Ok(None)))));
+}
+
+/// Sends draft `card`'s first message through its save, returning the launch it starts.
+#[cfg(test)]
+pub(in crate::app) fn start_draft_for_test(app: &mut Cagents, card: CardId) -> chat::Session {
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("a draft has a chat runtime");
+    };
+    let target = runtime.target;
+    let (target, attempt, result) =
+        first_start_checkpoint_tests::checkpoint(app.start_chat_draft(target));
+    drop(app.handle_chat_ui(Action::DraftStartCheckpointed(target, attempt, result)));
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get(&card) else {
+        panic!("a starting draft keeps its chat runtime");
+    };
+    runtime
+        .queued
+        .as_ref()
+        .expect("the first message waits for its conversation")
+        .draft
+        .clone()
+}
+
+#[cfg(test)]
+pub(in crate::app) fn refused_switch_message(
+    app: &Cagents,
+    card: CardId,
+    message: &str,
+) -> Message {
+    Message::ChatUi(Action::Ready(
+        pending_switch_target(app, card),
+        Ready(Arc::new(Mutex::new(Some(Err(chat::StartFailure::retry(
+            message,
+        )))))),
+    ))
+}
+
+#[cfg(test)]
+pub(in crate::app) fn chat_error_for_test(app: &Cagents, card: CardId) -> Option<&str> {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.error.as_deref(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(in crate::app) fn chat_composer_note_for_test(app: &Cagents, card: CardId) -> Option<&str> {
+    match app.cards.get(&card) {
+        Some(CardRuntime::Chat(runtime)) => runtime.composer_note(),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(in crate::app) fn pending_switch_target(app: &Cagents, card: CardId) -> Target {
+    app.chat_ui
+        .attempt(card)
+        .expect("switch staged an attempt")
+        .target
+}
+
+#[cfg(test)]
+pub(in crate::app) fn ready_message_for_pending_switch(
+    app: &Cagents,
+    card: CardId,
+    snapshot: chat::Snapshot,
+) -> Message {
+    let attempt = app.chat_ui.attempt(card).expect("switch staged an attempt");
+    let handle = Arc::new(ClientHandle::fixture(attempt.session.clone(), snapshot));
+    Message::ChatUi(Action::Ready(
+        attempt.target,
+        Ready(Arc::new(Mutex::new(Some(Ok(handle))))),
+    ))
+}
+
+#[cfg(test)]
+pub(in crate::app) fn show_chat_snapshot_for_test(
+    app: &mut Cagents,
+    card: CardId,
+    snapshot: chat::Snapshot,
+) -> usize {
+    let requests = snapshot.requests.len();
+    let items = snapshot.items.len();
+    let child_items: Vec<_> = snapshot
+        .subagents
+        .iter()
+        .map(|agent| (agent.id.clone(), agent.items.len()))
+        .collect();
+    let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) else {
+        panic!("chat snapshot requires a chat runtime");
+    };
+    // A hidden client intentionally discards incoming bodies. Establish the
+    // real presentation interest before publishing this visible fixture.
+    runtime.show(true);
+    runtime
+        .handle()
+        .expect("a chat snapshot is shown on a live conversation")
+        .replace_snapshot_for_test(snapshot);
+    runtime.show(true);
+    preparation::drain_fixture(runtime);
+    assert_eq!(
+        runtime.snapshot.items.len(),
+        items,
+        "visible fixtures must retain their published parent body"
+    );
+    assert_eq!(
+        runtime
+            .snapshot
+            .subagents
+            .iter()
+            .map(|agent| (agent.id.clone(), agent.items.len()))
+            .collect::<Vec<_>>(),
+        child_items,
+        "visible fixtures must retain their published child bodies"
+    );
+    assert_eq!(
+        runtime.snapshot.requests.len(),
+        requests,
+        "the drawn transcript has to be the snapshot just installed"
+    );
+    requests
+}
