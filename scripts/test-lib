@@ -20,7 +20,11 @@ import stat
 import subprocess
 import sys
 import time
-import tomllib
+
+SCRIPTS = str(Path(__file__).resolve().parent)
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+import lane_manifest
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -263,7 +267,7 @@ def main():
     status = supervise(command)
     if status or not args.clippy:
         sys.exit(status)
-    lane = tomllib.loads((ROOT / "mise.toml").read_text())["vars"][CHECKED_AS[args.lane]].split()
+    lane = lane_manifest.lane_arguments(ROOT, [CHECKED_AS[args.lane]])[CHECKED_AS[args.lane]]
     sys.stdout.flush()
     os.execv(ROOT / "scripts/cargo-lane", [str(ROOT / "scripts/cargo-lane"), "clippy", *lane, "--lib", "--bins", "--examples"])
 

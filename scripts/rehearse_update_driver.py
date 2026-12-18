@@ -1,12 +1,15 @@
 #!/usr/bin/python3
 """Read settled frames in the rehearsal's private niri session."""
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 from pathlib import Path
 import sys
 import time
+
+SCRIPTS = str(Path(__file__).resolve().parent)
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+import script_loader
 
 
 UNSUPPORTED = 78
@@ -55,12 +58,8 @@ def frame_key(image):
 def load_driver(path):
     # Use the installed driver's input safety, niri IPC, capture and OCR. Older
     # installations and wrapper executables can still use the ordinary CLI.
-    loader = importlib.machinery.SourceFileLoader('niri_harness', path)
-    spec = importlib.util.spec_from_loader(loader.name, loader)
-    driver = importlib.util.module_from_spec(spec)
-    sys.modules[loader.name] = driver
     try:
-        loader.exec_module(driver)
+        driver = script_loader.load_script('niri_harness', path)
     except (ImportError, OSError, SyntaxError):
         return None
     required = ('load_session', 'session_awake', 'observe', 'emit', 'move_pointer', 'wait_stable', 'ocr_runs',

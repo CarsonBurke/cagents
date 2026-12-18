@@ -38,8 +38,6 @@ import argparse
 import collections
 import contextlib
 import fcntl
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -52,13 +50,14 @@ import time
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = str(Path(__file__).resolve().parent)
+if SCRIPTS not in sys.path:
+    sys.path.insert(0, SCRIPTS)
+import script_loader
 
 
 def script_module(name, file):
-    loader = importlib.machinery.SourceFileLoader(name, str(Path(__file__).resolve().parent / file))
-    loaded = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(loaded)
-    return loaded
+    return script_loader.load_sibling(__file__, name, file, register=False)
 
 
 older_clients = script_module("check_older_clients", "check-older-clients")
