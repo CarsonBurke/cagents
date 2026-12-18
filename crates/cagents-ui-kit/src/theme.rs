@@ -65,8 +65,26 @@ pub fn resolve_theme(theme: AppTheme, system: &cosmic::Theme) -> cosmic::Theme {
     builder.success = Some(rgb(palette.ansi[2]));
     builder.warning = Some(rgb(palette.ansi[3]));
     builder.destructive = Some(rgb(palette.ansi[1]));
-    cosmic::Theme::custom(std::sync::Arc::new(component_states_toward_ink(
+    let preferred_ink = [
+        palette.foreground,
+        palette.ansi[if palette.light { 0 } else { 7 }],
+        palette.ansi[if palette.light { 8 } else { 15 }],
+    ]
+    .into_iter()
+    .map(|color| {
+        let rgb = rgb(color);
+        Srgba::new(rgb.red, rgb.green, rgb.blue, 1.0)
+    })
+    .max_by(|a, b| {
+        let score = |c: Srgba| {
+            let lum = relative_luminance(c.into());
+            if palette.light { -lum } else { lum }
+        };
+        score(*a).total_cmp(&score(*b))
+    });
+    cosmic::Theme::custom(std::sync::Arc::new(component_states_toward_ink_with_ink(
         builder.build(),
+        preferred_ink,
     )))
 }
 
@@ -207,9 +225,84 @@ fn recolor(
 const COMPONENT_HOVER_SHARE: f32 = 0.1;
 const COMPONENT_SELECTED_STEPS: f32 = 2.0;
 const COMPONENT_PRESSED_SHARE: f32 = 0.2;
+const ROW_TEXT_CONTRAST_FLOOR: f32 = 4.5;
+const ROW_TEXT_CONTRAST_TARGET: f32 = 4.52;
+
+fn relative_luminance(color: cosmic::iced::Color) -> f32 {
+    let channel = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+}
+
+fn composite_over(top: cosmic::iced::Color, bottom: cosmic::iced::Color) -> cosmic::iced::Color {
+    let alpha = top.a + bottom.a * (1.0 - top.a);
+    if alpha <= f32::EPSILON {
+        return bottom;
+    }
+    let blend = |t: f32, b: f32| (t * top.a + b * bottom.a * (1.0 - top.a)) / alpha;
+    cosmic::iced::Color {
+        r: blend(top.r, bottom.r),
+        g: blend(top.g, bottom.g),
+        b: blend(top.b, bottom.b),
+        a: alpha,
+    }
+}
+
+fn lift_ink_for_rows(
+    current: cosmic::cosmic_theme::palette::Srgba,
+    is_dark: bool,
+    preferred: Option<cosmic::cosmic_theme::palette::Srgba>,
+    legible: impl Fn(cosmic::iced::Color, f32) -> bool,
+) -> Option<cosmic::cosmic_theme::palette::Srgba> {
+    use cosmic::cosmic_theme::palette::Srgba;
+    use cosmic::iced::Color;
+
+    let start: Color = current.into();
+    if legible(start, ROW_TEXT_CONTRAST_FLOOR) {
+        return None;
+    }
+    let search = |from: Color, to: Color| -> Option<Color> {
+        if !legible(to, ROW_TEXT_CONTRAST_TARGET) {
+            return None;
+        }
+        let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+        for _ in 0..12 {
+            let mid = (lo + hi) / 2.0;
+            if legible(crate::design::mix(from, to, mid), ROW_TEXT_CONTRAST_TARGET) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        Some(crate::design::mix(from, to, hi))
+    };
+    let extreme = if is_dark { Color::WHITE } else { Color::BLACK };
+    let lifted = if let Some(pref) = preferred {
+        let pref: Color = pref.into();
+        search(start, pref)
+            .or_else(|| search(pref, extreme))
+            .unwrap_or(extreme)
+    } else {
+        search(start, extreme).unwrap_or(extreme)
+    };
+    Some(Srgba::new(lifted.r, lifted.g, lifted.b, current.alpha))
+}
 
 fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::cosmic_theme::Theme {
-    use cosmic::cosmic_theme::{Component, palette::Srgba};
+    component_states_toward_ink_with_ink(theme, None)
+}
+
+fn component_states_toward_ink_with_ink(
+    theme: cosmic::cosmic_theme::Theme,
+    preferred_ink: Option<cosmic::cosmic_theme::palette::Srgba>,
+) -> cosmic::cosmic_theme::Theme {
+    use cosmic::cosmic_theme::{Container, palette::Srgba};
+    use cosmic::iced::Color;
     fn lean(from: Srgba, to: Srgba, ink: Srgba) -> f32 {
         let step = [
             to.red - from.red,
@@ -241,6 +334,9 @@ fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::co
             to.alpha,
         )
     }
+    let window_bg: Color = theme.background(false).base.into();
+    let accent: Color = theme.accent.base.into();
+    let is_dark = theme.is_dark;
     let mut serialized = match serde_json::to_value(&theme) {
         Ok(serialized) => serialized,
         Err(_) => return theme,
@@ -254,28 +350,58 @@ fn component_states_toward_ink(theme: cosmic::cosmic_theme::Theme) -> cosmic::co
         "transparent_primary",
         "transparent_secondary",
     ] {
-        let Ok(mut component) =
-            serde_json::from_value::<Component>(serialized[key]["component"].clone())
-        else {
+        let Ok(mut container) = serde_json::from_value::<Container>(serialized[key].clone()) else {
             continue;
         };
-        let (base, ink) = (component.base, component.on);
-        let lean = lean(base, component.hover, ink);
+        let mut container_changed = false;
+        let (base, ink) = (container.component.base, container.component.on);
+        let lean = lean(base, container.component.hover, ink);
         let translucent = key.starts_with("transparent_");
-        if translucent && lean == 0.0 {
-            continue;
+        if !(translucent && lean == 0.0) {
+            if lean <= 0.0 {
+                container.component.hover = toward(base, ink, COMPONENT_HOVER_SHARE);
+                container.component.pressed = toward(base, ink, COMPONENT_PRESSED_SHARE);
+                container_changed = true;
+            }
+            let selected = beyond(base, container.component.hover, COMPONENT_SELECTED_STEPS);
+            if selected != container.component.selected {
+                container.component.selected = selected;
+                container_changed = true;
+            }
         }
-        if lean <= 0.0 {
-            component.hover = toward(base, ink, COMPONENT_HOVER_SHARE);
-            component.pressed = toward(base, ink, COMPONENT_PRESSED_SHARE);
+
+        let floating = if is_dark {
+            composite_over(container.component.base.into(), window_bg)
+        } else {
+            crate::design::mix(Color::WHITE, window_bg, 0.12)
+        };
+        let selected_tinted = crate::design::mix(
+            composite_over(container.component.selected.into(), window_bg),
+            accent,
+            crate::design::CURRENT_ROW_ACCENT,
+        );
+        let row_legible = |candidate: Color, floor: f32| {
+            let current_row = crate::design::mix(
+                crate::design::mix(floating, candidate, crate::design::SELECTED_TINT),
+                accent,
+                crate::design::CURRENT_ROW_ACCENT,
+            );
+            crate::design::contrast(candidate, selected_tinted) >= floor
+                && crate::design::contrast(candidate, current_row) >= floor
+        };
+
+        if let Some(lifted) =
+            lift_ink_for_rows(container.component.on, is_dark, preferred_ink, row_legible)
+        {
+            container.component.on = lifted;
+            container_changed = true;
         }
-        let selected = beyond(base, component.hover, COMPONENT_SELECTED_STEPS);
-        if selected == component.selected && lean > 0.0 {
-            continue;
+        if let Some(lifted) = lift_ink_for_rows(container.on, is_dark, preferred_ink, row_legible) {
+            container.on = lifted;
+            container_changed = true;
         }
-        component.selected = selected;
-        if let Ok(value) = serde_json::to_value(&component) {
-            serialized[key]["component"] = value;
+        if container_changed && let Ok(value) = serde_json::to_value(&container) {
+            serialized[key] = value;
             changed = true;
         }
     }
@@ -625,5 +751,70 @@ mod tests {
         let component = &repaired.primary(false).component;
         assert_ne!(component.hover, component.base);
         assert_ne!(component.pressed, component.base);
+    }
+
+    #[test]
+    fn row_text_keeps_aa_contrast_in_every_theme_including_nord() {
+        use crate::design::{CURRENT_ROW_ACCENT, SELECTED_TINT, contrast, floating_fill, mix};
+        let system = cosmic::Theme::dark();
+        let themes = stock_themes()
+            .into_iter()
+            .chain([
+                ("Dark high-contrast", cosmic::Theme::dark_hc()),
+                ("Light high-contrast", cosmic::Theme::light_hc()),
+            ])
+            .chain(
+                AppTheme::ALL
+                    .into_iter()
+                    .filter(|theme| !matches!(theme, AppTheme::System))
+                    .map(|theme| (theme.label(), theme.resolve(&system))),
+            );
+        for (name, resolved) in themes {
+            let accent: cosmic::iced::Color = resolved.cosmic().accent.base.into();
+            let window_bg: cosmic::iced::Color = resolved.cosmic().background(false).base.into();
+            let surface = floating_fill(&resolved);
+            let ink: cosmic::iced::Color = resolved.current_container().on.into();
+            let current_row = mix(mix(surface, ink, SELECTED_TINT), accent, CURRENT_ROW_ACCENT);
+            let on_current = contrast(ink, current_row);
+            assert!(
+                on_current >= 4.5,
+                "{name}: container ink on floating current row at {on_current}"
+            );
+            if resolved.cosmic().is_high_contrast {
+                continue;
+            }
+            for container in [
+                resolved.cosmic().background(false),
+                resolved.cosmic().primary(false),
+                resolved.cosmic().secondary(false),
+            ] {
+                let selected_tinted = mix(
+                    composite_over(container.component.selected.into(), window_bg),
+                    accent,
+                    CURRENT_ROW_ACCENT,
+                );
+                let on_selected = contrast(container.component.on.into(), selected_tinted);
+                assert!(
+                    on_selected >= 4.5,
+                    "{name}: component ink on tinted selected state at {on_selected}"
+                );
+            }
+        }
+        // High-headroom themes keep their original container ink untouched
+        // (within Theme's 8-bit serde round-trip).
+        let dark = cosmic::cosmic_theme::Theme::dark_default();
+        let kept = component_states_toward_ink(dark.clone());
+        let same = |a: cosmic::cosmic_theme::palette::Srgba,
+                    b: cosmic::cosmic_theme::palette::Srgba| {
+            [
+                (a.red, b.red),
+                (a.green, b.green),
+                (a.blue, b.blue),
+                (a.alpha, b.alpha),
+            ]
+            .iter()
+            .all(|(a, b)| (a - b).abs() <= 0.5 / 255.0 + f32::EPSILON)
+        };
+        assert!(same(kept.background(false).on, dark.background(false).on));
     }
 }

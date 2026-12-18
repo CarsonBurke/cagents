@@ -4,12 +4,11 @@ use crate::ui_controls::accessibility_probe::headless_renderer;
 /// A menu's row is filled, not ringed, while the keyboard is on it: a
 /// selected control's neutral fill under the accent, while one the
 /// pointer is only over stays neutral and lighter; the pointer over the
-/// keyboard's row adds nothing. In every theme the keyboard's row stands
-/// off the popover, stands further off the pointer's than that does off
-/// a plain row, and keeps the row's text and its accent check legible:
-/// at 4.5:1 and 3:1, or where a theme's own colors gave less on the
-/// neutral fill, most of what they had. A high-contrast theme rings the
-/// row as well.
+/// keyboard's row adds nothing. In every theme — including low-contrast
+/// named themes such as Nord and the high-contrast themes — the keyboard's
+/// row stands off the popover, stands further off the pointer's than that
+/// does off a plain row, keeps row text at or above 4.5:1, and keeps its
+/// accent check legible. A high-contrast theme rings the row as well.
 #[test]
 fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
     use crate::settings::AppTheme;
@@ -25,14 +24,32 @@ fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
         Some(other) => panic!("a flat fill, not {other:?}"),
     };
     let system = cosmic::Theme::dark();
-    for app_theme in AppTheme::ALL {
-        let theme = crate::theme::resolve_theme(app_theme, &system);
-        let name = app_theme.label();
+    let themes = AppTheme::ALL
+        .into_iter()
+        .map(|app_theme| {
+            (
+                app_theme.label(),
+                crate::theme::resolve_theme(app_theme, &system),
+                false,
+            )
+        })
+        .chain([
+            ("Dark high-contrast", cosmic::Theme::dark_hc(), true),
+            ("Light high-contrast", cosmic::Theme::light_hc(), true),
+        ]);
+    for (name, theme, high_contrast) in themes {
         let surface = design::floating_fill(&theme);
         let over = |color: iced::Color| design::mix(surface, color, color.a);
         assert_eq!(active(false, &theme).background, None, "{name} at rest");
         let keyboard = active(true, &theme);
-        assert_eq!(keyboard.outline_width, 0.0, "{name}: no ring");
+        if high_contrast {
+            assert!(
+                keyboard.outline_width > 0.0,
+                "{name}: high-contrast rings the row"
+            );
+        } else {
+            assert_eq!(keyboard.outline_width, 0.0, "{name}: no ring");
+        }
         assert_eq!(fill(hovered(true, &theme)), fill(keyboard), "{name}");
         let (keyboard, pointer) = (fill(keyboard), fill(hovered(false, &theme)));
         assert_eq!(keyboard, design::current_row_fill(&theme, 0.0), "{name}");
@@ -58,23 +75,21 @@ fn a_menu_row_fills_where_the_keyboard_is_and_never_rings_it() {
             "{name}: the keyboard's row {from_pointer} off the pointer's, which is {from_plain} off a plain row"
         );
         let ink: iced::Color = theme.current_container().on.into();
+        let text_contrast = design::contrast(ink, keyboard);
+        assert!(
+            text_contrast >= 4.5,
+            "{name}: text on the keyboard's row at {text_contrast}"
+        );
         let neutral = design::mix(surface, ink, design::SELECTED_TINT);
-        for (mark, least, what) in [
-            (ink, 4.5, "text"),
-            (design::accent_color(&theme), 3.0, "the check"),
-        ] {
-            let (now, before) = (
-                design::contrast(mark, keyboard),
-                design::contrast(mark, neutral),
-            );
-            assert!(
-                now >= least || now >= before * 0.85,
-                "{name}: {what} on the keyboard's row at {now}, {before} on the neutral fill"
-            );
-        }
-    }
-    for high_contrast in [cosmic::Theme::dark_hc(), cosmic::Theme::light_hc()] {
-        assert!(active(true, &high_contrast).outline_width > 0.0);
+        let check = design::accent_color(&theme);
+        let (now, before) = (
+            design::contrast(check, keyboard),
+            design::contrast(check, neutral),
+        );
+        assert!(
+            now >= 3.0 || now >= before * 0.85,
+            "{name}: the check on the keyboard's row at {now}, {before} on the neutral fill"
+        );
     }
 }
 
