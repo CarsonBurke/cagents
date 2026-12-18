@@ -691,27 +691,48 @@ impl Cagents {
         }
     }
 
-    /// Opens an editor pane after the focused pane, on the worktree the
-    /// sidebar shows: the one whose files and changes the person is looking
-    /// at. With none to choose, it says how to get one.
+    /// The worktree a new editor opens on: where New terminal would start,
+    /// when that is in a listed worktree or folder, and otherwise the one the
+    /// sidebar shows.
+    pub(super) fn editor_worktree(&self) -> Option<ActiveWorktreeKey> {
+        self.scoped_directory()
+            .and_then(|directory| self.sidebar_model.worktree_holding(&directory))
+            .or_else(|| self.sidebar_state.active_worktree().cloned())
+    }
+
+    /// What to do first when [`Self::editor_worktree`] finds none.
+    pub(super) fn editor_unavailable_reason(&self) -> &'static str {
+        if self.sidebar_model.projects.is_empty() {
+            "Open a project to browse its files"
+        } else {
+            "Select a worktree in the sidebar to browse its files"
+        }
+    }
+
+    /// Opens an editor pane on [`Self::editor_worktree`], at its file list,
+    /// where a new pane goes, and files it in that worktree's view as a new
+    /// terminal is.
     pub(super) fn add_editor(&mut self) -> Task<Message> {
-        let Some(key) = self.sidebar_state.active_worktree().cloned() else {
-            self.status = Some(TransientNotice::warning(
-                "Open a project or worktree first, then start an editor in it",
-            ));
-            return Task::none();
-        };
-        if self.refuse_workspace_write() || self.refuse_in_deleting_worktree(&key.canonical_path) {
+        if self.refuse_workspace_write() || self.refuse_launch_in_history_workspace() {
             return Task::none();
         }
-        let opener = self.workspace.focused();
-        self.add_repository_card(
+        let Some(key) = self.editor_worktree() else {
+            self.status = Some(TransientNotice::warning(self.editor_unavailable_reason()));
+            return Task::none();
+        };
+        if self.refuse_project_elsewhere(key.project_id)
+            || self.refuse_in_deleting_worktree(&key.canonical_path)
+        {
+            return Task::none();
+        }
+        let scope = self.new_pane_view(&key.canonical_path);
+        let (_, open) = self.add_repository_card(
             key.project_id,
             key.canonical_path.clone(),
             key.canonical_path,
-            opener,
-        )
-        .1
+            None,
+        );
+        Task::batch([scope, open])
     }
 
     pub(super) fn add_terminal(&mut self, working_directory: PathBuf) -> Task<Message> {

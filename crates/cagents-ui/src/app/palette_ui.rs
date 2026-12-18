@@ -2161,6 +2161,9 @@ impl Cagents {
                     },
                     Command::ToggleWorkspace if !self.slots_enabled() => return None,
                     Command::ToggleCheckouts if !self.sidebar_checkouts_enabled() => return None,
+                    // Offered where there is a worktree to open; the New tab
+                    // menu says what it needs otherwise.
+                    Command::NewEditor if self.editor_worktree().is_none() => return None,
                     Command::OpenCandidates if !self.candidates_enabled() => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",

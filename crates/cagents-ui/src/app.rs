@@ -2385,7 +2385,7 @@ impl Application for Cagents {
             ];
             // An editor needs a worktree to open on; without one the
             // workspace offers only what can start anywhere.
-            if self.sidebar_state.active_worktree().is_some() {
+            if self.editor_worktree().is_some() {
                 actions.push(quick(
                     Icon::TextFile,
                     workspace_widget::shortcut_tooltip(

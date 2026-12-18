@@ -320,6 +320,7 @@ const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 5] = [
     ),
     (
         "Editor",
+        // The menu names the worktree, or what it needs; see `new_tab_menu`.
         "Browse and edit files in the current worktree",
         NewTab::Editor,
         "chrome.new-tab.editor",
@@ -1564,7 +1565,23 @@ impl Cagents {
 
     /// The new-tab menu's content: a heading and a row for each kind of tab.
     pub(super) fn new_tab_menu(&self) -> Element<'_, Message> {
+        // Read once: the row says where an editor would open, so choosing it
+        // is never a surprise, or else what the person has to do first.
+        let editor = match self.editor_worktree() {
+            Some(key) => format!(
+                "Browse and edit files in {}",
+                key.canonical_path.file_name().map_or_else(
+                    || key.canonical_path.to_string_lossy(),
+                    |name| name.to_string_lossy()
+                )
+            ),
+            None => self.editor_unavailable_reason().to_owned(),
+        };
         let items = new_tab_choices().map(|(label, description, kind, id)| {
+            let description: std::borrow::Cow<'_, str> = match kind {
+                NewTab::Editor => editor.clone().into(),
+                _ => description.into(),
+            };
             let icon = match kind {
                 NewTab::Terminal => Icon::Terminal.handle(),
                 NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
@@ -1582,13 +1599,12 @@ impl Cagents {
                     &self.settings.keyboard_shortcuts,
                 )
                 .into(),
-                NewTab::Editor => workspace_widget::shortcut_tooltip_named(
+                NewTab::Editor => workspace_widget::shortcut_tooltip(
                     workspace_widget::GlobalShortcut::NewEditor,
                     &self.settings.keyboard_shortcuts,
-                    description,
                 )
                 .into(),
-                NewTab::Browser | NewTab::Resume => description.into(),
+                NewTab::Browser | NewTab::Resume => description.clone().into(),
             };
             crate::interaction::tooltip(
                 crate::ui_controls::popover_item(

@@ -4723,6 +4723,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
 
     let messages = [
         Message::NewTerminal,
+        Message::NewEditor,
         Message::NewBrowser,
         Message::OpenLink(
             focused,
@@ -5160,40 +5161,18 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
 }
 
-/// The new-tab menu's Editor opens an editor pane on the worktree the
-/// sidebar shows, right after the focused pane, and focuses it. With no
-/// worktree to open on, it adds nothing and says how to get one.
-#[test]
-fn new_tab_editor_opens_on_the_sidebar_worktree_after_the_focused_pane() {
-    let mut app = context_inspector_test_app(true);
-    let opener = app.workspace.focused().unwrap();
-    let mut frames = AppFrames::new();
-    let launch = |app: &mut Cagents| {
-        app.update(Message::ChromeUi(chrome_ui::Action::Launch(
-            chrome_ui::NewTab::Editor,
-        )))
-    };
-
-    let refused = launch(&mut app);
-    frames.settle(&mut app, refused);
-    assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![opener]);
-    assert!(
-        app.notices.entries.iter().any(|entry| entry
-            .notice
-            .message
-            .contains("Open a project or worktree first")),
-        "the person learns why no editor opened"
-    );
-
+/// A project with its main checkout at `/repo` and a `feature` worktree.
+fn editor_scope_project(app: &mut Cagents) -> (ProjectId, PathBuf, PathBuf) {
     let project = ProjectId::new();
-    let feature = PathBuf::from("/repo-wt/feature");
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
     app.sidebar_model.projects.push(SidebarProject::new(
         project,
         RepositoryId::new(),
         "repo".into(),
-        "/repo".into(),
+        main.clone(),
         vec![
-            SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into())),
+            SidebarWorktree::from_durable(WorktreeId::new(), main.clone(), Some("main".into())),
             SidebarWorktree::from_durable(
                 WorktreeId::new(),
                 feature.clone(),
@@ -5202,23 +5181,64 @@ fn new_tab_editor_opens_on_the_sidebar_worktree_after_the_focused_pane() {
         ],
         Vec::new(),
     ));
+    (project, main, feature)
+}
+
+fn launch_editor(app: &mut Cagents, frames: &mut AppFrames) {
+    let launch = app.update(Message::ChromeUi(chrome_ui::Action::Launch(
+        chrome_ui::NewTab::Editor,
+    )));
+    frames.settle(app, launch);
+}
+
+/// The new-tab menu's Editor opens where New terminal would start: in the
+/// worktree holding the focused terminal's directory, even one nested in
+/// another checkout and not the one the sidebar shows. It lands after the
+/// focused pane, focused, at its file list. With no project, nothing opens
+/// and the notice says what to do.
+#[test]
+fn new_tab_editor_opens_where_a_new_terminal_would() {
+    let mut app = context_inspector_test_app(true);
+    let opener = app.workspace.focused().unwrap();
+    let mut frames = AppFrames::new();
+
+    launch_editor(&mut app, &mut frames);
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![opener]);
+    assert!(
+        app.notices
+            .entries
+            .iter()
+            .any(|entry| entry.notice.message == "Open a project to browse its files"),
+        "the person learns why no editor opened"
+    );
+
+    let (project, main, feature) = editor_scope_project(&mut app);
+    app.active_workspace = Some(feature.clone());
     assert!(app.sidebar_state.sync_active_worktree(
         &app.sidebar_model,
         &SidebarFocus::Repository {
-            worktree: feature.clone(),
+            worktree: main.clone(),
         },
     ));
-    let opened = launch(&mut app);
-    frames.settle(&mut app, opened);
-
-    let order: Vec<_> = app.workspace.order().collect();
-    assert_eq!(order.len(), 2);
+    // The terminal's shell moved into the nested worktree.
+    app.terminal_working_directories
+        .insert(opener, feature.join("src"));
     assert_eq!(
-        order[0], opener,
-        "the editor joins after the pane it was opened from"
+        app.editor_worktree().map(|key| key.canonical_path),
+        Some(feature.clone()),
+        "the menu row names the worktree a terminal would start in"
     );
-    let editor = order[1];
-    assert_eq!(app.workspace.focused(), Some(editor));
+    launch_editor(&mut app, &mut frames);
+
+    let editor = app.workspace.focused().expect("the editor is focused");
+    assert_ne!(editor, opener);
+    let order: Vec<_> = app.workspace.order().collect();
+    let at = |card| order.iter().position(|&shown| shown == card);
+    assert_eq!(
+        at(editor),
+        at(opener).map(|index| index + 1),
+        "the editor joins right after the pane it was opened from"
+    );
     let Some(CardKind::Repository(view)) = app.card_state(editor).map(|card| &card.kind) else {
         panic!("the new pane is an editor");
     };
@@ -5227,43 +5247,43 @@ fn new_tab_editor_opens_on_the_sidebar_worktree_after_the_focused_pane() {
     assert_eq!(view.selected_file, None, "it opens on the file list");
 }
 
-/// The palette offers New editor beside New terminal, unbound until the
-/// person gives it a chord, and running it opens the editor as the menu does.
+/// Where New terminal's directory is in no listed worktree, the editor
+/// opens on the worktree the sidebar shows, and the palette offers New
+/// editor, unbound, only while there is one to open on.
 #[test]
-fn palette_new_editor_runs_the_new_tab_editor() {
-    let mut app = context_inspector_test_app(false);
+fn new_editor_falls_back_to_the_sidebar_worktree_and_is_offered_only_with_one() {
+    let mut app = context_inspector_test_app(true);
+    let opener = app.workspace.focused().unwrap();
     assert!(app.settings.keyboard_shortcuts.new_editor.is_empty());
-    let _ = app.update_palette(palette_ui::Action::Open);
-    let _ = app.update_palette(palette_ui::Action::Query("new editor".into()));
-    assert!(app.palette_entries().iter().any(|(label, _, message)| {
-        label == "New editor"
-            && matches!(
-                message,
-                Message::RunCommand(workspace_widget::GlobalShortcut::NewEditor)
-            )
-    }));
-    let _ = app.update_palette(palette_ui::Action::Close);
+    let offered = |app: &mut Cagents| {
+        let _ = app.update_palette(palette_ui::Action::Open);
+        let _ = app.update_palette(palette_ui::Action::Query("new editor".into()));
+        let offered = app.palette_entries().iter().any(|(label, _, message)| {
+            label == "New editor"
+                && matches!(
+                    message,
+                    Message::RunCommand(workspace_widget::GlobalShortcut::NewEditor)
+                )
+        });
+        let _ = app.update_palette(palette_ui::Action::Close);
+        offered
+    };
+    assert!(!offered(&mut app), "nothing to open on, so not offered");
 
-    let worktree = PathBuf::from("/solo");
-    let project = ProjectId::new();
-    app.sidebar_model.projects.push(SidebarProject::new(
-        project,
-        RepositoryId::new(),
-        "solo".into(),
-        worktree.clone(),
-        vec![SidebarWorktree::from_durable(
-            WorktreeId::new(),
-            worktree.clone(),
-            None,
-        )],
-        Vec::new(),
-    ));
+    let (_, main, _) = editor_scope_project(&mut app);
+    assert_eq!(
+        app.editor_unavailable_reason(),
+        "Select a worktree in the sidebar to browse its files"
+    );
+    app.terminal_working_directories
+        .insert(opener, "/elsewhere".into());
     assert!(app.sidebar_state.sync_active_worktree(
         &app.sidebar_model,
         &SidebarFocus::Repository {
-            worktree: worktree.clone(),
+            worktree: main.clone(),
         },
     ));
+    assert!(offered(&mut app));
     let mut frames = AppFrames::new();
     let run = app.update(Message::RunCommand(
         workspace_widget::GlobalShortcut::NewEditor,
@@ -5272,7 +5292,7 @@ fn palette_new_editor_runs_the_new_tab_editor() {
     let editor = app.workspace.focused().expect("the editor is focused");
     assert!(matches!(
         app.card_state(editor).map(|card| &card.kind),
-        Some(CardKind::Repository(view)) if view.worktree == worktree
+        Some(CardKind::Repository(view)) if view.worktree == main
     ));
 }
 
@@ -6086,6 +6106,7 @@ fn modal_rejects_editor_input_but_accepts_async_repository_completions() {
     ));
     for message in [
         Message::NewTerminal,
+        Message::NewEditor,
         Message::NewBrowser,
         Message::FocusCard(card),
         Message::ResizeCard { card, width: 640.0 },
