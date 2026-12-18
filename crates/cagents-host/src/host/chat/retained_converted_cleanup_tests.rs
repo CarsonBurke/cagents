@@ -162,7 +162,10 @@ fn pending_converted_cleanup_preserves_independent_terminal_worker() {
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap());
     let (mut spec, adapter) = chat::protocol::create(&source.launch).unwrap();
     spec.execution = Some(context.clone());
-    let prepared = adapter.prepared_launch_identity().unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
     let environment = spec.environment.clone();
     let pending =
         Handle::start_remote_owned(spec, source.clone(), prepared, environment, |_| {}).unwrap();

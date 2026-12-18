@@ -12,7 +12,7 @@ fn pre_pinning_startup_drains_old_receipts_and_keeps_legacy_seals() {
         "source": source,
         "program": "claude",
         "arguments": [],
-        "prepared_identity": adapter.prepared_launch_identity().unwrap(),
+        "prepared_identity": adapter.provider_metadata().prepared_claude_identity().unwrap(),
         "environment": {},
         "working_directory": "/",
         "directory_fd": null,
@@ -162,7 +162,10 @@ fn required_scope_refusal_blocks_launch_and_unavailable_scope_allows_startup() {
             .find_map(|argument| argument.strip_prefix("--session-id="))
             .expect("fresh Claude launch must issue a session ID")
             .to_owned();
-        let prepared = adapter.prepared_launch_identity().unwrap();
+        let prepared = adapter
+            .provider_metadata()
+            .prepared_claude_identity()
+            .unwrap();
         Startup {
             protocol,
             source: source.clone(),
@@ -398,7 +401,7 @@ while IFS= read -r frame; do :; done
             session_id,
             orphaned.to_string_lossy().into_owned(),
         ],
-        prepared_identity: adapter.prepared_launch_identity().unwrap(),
+        prepared_identity: adapter.provider_metadata().prepared_claude_identity().unwrap(),
         environment: source.launch.recipe.environment.clone(),
         working_directory: cwd.clone(),
         directory_fd: None,
@@ -859,7 +862,8 @@ fn removed_or_replaced_home_can_only_adopt_the_exact_helper_for_close() {
         let prepared = chat::protocol::create(&source.launch)
             .unwrap()
             .1
-            .prepared_launch_identity()
+            .provider_metadata()
+            .prepared_claude_identity()
             .unwrap();
         let mut spec = ProcessSpec::from(&source.launch.recipe);
         spec.execution = Some(Arc::new(ExecutionContext::capture(&cwd).unwrap()));
@@ -1083,7 +1087,10 @@ exec /bin/sleep 60
     uuid::Uuid::parse_str(&issued_session).unwrap();
     let public_arguments = spec.arguments.clone();
     assert!(spec.execution.is_none()); // ordinary, no inherited startup directory FD
-    let prepared = adapter.prepared_launch_identity().unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
     struct Owner(RemoteActor);
     impl Drop for Owner {
         fn drop(&mut self) {
@@ -1253,7 +1260,8 @@ fn helper_restores_descriptor_seal_before_any_provider_exec() {
     let prepared = chat::protocol::create(&source.launch)
         .unwrap()
         .1
-        .prepared_launch_identity()
+        .provider_metadata()
+        .prepared_claude_identity()
         .unwrap();
     let mut spec = ProcessSpec::from(&source.launch.recipe);
     spec.execution = Some(context.clone());
@@ -4189,7 +4197,8 @@ done"#;
     let prepared = chat::protocol::create(&source.launch)
         .unwrap()
         .1
-        .prepared_launch_identity()
+        .provider_metadata()
+        .prepared_claude_identity()
         .unwrap();
     let mut spec = ProcessSpec::from(&source.launch.recipe);
     spec.arguments = vec!["-c".into(), script.into()];

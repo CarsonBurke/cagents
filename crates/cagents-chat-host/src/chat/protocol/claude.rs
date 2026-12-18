@@ -5931,8 +5931,10 @@ impl Claude {
 }
 
 impl Adapter for Claude {
-    fn prepared_launch_identity(&self) -> Option<PreparedIdentity> {
-        self.prepared_identity.clone()
+    fn provider_metadata(&self) -> super::ProviderMetadata {
+        super::ProviderMetadata::Claude {
+            prepared_identity: self.prepared_identity.clone(),
+        }
     }
 
     fn approval_line(&self, request: &Request) -> Option<chat::ApprovalLine> {
@@ -5987,15 +5989,22 @@ impl Adapter for Claude {
     fn initialization_pending(&self) -> bool {
         !self.history_only && !self.ready
     }
-    fn stopped_claude_settings(&self) -> Option<ResumeSettings> {
+    fn stopped_continuity(&self) -> super::StoppedContinuity {
         // A failed restart may have confirmed its session on another frame.
         // Keep the last complete overlay for a retry if only part was applied.
         let settings = if self.ready {
             &self.settings
         } else {
-            &self.prepared_identity.as_ref()?.settings
+            let Some(prepared) = self.prepared_identity.as_ref() else {
+                return super::StoppedContinuity::None;
+            };
+            &prepared.settings
         };
-        (!settings.is_empty()).then(|| settings.clone())
+        if settings.is_empty() {
+            super::StoppedContinuity::None
+        } else {
+            super::StoppedContinuity::Claude(settings.clone())
+        }
     }
     fn outcome_pending(&self) -> bool {
         !self.deferred_attention.is_empty()

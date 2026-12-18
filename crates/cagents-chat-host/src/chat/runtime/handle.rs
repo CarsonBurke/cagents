@@ -1226,10 +1226,10 @@ impl Handle {
         match &self.0 {
             Owner::Local(local) if local.is_completed() => local
                 .0
-                .stopped_antigravity_policy
+                .stopped_continuity
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .clone(),
+                .antigravity_policy(),
             _ => None,
         }
     }

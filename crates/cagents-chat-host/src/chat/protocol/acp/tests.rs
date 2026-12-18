@@ -6866,7 +6866,10 @@ fn a_turn_refused_for_its_sign_in_requires_an_external_check() {
     let resumed = resume(&mut acp, &failure).unwrap();
     assert!(resumed.writes.is_empty());
     assert!(resumed.events.is_empty());
-    assert_eq!(acp.antigravity_login_version(), Some("1.5.22"));
+    assert_eq!(
+        acp.provider_metadata().antigravity_login_version(),
+        Some("1.5.22")
+    );
     // Not while a turn runs.
     prompt(&mut acp, "Again");
     assert!(resume(&mut acp, &failure).is_err());
@@ -7535,13 +7538,25 @@ fn stopped_antigravity_ignores_early_mode_reports_and_refuses_unconfirmed_live_c
     });
     acp.config.learn(&agy_new());
     assert_eq!(acp.config.current_mode(), Some("default"));
-    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+    assert_eq!(
+        acp.stopped_continuity()
+            .antigravity_policy()
+            .unwrap()
+            .mode(),
+        "plan"
+    );
 
     acp.config.mode_changed("plan");
     acp.become_ready(&mut Step::default());
-    assert_eq!(acp.stopped_antigravity_policy().unwrap().mode(), "plan");
+    assert_eq!(
+        acp.stopped_continuity()
+            .antigravity_policy()
+            .unwrap()
+            .mode(),
+        "plan"
+    );
     acp.config.mode_changed("auto");
-    assert!(acp.stopped_antigravity_policy().is_none());
+    assert!(acp.stopped_continuity().antigravity_policy().is_none());
 }
 
 /// Antigravity's ACP server reports `default` whether or not it was told to

@@ -3626,7 +3626,7 @@ impl Acp {
                 if chat::sign_in_needs_update(crate::agent::Provider::Antigravity, &failure) {
                     return Err("Update Antigravity before resuming this conversation".into());
                 }
-                if self.antigravity_login_version().is_none() {
+                if self.login_version().is_none() {
                     return Err("The running Antigravity version could not be verified".into());
                 }
                 if expected.is_some_and(|identity| {
@@ -3735,28 +3735,13 @@ impl Acp {
             }
         }
     }
-}
 
-impl Adapter for Acp {
-    fn expendable_write(&self, frame: &Value) -> bool {
-        frame["method"] == "session/list"
-            && frame["id"]
-                .as_u64()
-                .and_then(|id| self.pending.get(&id))
-                .is_some_and(|request| matches!(request, Pending::ListTitle { .. }))
+    fn login_version(&self) -> Option<&str> {
+        self.profile.rereads_sign_in.then_some(())?;
+        self.agent_version.as_deref()
     }
 
-    fn antigravity_transcript_home(&self) -> Option<AntigravityTranscriptHome> {
-        self.antigravity_records
-            .as_ref()
-            .map(|records| records.pinned_home())
-    }
-
-    fn antigravity_startup_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
-        self.antigravity_startup_policy.clone()
-    }
-
-    fn stopped_antigravity_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
+    fn stopped_policy(&self) -> Option<antigravity::StartupPermissionPolicy> {
         let mut policy = self.antigravity_startup_policy.clone()?;
         if let Some(mode) = self.antigravity_authorized_mode.as_ref() {
             if !self.bypass
@@ -3772,6 +3757,34 @@ impl Adapter for Acp {
             policy.mode.clone_from(mode);
         }
         Some(policy)
+    }
+}
+
+impl Adapter for Acp {
+    fn expendable_write(&self, frame: &Value) -> bool {
+        frame["method"] == "session/list"
+            && frame["id"]
+                .as_u64()
+                .and_then(|id| self.pending.get(&id))
+                .is_some_and(|request| matches!(request, Pending::ListTitle { .. }))
+    }
+
+    fn provider_metadata(&self) -> super::ProviderMetadata {
+        super::ProviderMetadata::Antigravity {
+            transcript_home: self
+                .antigravity_records
+                .as_ref()
+                .map(|records| records.pinned_home()),
+            startup_policy: self.antigravity_startup_policy.clone(),
+            login_version: self.login_version().map(str::to_owned),
+        }
+    }
+
+    fn stopped_continuity(&self) -> super::StoppedContinuity {
+        self.stopped_policy().map_or(
+            super::StoppedContinuity::None,
+            super::StoppedContinuity::Antigravity,
+        )
     }
 
     fn delegation_restriction(&self) -> Option<crate::agent_execution::permission::Restriction> {
@@ -3883,11 +3896,6 @@ impl Adapter for Acp {
         !matches!(self.stage, Stage::Ready | Stage::Failed)
     }
 
-    fn antigravity_login_version(&self) -> Option<&str> {
-        self.profile.rereads_sign_in.then_some(())?;
-        self.agent_version.as_deref()
-    }
-
     fn first_model_pending(&self) -> bool {
         self.first_model_deadline.is_some()
     }
@@ -3913,7 +3921,7 @@ impl Adapter for Acp {
     }
 
     fn can_reopen_after_idle_retirement(&self) -> bool {
-        self.load_session && self.stopped_antigravity_policy().is_some()
+        self.load_session && self.stopped_policy().is_some()
     }
 
     fn control_pending(&self) -> bool {
