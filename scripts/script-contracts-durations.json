@@ -37,6 +37,7 @@
   "fixture home guard": 13,
   "Cargo artifacts": 1,
   "vendored checkout-cache hooks": 1,
+  "vendored patch inventory": 1,
   "libghostty-vt release pin": 1,
   "lane warnings": 2,
   "script contracts": 3,
