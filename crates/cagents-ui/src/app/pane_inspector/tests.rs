@@ -1,0 +1,2317 @@
+use super::*;
+
+/// A pane's inspector toggle is a pressed toggle with a fixed name: an
+/// open inspector stays announced, and drawn, as on while a dialog
+/// disables the toggle.
+#[test]
+fn the_inspector_toggle_stays_pressed_while_a_dialog_disables_it() {
+    use iced_accessibility::accesskit::Toggled;
+    let card = CardId::new();
+    for modal_open in [false, true] {
+        for (open, toggled) in [(true, Toggled::True), (false, Toggled::False)] {
+            let nodes = super::super::tests::accessible_nodes(
+                &mut pane_inspector_toggle_view(
+                    card,
+                    widget::Id::new("inspector.toggle"),
+                    open,
+                    None,
+                    modal_open,
+                ),
+                &crate::ui_controls::accessibility_probe::headless_renderer(),
+                iced::Size::new(200.0, 200.0),
+            );
+            let toggle = nodes
+                .iter()
+                .map(|node| node.node())
+                .find(|node| node.toggled().is_some())
+                .expect("a toggle");
+            assert_eq!(
+                toggle.toggled(),
+                Some(toggled),
+                "open {open}, dialog {modal_open}"
+            );
+            assert!(
+                toggle
+                    .label()
+                    .is_some_and(|name| name.starts_with("Toggle inspector")),
+                "open {open}: {:?}",
+                toggle.label()
+            );
+        }
+    }
+}
+
+/// What a card is, for [`an_incremental_sync_reaches_what_a_full_one_does`].
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Page,
+    Browser,
+    Pane,
+}
+
+/// The window an incremental and a full sync both catch up with.
+struct Window {
+    cards: Vec<(CardId, Kind)>,
+    strip: Vec<CardId>,
+    narrow: HashSet<CardId>,
+    on_screen: HashSet<CardId>,
+    focused: Option<CardId>,
+    browsers_available: bool,
+    source: Arc<WorkspaceState>,
+    geometry: u64,
+}
+
+impl Window {
+    fn availability(&self, card: CardId) -> Availability {
+        match self.cards.iter().find(|(id, _)| *id == card) {
+            Some((_, Kind::Page)) => Availability::Never,
+            Some((_, Kind::Browser)) if !self.browsers_available => Availability::Unavailable,
+            _ => Availability::Available,
+        }
+    }
+
+    fn sync_incremental(&self, inspectors: &mut PaneInspectors) {
+        inspectors.sync_incremental(
+            &self.source,
+            SyncInputs {
+                focused: self.focused,
+                browsers_available: self.browsers_available,
+                geometry: self.geometry,
+            },
+            || {
+                self.cards
+                    .iter()
+                    .map(|(card, _)| (*card, self.availability(*card)))
+                    .collect()
+            },
+            || self.strip.iter().copied(),
+            |card| self.narrow.contains(&card),
+            self.on_screen.iter().copied(),
+            |card| self.on_screen.contains(&card),
+            |card| self.cards.iter().position(|(id, _)| *id == card),
+        );
+    }
+
+    fn sync(&self, inspectors: &mut PaneInspectors) {
+        let cards: Vec<CardId> = self.cards.iter().map(|(card, _)| *card).collect();
+        inspectors.sync(
+            &cards,
+            self.focused,
+            |card| self.availability(card),
+            |card| self.narrow.contains(&card),
+            |card| self.on_screen.contains(&card),
+        );
+    }
+
+    /// The durable cards changed, as copy-on-write gives them a new
+    /// address.
+    fn cards_changed(&mut self) {
+        self.source = Arc::new(WorkspaceState::default());
+    }
+}
+
+#[test]
+fn an_incremental_sync_reaches_what_a_full_one_does() {
+    // SplitMix64, so a failing sequence replays from its seed.
+    let mut seed: u64 = 0x5eed_1a5e;
+    let mut next = move |bound: usize| {
+        seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = seed;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((z ^ (z >> 31)) % bound as u64) as usize
+    };
+    for run in 0..40 {
+        let saved = cards(6);
+        let kinds = [Kind::Pane, Kind::Pane, Kind::Browser, Kind::Page];
+        let mut window = Window {
+            cards: saved.iter().map(|card| (*card, kinds[next(4)])).collect(),
+            strip: Vec::new(),
+            narrow: HashSet::new(),
+            on_screen: HashSet::new(),
+            focused: None,
+            browsers_available: next(2) == 0,
+            source: Arc::new(WorkspaceState::default()),
+            geometry: 0,
+        };
+        window.strip = window.cards.iter().map(|(card, _)| *card).take(4).collect();
+        window.focused = window.strip.first().copied();
+        let (open, legacy) = match run % 3 {
+            0 => (Some(saved[..3].to_vec()), false),
+            1 => (None, true),
+            _ => (None, false),
+        };
+        let by_default = run % 2 == 0;
+        let mut incremental =
+            PaneInspectors::restore(open.clone(), legacy).with_default(by_default);
+        let mut full = PaneInspectors::restore(open, legacy).with_default(by_default);
+        let now = Instant::now();
+        for step in 0..200 {
+            match next(14) {
+                0 => {
+                    let card = CardId::new();
+                    let source = window.cards[next(window.cards.len())].0;
+                    incremental.inherit(source, card);
+                    full.inherit(source, card);
+                    window.cards.push((card, kinds[next(4)]));
+                    if next(2) == 0 {
+                        window.strip.push(card);
+                        window.geometry += 1;
+                    }
+                    window.cards_changed();
+                }
+                1 if window.cards.len() > 2 => {
+                    let (card, _) = window.cards.remove(next(window.cards.len()));
+                    if let Some(index) = window.strip.iter().position(|id| *id == card) {
+                        window.strip.remove(index);
+                        window.geometry += 1;
+                    }
+                    window.narrow.remove(&card);
+                    window.on_screen.remove(&card);
+                    if window.focused == Some(card) {
+                        window.focused = window.strip.first().copied();
+                    }
+                    window.cards_changed();
+                }
+                2 => {
+                    window.focused = (next(5) > 0)
+                        .then(|| window.cards[next(window.cards.len())].0)
+                        .filter(|card| window.strip.contains(card));
+                }
+                3 if !window.strip.is_empty() => {
+                    let card = window.strip[next(window.strip.len())];
+                    if !window.narrow.remove(&card) {
+                        window.narrow.insert(card);
+                    }
+                    window.geometry += 1;
+                }
+                4 if !window.strip.is_empty() => {
+                    let card = window.strip[next(window.strip.len())];
+                    if !window.on_screen.remove(&card) {
+                        window.on_screen.insert(card);
+                    }
+                }
+                5 => window.browsers_available = !window.browsers_available,
+                6 | 7 => {
+                    let card = window.cards[next(window.cards.len())].0;
+                    if window.availability(card) == Availability::Available {
+                        let open = next(3) > 0;
+                        let narrow = window.narrow.contains(&card);
+                        let at = now + Duration::from_millis(step);
+                        incremental.set_open(card, open, narrow, None, at);
+                        full.set_open(card, open, narrow, None, at);
+                    }
+                }
+                8 => {
+                    let at = now + Duration::from_millis(step) + DIALOG_TRANSITION_DURATION;
+                    incremental.advance(at);
+                    full.advance(at);
+                }
+                // A pane leaves the strip, as a scope switch takes it
+                // off screen, or comes back. Outside the strip it has no
+                // width, so it is never narrow: only `constrained`
+                // brings a narrowed pane that left back into the sync.
+                9 => {
+                    let card = window.cards[next(window.cards.len())].0;
+                    if let Some(index) = window.strip.iter().position(|id| *id == card) {
+                        window.strip.remove(index);
+                        window.narrow.remove(&card);
+                        window.on_screen.remove(&card);
+                        if window.focused == Some(card) {
+                            window.focused = window.strip.first().copied();
+                        }
+                    } else {
+                        window.strip.push(card);
+                    }
+                    window.geometry += 1;
+                }
+                // The default flips, as Settings does.
+                11 => {
+                    let open = !incremental.open_by_default;
+                    incremental.set_open_by_default(open, |card| window.availability(card));
+                    full.set_open_by_default(open, |card| window.availability(card));
+                }
+                // A deferred inspector is shown, or Escape defers
+                // again what was shown.
+                12 => {
+                    let card = window.cards[next(window.cards.len())].0;
+                    let at = now + Duration::from_millis(step);
+                    if next(2) == 0 {
+                        incremental.expand(card, None, at);
+                        full.expand(card, None, at);
+                    } else {
+                        incremental.collapse(card, None, at);
+                        full.collapse(card, None, at);
+                    }
+                }
+                // A card changes kind under the same card list.
+                10 => {
+                    let index = next(window.cards.len());
+                    window.cards[index].1 = kinds[next(4)];
+                    window.cards_changed();
+                }
+                _ => window.cards_changed(),
+            }
+            window.sync_incremental(&mut incremental);
+            window.sync(&mut full);
+            assert_eq!(
+                incremental.projection_view(),
+                full.projection_view(),
+                "run {run}, step {step}",
+            );
+        }
+    }
+}
+
+fn cards(count: usize) -> Vec<CardId> {
+    (0..count).map(|_| CardId::new()).collect()
+}
+
+fn open(inspectors: &mut PaneInspectors, card: CardId) {
+    let now = Instant::now();
+    assert!(inspectors.set_open(card, true, false, None, now));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+}
+
+fn close(inspectors: &mut PaneInspectors, card: CardId) {
+    let now = Instant::now();
+    assert!(inspectors.set_open(card, false, false, None, now));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+}
+
+#[test]
+fn each_pane_opens_and_closes_its_own_inspector() {
+    let panes = cards(2);
+    let mut inspectors = PaneInspectors::default();
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(!inspectors.is_open(panes[0]) && !inspectors.is_open(panes[1]));
+    open(&mut inspectors, panes[0]);
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(inspectors.is_open(panes[0]));
+    assert!(!inspectors.is_open(panes[1]), "the other pane stays closed");
+    // Focus moving to the other pane leaves both as they were.
+    inspectors.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(inspectors.is_open(panes[0]) && !inspectors.is_open(panes[1]));
+}
+
+#[test]
+fn a_pane_opened_from_another_copies_its_inspector() {
+    let panes = cards(1);
+    let mut inspectors = PaneInspectors::default();
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    open(&mut inspectors, panes[0]);
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    let split = CardId::new();
+    inspectors.inherit(panes[0], split);
+    // Saved before the workspace brings it, it is saved open.
+    assert_eq!(inspectors.saved(|_| true).len(), 2);
+    let both = [panes[0], split];
+    inspectors.sync(
+        &both,
+        Some(split),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(
+        inspectors.is_open(split),
+        "copied from the pane it came from"
+    );
+
+    // From a pane with its inspector closed, the new pane's is closed,
+    // and a pane merely opened beside an open one is closed too.
+    let mut inspectors = PaneInspectors::default();
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    let split = CardId::new();
+    inspectors.inherit(panes[0], split);
+    inspectors.sync(
+        &[panes[0], split],
+        Some(split),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(!inspectors.is_open(split));
+    open(&mut inspectors, panes[0]);
+    let beside = CardId::new();
+    inspectors.sync(
+        &[panes[0], split, beside],
+        Some(beside),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(!inspectors.is_open(beside));
+}
+
+#[test]
+fn open_inspectors_survive_a_restart_and_a_legacy_window_keeps_its_one() {
+    let panes = cards(3);
+    let mut inspectors = PaneInspectors::default();
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    open(&mut inspectors, panes[2]);
+    let saved = inspectors.saved(|_| true);
+    assert_eq!(saved, vec![panes[2]]);
+
+    // The workspace may arrive after the window view.
+    let mut restored = PaneInspectors::restore(Some(saved), false);
+    restored.sync(&[], None, |_| Availability::Available, |_| false, |_| true);
+    restored.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(restored.is_open(panes[2]));
+    assert!(!restored.is_open(panes[0]) && !restored.is_open(panes[1]));
+    // A pane saved open but not yet seen is still saved open.
+    let unseen = PaneInspectors::restore(Some(vec![panes[1]]), false);
+    assert_eq!(unseen.saved(|_| true), vec![panes[1]]);
+
+    // A window saved with its one inspector open opens the focused
+    // pane's; one saved closed opens none.
+    let mut legacy = PaneInspectors::restore(None, true);
+    legacy.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(legacy.is_open(panes[1]));
+    assert!(!legacy.is_open(panes[0]) && !legacy.is_open(panes[2]));
+    let mut closed = PaneInspectors::restore(None, false);
+    closed.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(panes.iter().all(|pane| !closed.is_open(*pane)));
+}
+
+#[test]
+fn inspectors_open_by_default_until_the_user_closes_one_and_that_choice_is_kept() {
+    let panes = cards(3);
+    let sync = |inspectors: &mut PaneInspectors, cards: &[CardId]| {
+        inspectors.sync(
+            cards,
+            cards.first().copied(),
+            |_| Availability::Available,
+            |_| false,
+            |_| true,
+        );
+    };
+    let mut inspectors = PaneInspectors::default().with_default(true);
+    sync(&mut inspectors, &panes);
+    assert!(panes.iter().all(|pane| inspectors.is_open(*pane)));
+    assert_eq!(
+        inspectors.choices(|_| true),
+        Choices::default(),
+        "following the default is not a choice"
+    );
+    close(&mut inspectors, panes[1]);
+    sync(&mut inspectors, &panes);
+    assert!(!inspectors.is_open(panes[1]));
+    let choices = inspectors.choices(|_| true);
+    assert_eq!(choices.closed, vec![panes[1]]);
+    assert!(choices.opened.is_empty());
+
+    // After a restart the closed pane stays closed and the rest follow
+    // the default, whether the workspace arrives before or after.
+    let mut restored = PaneInspectors::restore_choices(choices.clone()).with_default(true);
+    sync(&mut restored, &[]);
+    sync(&mut restored, &panes);
+    assert!(!restored.is_open(panes[1]));
+    assert!(restored.is_open(panes[0]) && restored.is_open(panes[2]));
+    assert_eq!(restored.choices(|_| true), choices);
+
+    // Turning the default off closes only the panes it opened, and a
+    // pane split from one that follows it follows it too.
+    let mut chosen = PaneInspectors::default().with_default(true);
+    sync(&mut chosen, &panes);
+    // Closed, then opened again: the user's choice now.
+    close(&mut chosen, panes[0]);
+    open(&mut chosen, panes[0]);
+    chosen.set_open_by_default(false, |_| Availability::Available);
+    sync(&mut chosen, &panes);
+    assert!(chosen.is_open(panes[0]), "opened by the user");
+    assert!(!chosen.is_open(panes[1]) && !chosen.is_open(panes[2]));
+    let split = CardId::new();
+    chosen.inherit(panes[2], split);
+    sync(&mut chosen, &[panes[0], panes[1], panes[2], split]);
+    assert!(!chosen.is_open(split));
+    chosen.set_open_by_default(true, |_| Availability::Available);
+    sync(&mut chosen, &[panes[0], panes[1], panes[2], split]);
+    assert!(chosen.is_open(split) && chosen.is_open(panes[2]));
+}
+
+#[test]
+fn a_window_saved_before_inspectors_opened_by_default_closes_none_by_choice() {
+    let panes = cards(3);
+    // Inspectors were closed until opened, so the panes missing from an
+    // older save were never closed by the user: they follow the default.
+    let mut restored = PaneInspectors::restore(Some(vec![panes[2]]), false).with_default(true);
+    restored.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(panes.iter().all(|pane| restored.is_open(*pane)));
+    assert_eq!(
+        restored.choices(|_| true),
+        Choices {
+            opened: vec![panes[2]],
+            closed: Vec::new(),
+        }
+    );
+    // As does a window saved with its one inspector closed.
+    let mut legacy = PaneInspectors::restore(None, false).with_default(true);
+    legacy.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(panes.iter().all(|pane| legacy.is_open(*pane)));
+    // A page never has one, whatever the default.
+    let mut pages = PaneInspectors::default().with_default(true);
+    pages.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Never,
+        |_| false,
+        |_| true,
+    );
+    assert!(panes.iter().all(|pane| !pages.is_open(*pane)));
+}
+
+#[test]
+fn a_pane_too_narrow_closes_its_inspector_but_may_reopen_it() {
+    let panes = cards(1);
+    let pane = panes[0];
+    let mut inspectors = PaneInspectors::default();
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    open(&mut inspectors, pane);
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Available,
+        |_| true,
+        |_| true,
+    );
+    assert!(!inspectors.is_open(pane), "narrowing closes it");
+    assert!(!inspectors.is_visible(pane), "at once, without a slide");
+    assert_eq!(
+        inspectors.saved(|_| true),
+        vec![pane],
+        "a restart in a wider window brings it back"
+    );
+    // Widening brings it back.
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(inspectors.is_open(pane));
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Available,
+        |_| true,
+        |_| true,
+    );
+    assert!(!inspectors.is_open(pane));
+
+    // Reopened while narrow, it stays open, over the content.
+    assert!(inspectors.set_open(pane, true, true, None, Instant::now()));
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Available,
+        |_| true,
+        |_| true,
+    );
+    assert!(inspectors.is_open(pane) && inspectors.opened_narrow(pane));
+    // Once the pane is wide again it docks, and narrowing closes it.
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(inspectors.is_open(pane) && !inspectors.opened_narrow(pane));
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Available,
+        |_| true,
+        |_| true,
+    );
+    assert!(!inspectors.is_open(pane));
+
+    // Closed by the user, it stays closed when the pane widens.
+    let now = Instant::now();
+    assert!(inspectors.set_open(pane, true, true, None, now));
+    assert!(inspectors.set_open(pane, false, true, None, now));
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(!inspectors.is_open(pane));
+    assert!(inspectors.saved(|_| true).is_empty());
+}
+
+#[test]
+fn a_narrow_pane_defers_its_open_inspector_and_expands_it_over_the_content() {
+    let panes = cards(2);
+    let (pane, closed) = (panes[0], panes[1]);
+    // Open by default, so nothing the user chose is saved, and nothing
+    // deferring or expanding it does may make it a choice.
+    let mut inspectors = PaneInspectors::default().with_default(true);
+    let sync = |inspectors: &mut PaneInspectors, narrow: bool| {
+        inspectors.sync(
+            &panes,
+            Some(pane),
+            |_| Availability::Available,
+            |_| narrow,
+            |_| true,
+        );
+    };
+    sync(&mut inspectors, false);
+    close(&mut inspectors, closed);
+    let choices = inspectors.choices(|_| true);
+    assert!(inspectors.is_open(pane) && !inspectors.is_deferred(pane));
+
+    // Too narrow to dock, the open inspector is deferred; the one the
+    // user closed stays closed.
+    sync(&mut inspectors, true);
+    assert!(!inspectors.is_open(pane) && inspectors.is_deferred(pane));
+    assert!(!inspectors.is_visible(pane), "at once, without a slide");
+    assert!(!inspectors.is_deferred(closed));
+    assert!(!inspectors.expand(closed, None, Instant::now()));
+
+    // Shown, it expands over the content, still deferred beneath.
+    let now = Instant::now();
+    assert!(inspectors.expand(pane, None, now));
+    assert!(!inspectors.expand(pane, None, now), "already expanded");
+    sync(&mut inspectors, true);
+    assert!(inspectors.is_open(pane) && inspectors.opened_narrow(pane));
+    assert!(inspectors.is_deferred(pane));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    assert_eq!(inspectors.choices(|_| true), choices);
+
+    // Escape defers it again, sliding away over the content first.
+    let now = Instant::now();
+    assert!(inspectors.collapse(pane, None, now));
+    sync(&mut inspectors, true);
+    assert!(!inspectors.is_open(pane) && inspectors.is_visible(pane));
+    assert!(inspectors.opened_narrow(pane), "it covers the content");
+    assert!(inspectors.is_deferred(pane));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    assert!(!inspectors.is_visible(pane) && !inspectors.opened_narrow(pane));
+    assert!(inspectors.is_deferred(pane));
+    assert!(!inspectors.collapse(pane, None, now), "already collapsed");
+    assert_eq!(inspectors.choices(|_| true), choices);
+
+    // Widening docks it as it was, with nothing chosen.
+    sync(&mut inspectors, false);
+    assert!(inspectors.is_open(pane) && !inspectors.is_deferred(pane));
+    assert_eq!(inspectors.progress(pane, None), 1.0);
+    assert_eq!(inspectors.choices(|_| true), choices);
+
+    // Widened while collapsing, it docks at once rather than sliding
+    // shut and open again.
+    sync(&mut inspectors, true);
+    let now = Instant::now();
+    assert!(inspectors.expand(pane, None, now));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    assert!(inspectors.collapse(pane, None, now));
+    sync(&mut inspectors, false);
+    assert!(inspectors.is_open(pane) && !inspectors.is_animating());
+    assert_eq!(inspectors.progress(pane, None), 1.0);
+
+    // Closed by choice from over the content, it is no longer deferred.
+    sync(&mut inspectors, true);
+    assert!(inspectors.expand(pane, None, now));
+    assert!(inspectors.set_open(pane, false, true, None, now));
+    assert!(!inspectors.is_deferred(pane));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    assert!(!inspectors.is_deferred(pane) && !inspectors.opened_narrow(pane));
+
+    // Opened over the content from closed, it was never deferred, so
+    // Escape's collapse leaves it for closing instead.
+    assert!(inspectors.set_open(pane, true, true, None, now));
+    assert!(inspectors.is_open(pane) && !inspectors.is_expanded(pane));
+    assert!(!inspectors.is_deferred(pane));
+    assert!(!inspectors.collapse(pane, None, now));
+    assert!(inspectors.is_open(pane));
+
+    // An inspector with nothing to show here is not deferred either.
+    let mut inspectors = PaneInspectors::default().with_default(true);
+    inspectors.sync(
+        &panes,
+        Some(pane),
+        |_| Availability::Unavailable,
+        |_| true,
+        |_| true,
+    );
+    assert!(!inspectors.is_deferred(pane));
+    assert!(!inspectors.expand(pane, None, Instant::now()));
+}
+
+/// Showing or hiding every inspector at once makes each pane's choice
+/// as its own toggle would: a deferred inspector or one expanded over its
+/// pane goes too, a narrow pane's is deferred rather than covering its
+/// content, and each pane's own toggle works as before afterwards.
+#[test]
+fn every_inspector_opens_and_closes_at_once_as_each_panes_choice() {
+    let panes = cards(4);
+    let (docked, deferred, expanded, closed) = (panes[0], panes[1], panes[2], panes[3]);
+    let narrow = |card: CardId| card == deferred || card == expanded;
+    let mut inspectors = PaneInspectors::default().with_default(true);
+    let sync = |inspectors: &mut PaneInspectors| {
+        inspectors.sync(
+            &panes,
+            Some(docked),
+            |_| Availability::Available,
+            narrow,
+            |_| true,
+        );
+    };
+    sync(&mut inspectors);
+    close(&mut inspectors, closed);
+    let now = Instant::now();
+    assert!(inspectors.expand(expanded, None, now));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    sync(&mut inspectors);
+    assert!(inspectors.is_open(docked));
+    assert!(inspectors.is_deferred(deferred) && !inspectors.is_open(deferred));
+    assert!(inspectors.is_expanded(expanded) && inspectors.is_open(expanded));
+    assert!(panes[..3].iter().all(|card| inspectors.keeps_open(*card)));
+    assert!(!inspectors.keeps_open(closed));
+
+    // Closing them all takes the deferred and the expanded one too, each
+    // sliding from where it is drawn.
+    let all = || panes.iter().map(|card| (*card, narrow(*card)));
+    let now = Instant::now();
+    assert!(inspectors.set_all_open(all(), false, None, now));
+    sync(&mut inspectors);
+    assert!(inspectors.is_visible(docked), "it slides shut");
+    assert!(
+        inspectors.opened_narrow(expanded) && inspectors.is_visible(expanded),
+        "the expanded one keeps covering its content while it slides"
+    );
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    sync(&mut inspectors);
+    for card in &panes {
+        assert!(!inspectors.keeps_open(*card), "{card:?}");
+        assert!(!inspectors.is_visible(*card) && !inspectors.is_deferred(*card));
+        assert!(!inspectors.opened_narrow(*card) && !inspectors.is_expanded(*card));
+    }
+    // Each is the user's choice now, so it is saved and the default no
+    // longer opens it.
+    let mut choices = inspectors.choices(|_| true);
+    let mut expected = panes.clone();
+    expected.sort_unstable();
+    assert_eq!(choices.closed, expected);
+    assert!(choices.opened.is_empty());
+    inspectors.set_open_by_default(false, |_| Availability::Available);
+    inspectors.set_open_by_default(true, |_| Availability::Available);
+    assert!(panes.iter().all(|card| !inspectors.keeps_open(*card)));
+    assert!(
+        !inspectors.set_all_open(all(), false, None, now),
+        "closing them again changes nothing"
+    );
+
+    // Opening them all docks the wide pane's and defers each narrow
+    // pane's, never an overlay over its content.
+    let now = Instant::now();
+    assert!(inspectors.set_all_open(all(), true, None, now));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    sync(&mut inspectors);
+    assert!(inspectors.is_open(docked) && inspectors.is_open(closed));
+    for card in [deferred, expanded] {
+        assert!(inspectors.is_deferred(card) && !inspectors.is_open(card));
+        assert!(!inspectors.opened_narrow(card) && !inspectors.is_visible(card));
+    }
+    choices = inspectors.choices(|_| true);
+    assert_eq!(choices.opened, expected);
+    assert!(choices.closed.is_empty());
+    // Widened, the deferred ones dock.
+    inspectors.sync(
+        &panes,
+        Some(docked),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(panes.iter().all(|card| inspectors.is_open(*card)));
+
+    // Each pane's own toggle still works afterwards.
+    close(&mut inspectors, docked);
+    assert!(!inspectors.keeps_open(docked) && inspectors.keeps_open(closed));
+    open(&mut inspectors, docked);
+    assert!(inspectors.is_open(docked));
+
+    // A choice restored for a pane not yet seen gives way to the bulk
+    // choice, rather than coming back when the pane is admitted.
+    let mut restored = PaneInspectors::restore_choices(Choices {
+        opened: vec![docked],
+        closed: Vec::new(),
+    });
+    assert!(restored.set_all_open([(docked, false)], false, None, now));
+    restored.sync(
+        &[docked],
+        Some(docked),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(!restored.keeps_open(docked));
+    assert_eq!(restored.choices(|_| true).closed, vec![docked]);
+}
+
+/// Showing every inspector again while an expanded one is still sliding
+/// away leaves it covering its pane's content until the slide ends,
+/// rather than finishing it as a panel docked in a pane with no room.
+#[test]
+fn showing_all_again_mid_slide_keeps_the_closing_overlay_over_the_content() {
+    let panes = cards(1);
+    let pane = panes[0];
+    let mut inspectors = PaneInspectors::default().with_default(true);
+    let sync = |inspectors: &mut PaneInspectors| {
+        inspectors.sync(
+            &panes,
+            Some(pane),
+            |_| Availability::Available,
+            |_| true,
+            |_| true,
+        );
+    };
+    sync(&mut inspectors);
+    let now = Instant::now();
+    assert!(inspectors.expand(pane, None, now));
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    assert!(inspectors.is_expanded(pane));
+
+    let closed = Instant::now();
+    assert!(inspectors.set_all_open([(pane, true)], false, None, closed));
+    let midway = closed + DIALOG_TRANSITION_DURATION / 2;
+    let from = inspectors.progress(pane, Some(midway));
+    assert!(from > 0.0 && from < 1.0, "{from}");
+    assert!(inspectors.set_all_open([(pane, true)], true, Some(midway), midway));
+    sync(&mut inspectors);
+    assert!(inspectors.keeps_open(pane) && inspectors.is_deferred(pane));
+    assert!(
+        inspectors.opened_narrow(pane) && inspectors.is_visible(pane),
+        "it keeps covering the content while it slides"
+    );
+    assert_eq!(inspectors.progress(pane, Some(midway)), from);
+
+    inspectors.advance(midway + DIALOG_TRANSITION_DURATION);
+    sync(&mut inspectors);
+    assert!(inspectors.is_deferred(pane) && !inspectors.is_visible(pane));
+    assert!(!inspectors.opened_narrow(pane) && !inspectors.is_expanded(pane));
+}
+
+/// Hiding every inspector while the focused pane's is expanded over its
+/// content hands the keyboard to that pane's toggle, as closing that
+/// one alone does, so typing never lands in content that was hidden.
+#[test]
+fn hiding_all_returns_focus_from_the_focused_overlay_to_its_toggle() {
+    let narrow = iced::Size::new(600.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let resize = |app: &mut Cagents, width: f32| {
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(width),
+        }));
+    };
+    let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
+    resize(&mut app, 1200.0);
+    app.open_pane_inspector_now(card);
+    resize(&mut app, narrow.width);
+    let expand = app.update(Message::TogglePaneInspector(card));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Overlay)
+    );
+    let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, expand, &[]);
+    assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
+    // The overlay's own controls hold the keyboard, as after tabbing in.
+    let (_, focused) = pane_keyboard(
+        &app,
+        card,
+        narrow,
+        &mut cache,
+        iced::widget::operation::focus_next(),
+        &[],
+    );
+    assert!(
+        focused
+            .as_ref()
+            .is_some_and(|id| *id != app.pane_inspector_toggle_id(card)),
+        "{focused:?} is not a control of the overlay"
+    );
+
+    // The handler's own task, without the window save the update owes.
+    let hide = app.toggle_all_pane_inspectors();
+    let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, hide, &[]);
+    assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
+    let settled =
+        app.advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    assert!(!app.pane_inspectors.keeps_open(card));
+    assert!(!app.pane_inspectors.is_deferred(card));
+    let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, settled, &[]);
+    assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
+}
+
+/// The strip-wide toggle acts on every pane that has an inspector,
+/// leaves an application page alone, says what it would do, and is
+/// absent where no pane has an inspector.
+#[test]
+fn the_strip_toggle_skips_pages_and_hides_where_no_pane_has_an_inspector() {
+    let (mut app, terminal, page) = page_app(&CardKind::Settings);
+    assert_eq!(app.strip_inspectors_state(), Some(false));
+    assert!(app.all_inspectors_control().is_some());
+    let palette_label = |app: &Cagents| {
+        app.palette_entries()
+            .iter()
+            .find(|(_, _, message)| {
+                matches!(
+                    message,
+                    Message::RunCommand(workspace_widget::GlobalShortcut::ToggleAllInspectors)
+                )
+            })
+            .map(|(label, _, _)| label.clone())
+    };
+    assert_eq!(palette_label(&app).as_deref(), Some("Show all inspectors"));
+
+    // From the page, whose own inspector shortcut does nothing.
+    drop(app.update(Message::RunCommand(
+        workspace_widget::GlobalShortcut::ToggleAllInspectors,
+    )));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal));
+    assert!(!app.pane_inspectors.is_visible(page));
+    assert_eq!(app.strip_inspectors_state(), Some(true));
+    assert_eq!(app.saved_open_inspectors(), vec![terminal]);
+    assert_eq!(palette_label(&app).as_deref(), Some("Hide all inspectors"));
+
+    drop(app.update(Message::ToggleAllInspectors));
+    app.settle_pane_inspectors();
+    assert!(!app.pane_inspectors.is_visible(terminal));
+    assert_eq!(app.strip_inspectors_state(), Some(false));
+    assert_eq!(app.saved_inspector_choices().closed, vec![terminal]);
+
+    // The pane's own toggle still opens it.
+    drop(app.update(Message::TogglePaneInspector(terminal)));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal));
+
+    // A pane hidden while it closes is off screen, so it neither shows
+    // in the button's state nor changes with the toggle.
+    drop(app.workspace.hide_card(terminal));
+    assert_eq!(app.strip_inspectors_state(), None);
+    assert!(app.all_inspectors_control().is_none());
+    assert_eq!(palette_label(&app), None);
+    drop(app.update(Message::ToggleAllInspectors));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal));
+    drop(app.workspace.show_card(terminal));
+    assert_eq!(app.strip_inspectors_state(), Some(true));
+
+    // With no pane that has an inspector, there is nothing to toggle.
+    let mut empty = super::super::tests::context_inspector_test_app(false);
+    assert_eq!(empty.strip_inspectors_state(), None);
+    assert!(empty.all_inspectors_control().is_none());
+    assert_eq!(palette_label(&empty), None);
+    drop(empty.update(Message::ToggleAllInspectors));
+}
+
+#[test]
+fn a_wider_inspector_narrows_itself_to_its_pane_rather_than_closing() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(800.0));
+    app.open_pane_inspector_now(card);
+    // Another pane's inspector dragged to the widest.
+    app.settings.inspector_width = design::INSPECTOR_MAX_WIDTH;
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(card));
+    assert_eq!(
+        app.pane_inspector_width(card),
+        800.0 - PANE_CONTENT_MIN_WIDTH
+    );
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+
+    // Too narrow for even the narrowest, it closes, and comes back as
+    // the pane widens.
+    drop(app.workspace.resize_viewport(600.0));
+    app.sync_pane_inspectors();
+    assert!(!app.pane_inspectors.is_open(card));
+    drop(app.workspace.resize_viewport(1200.0));
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(card));
+    assert_eq!(app.pane_inspector_width(card), design::INSPECTOR_MAX_WIDTH);
+}
+
+/// Where the pane's view lays out its inspector toggle.
+fn toggle_bounds(app: &Cagents, card: CardId, size: iced::Size) -> iced::Rectangle {
+    mounted_toggle(app, card, size).expect("the pane mounts its inspector toggle")
+}
+
+/// Where the pane's view lays out its inspector toggle, if it mounts one.
+fn mounted_toggle(app: &Cagents, card: CardId, size: iced::Size) -> Option<iced::Rectangle> {
+    mounted_control(app, card, size, app.pane_inspector_toggle_id(card))
+}
+
+/// Where the pane's view lays out the focusable control `id`, if it
+/// mounts one.
+fn mounted_control(
+    app: &Cagents,
+    card: CardId,
+    size: iced::Size,
+    id: widget::Id,
+) -> Option<iced::Rectangle> {
+    use cosmic::iced::advanced::widget::{Operation, Tree, operation::Focusable};
+    use cosmic::iced::advanced::{Layout, layout};
+
+    struct Find(widget::Id, Option<iced::Rectangle>);
+    impl Operation for Find {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            if id == Some(&self.0) {
+                self.1 = Some(bounds);
+            }
+        }
+    }
+
+    let renderer = super::super::tests::headless_renderer();
+    let mut element = app.card_view(card, true, false);
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let mut find = Find(id, None);
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+    find.1
+}
+
+/// Runs `task`'s focus changes against the pane's mounted view, then
+/// delivers `events` to it, as the native runtime does, keeping widget
+/// state in `cache` from one call to the next. Returns what the view
+/// published and the control left with focus.
+pub(in crate::app) fn pane_keyboard(
+    app: &Cagents,
+    card: CardId,
+    size: iced::Size,
+    cache: &mut cosmic::iced::runtime::user_interface::Cache,
+    task: Task<Message>,
+    events: &[iced::Event],
+) -> (Vec<Message>, Option<widget::Id>) {
+    pane_input(
+        app,
+        card,
+        size,
+        cache,
+        task,
+        events,
+        iced::mouse::Cursor::Unavailable,
+    )
+}
+
+pub(in crate::app) fn pane_input(
+    app: &Cagents,
+    card: CardId,
+    size: iced::Size,
+    cache: &mut cosmic::iced::runtime::user_interface::Cache,
+    task: Task<Message>,
+    events: &[iced::Event],
+    cursor: iced::mouse::Cursor,
+) -> (Vec<Message>, Option<widget::Id>) {
+    use cosmic::iced::advanced::widget::{Operation, operation};
+    use cosmic::iced::futures::StreamExt;
+    use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+
+    struct Focused(Option<widget::Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            _: iced::Rectangle,
+            state: &mut dyn operation::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let mut renderer = super::super::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        app.card_view(card, true, false),
+        size,
+        std::mem::replace(cache, Cache::new()),
+        &mut renderer,
+    );
+    iced::futures::executor::block_on(async {
+        let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+            return;
+        };
+        while let Some(action) = stream.next().await {
+            if let iced::runtime::Action::Widget(mut operation) = action {
+                loop {
+                    ui.operate(&renderer, operation.as_mut());
+                    match operation.finish() {
+                        operation::Outcome::Chain(next) => operation = next,
+                        _ => break,
+                    }
+                }
+            }
+        }
+    });
+    let mut messages = Vec::new();
+    let mut clipboard = iced::advanced::clipboard::Null;
+    drop(ui.update(events, cursor, &mut renderer, &mut clipboard, &mut messages));
+    let mut focused = Focused(None);
+    ui.operate(&renderer, &mut focused);
+    *cache = ui.into_cache();
+    (messages, focused.0)
+}
+
+#[test]
+fn pressing_the_content_beneath_an_overlay_puts_it_back() {
+    use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+    let narrow = iced::Size::new(600.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    for width in [1200.0, narrow.width] {
+        if width == narrow.width {
+            app.open_pane_inspector_now(card);
+        }
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(width),
+        }));
+    }
+    drop(app.update(Message::TogglePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Overlay)
+    );
+
+    let press = |at: iced::Point| {
+        let mut renderer = super::super::tests::headless_renderer();
+        let mut ui = UserInterface::build(
+            app.card_view(card, true, false),
+            narrow,
+            Cache::new(),
+            &mut renderer,
+        );
+        let mut messages = Vec::new();
+        drop(ui.update(
+            &[
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )),
+            ],
+            iced::mouse::Cursor::Available(at),
+            &mut renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut messages,
+        ));
+        messages
+            .iter()
+            .any(|message| matches!(message, Message::ClosePaneInspector(id) if *id == card))
+    };
+    // The card is as tall as what it holds, so the pane's foot is the
+    // dimmed content, which answers the press as Escape does, and
+    // nothing of the content beneath it.
+    assert!(press(iced::Point::new(
+        narrow.width / 2.0,
+        narrow.height - 4.0
+    )));
+    // The card's own top edge, between its controls, does not.
+    assert!(!press(iced::Point::new(narrow.width / 2.0, CARD_GAP + 1.0)));
+}
+
+#[test]
+fn a_docked_card_floats_on_the_panes_surface_not_the_window() {
+    use cosmic::iced::advanced::{
+        Renderer as _,
+        renderer::{self, Headless as _},
+    };
+    use cosmic::iced::runtime::user_interface::{Cache, UserInterface};
+    let size = iced::Size::new(1200.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(size.width),
+    }));
+    app.open_pane_inspector_now(card);
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+    let mut renderer = super::super::tests::headless_renderer();
+    let mut ui = UserInterface::build(
+        app.card_view(card, true, false),
+        size,
+        Cache::new(),
+        &mut renderer,
+    );
+    renderer.reset(iced::Rectangle::with_size(size));
+    let theme = cosmic::theme::active();
+    ui.draw(
+        &mut renderer,
+        &theme,
+        &renderer::Style::default(),
+        iced::mouse::Cursor::Unavailable,
+    );
+    // The window beneath the pane is cleared to transparent, as a
+    // frosted window's background lets the desktop through.
+    let pixels = renderer.screenshot(
+        iced::Size::new(size.width as u32, size.height as u32),
+        1.0,
+        iced::Color::TRANSPARENT,
+    );
+    let surface = iced::Color::from(theme.cosmic().bg_color()).into_rgba8();
+    let at = |x: f32, y: f32| {
+        let start = ((y as usize) * size.width as usize + x as usize) * 4;
+        [
+            pixels[start],
+            pixels[start + 1],
+            pixels[start + 2],
+            pixels[start + 3],
+        ]
+    };
+    // Below the card, which is as tall as its content, and in the gap
+    // beside it: the slot is the pane's, so it shows the pane's surface.
+    let width = app.pane_inspector_width(card);
+    for (x, y) in [
+        (size.width - width / 2.0, size.height - 40.0),
+        (size.width - width + CARD_GAP / 2.0, size.height / 2.0),
+    ] {
+        let pixel = at(x, y);
+        assert!(
+            pixel
+                .iter()
+                .zip(surface)
+                .all(|(drawn, wanted)| drawn.abs_diff(wanted) <= 2),
+            "the slot at ({x}, {y}) is {pixel:?}, not the pane's {surface:?}"
+        );
+    }
+}
+
+#[test]
+fn escape_returns_focus_to_the_toggle_of_a_deferred_inspector() {
+    use cosmic::iced::keyboard::{self, Key, Modifiers, key::Named};
+    let narrow = iced::Size::new(600.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let resize = |app: &mut Cagents, width: f32| {
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(width),
+        }));
+    };
+    let escape = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        modified_key: Key::Named(Named::Escape),
+        key: Key::Named(Named::Escape),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: false,
+    });
+    // One window's widget state, kept through the whole sequence.
+    let mut cache = cosmic::iced::runtime::user_interface::Cache::new();
+
+    // Open where it docks, then deferred by a narrower pane.
+    resize(&mut app, 1200.0);
+    app.open_pane_inspector_now(card);
+    resize(&mut app, narrow.width);
+    assert!(app.pane_inspectors.is_deferred(card));
+    drop(pane_keyboard(
+        &app,
+        card,
+        narrow,
+        &mut cache,
+        Task::none(),
+        &[],
+    ));
+
+    // Shown over the content, its toggle there takes the keyboard.
+    let expand = app.update(Message::TogglePaneInspector(card));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_expanded(card));
+    let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, expand, &[]);
+    assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
+
+    // Escape there slides the panel away, and the pane's own toggle
+    // takes the keyboard, as it does once a panel closes.
+    let (messages, _) = pane_keyboard(&app, card, narrow, &mut cache, Task::none(), &[escape]);
+    let escape = messages
+        .into_iter()
+        .find(|message| matches!(message, Message::ClosePaneInspector(id) if *id == card))
+        .expect("Escape in the overlay closes it");
+    let sliding = app.update(escape);
+    drop(pane_keyboard(&app, card, narrow, &mut cache, sliding, &[]));
+    let settled =
+        app.advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    assert!(app.pane_inspectors.is_deferred(card));
+    assert_eq!(app.pane_inspector_layout(card), None);
+    let (_, focused) = pane_keyboard(&app, card, narrow, &mut cache, settled, &[]);
+    assert_eq!(focused, Some(app.pane_inspector_toggle_id(card)));
+}
+
+#[test]
+fn the_toggle_sits_in_the_panes_top_right_corner_however_the_inspector_is_drawn() {
+    // Within the inset of the floating toggle or the header's gutter.
+    const CORNER: f32 = 2.0 * space::S;
+    let size = iced::Size::new(600.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(size.width));
+    assert!(app.pane_too_narrow(card));
+    let in_corner = |bounds: iced::Rectangle, state: &str| {
+        assert!(
+            bounds.width > 0.0 && bounds.height > 0.0,
+            "{state}: the toggle is drawn: {bounds:?}"
+        );
+        assert!(
+            size.width - bounds.x - bounds.width <= CORNER,
+            "{state}: at the pane's right edge: {bounds:?}"
+        );
+        assert!(bounds.y <= CORNER, "{state}: at its top: {bounds:?}");
+    };
+    in_corner(toggle_bounds(&app, card, size), "closed");
+    // Reopened in the narrow pane, over its content.
+    app.open_pane_inspector_now(card);
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Overlay)
+    );
+    in_corner(toggle_bounds(&app, card, size), "over the content");
+    // Docked beside the content of a wider pane.
+    let size = iced::Size::new(1200.0, 800.0);
+    drop(app.workspace.resize_viewport(size.width));
+    app.sync_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+    in_corner(toggle_bounds(&app, card, size), "docked");
+}
+
+/// The open inspector's panel and every focusable control the pane
+/// lays out, as `(id, bounds)`.
+fn panel_and_controls(
+    app: &Cagents,
+    card: CardId,
+    size: iced::Size,
+) -> (iced::Rectangle, Vec<(Option<widget::Id>, iced::Rectangle)>) {
+    use cosmic::iced::advanced::widget::{Operation, Tree, operation::Focusable};
+    use cosmic::iced::advanced::{Layout, layout};
+
+    struct Find {
+        panel_id: widget::Id,
+        panel: Option<iced::Rectangle>,
+        controls: Vec<(Option<widget::Id>, iced::Rectangle)>,
+    }
+    impl Operation for Find {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn container(&mut self, id: Option<&widget::Id>, bounds: iced::Rectangle) {
+            if id == Some(&self.panel_id) {
+                self.panel = Some(bounds);
+            }
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&widget::Id>,
+            bounds: iced::Rectangle,
+            _: &mut dyn Focusable,
+        ) {
+            self.controls.push((id.cloned(), bounds));
+        }
+    }
+
+    let renderer = super::super::tests::headless_renderer();
+    let mut element = app.card_view(card, true, false);
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(iced::Size::ZERO, size),
+    );
+    let mut find = Find {
+        panel_id: card_control_id(card, "inspector.panel"),
+        panel: None,
+        controls: Vec::new(),
+    };
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut find);
+    (
+        find.panel.expect("the pane draws its open inspector"),
+        find.controls,
+    )
+}
+
+/// The toggle ends the open card's toolbar, in the card's top-right
+/// corner at the card's padding, a toolbar control the size of the
+/// quick actions beside it and level with them.
+#[test]
+fn the_open_inspectors_toggle_ends_its_toolbar() {
+    let size = iced::Size::new(1400.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(size.width));
+    app.open_pane_inspector_now(card);
+    app.sync_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+    let toggle = toggle_bounds(&app, card, size);
+    let (panel, controls) = panel_and_controls(&app, card, size);
+    assert_eq!(
+        (toggle.width, toggle.height),
+        (design::PRIMARY_CONTROL_SIZE, design::PRIMARY_CONTROL_SIZE),
+        "the toggle is a toolbar control"
+    );
+    let card_top = panel.y + CARD_GAP;
+    let card_right = panel.x + panel.width - app.card_trailing_gap(card);
+    assert!(
+        (toggle.y - (card_top + CARD_PADDING)).abs() <= 0.5,
+        "at the card's top padding: {toggle:?} in {panel:?}"
+    );
+    assert!(
+        (card_right - CARD_PADDING - (toggle.x + toggle.width)).abs() <= 0.5,
+        "at the card's trailing padding: {toggle:?} in {panel:?}"
+    );
+    // The quick actions on its line are the same size and level with it.
+    let line: Vec<iced::Rectangle> = controls
+        .iter()
+        .filter(|(id, bounds)| {
+            id.as_ref() != Some(&app.pane_inspector_toggle_id(card))
+                    // The resize handle runs down the card's leading edge.
+                    && bounds.width > crate::splitter::WIDTH
+                    && bounds.x >= panel.x
+                    && bounds.y < toggle.y + toggle.height
+                    && toggle.y < bounds.y + bounds.height
+        })
+        .map(|(_, bounds)| *bounds)
+        .collect();
+    assert!(!line.is_empty(), "the toolbar holds the quick actions");
+    for other in &line {
+        assert_eq!(
+            (other.y, other.height),
+            (toggle.y, toggle.height),
+            "{other:?} beside the toggle {toggle:?}"
+        );
+    }
+    // The Environment section's disclosure leads the line; the grip and
+    // the quick actions close up to the toggle with no gap among them,
+    // the grip's space taken before them even while it is hidden.
+    let mut line = line;
+    line.sort_by(|a, b| a.x.total_cmp(&b.x));
+    let mut edge = toggle.x;
+    let mut cluster = 0;
+    for control in line.iter().rev() {
+        if edge - (control.x + control.width) > space::XXS + 0.5 {
+            break;
+        }
+        edge = control.x;
+        cluster += 1;
+    }
+    assert_eq!(
+        cluster,
+        line.len() - 1,
+        "only the disclosure stands apart from the toggle: {line:?} {toggle:?}"
+    );
+    let grip = controls
+        .iter()
+        .find(|(id, _)| {
+            id.as_ref()
+                == Some(&super::super::context_sections::section_grip_id(
+                    card,
+                    super::super::context_sections::Section::Environment,
+                ))
+        })
+        .map(|(_, bounds)| *bounds)
+        .expect("the Environment section has a grip");
+    assert_eq!(grip.x, line[1].x, "the grip leads the cluster");
+}
+
+#[test]
+fn a_deferred_inspector_leaves_the_pane_only_its_toggle() {
+    let narrow = iced::Size::new(600.0, 800.0);
+    let wide = iced::Size::new(1200.0, 800.0);
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let resize = |app: &mut Cagents, size: iced::Size| {
+        drop(app.update(Message::Viewport {
+            generation: app.workspace_view_generation,
+            event: WorkspaceViewportEvent::Resized(size.width),
+        }));
+    };
+    resize(&mut app, wide);
+    app.open_pane_inspector_now(card);
+    let choices = app.saved_inspector_choices();
+
+    // Too narrow to dock: the content keeps the pane's whole width, and
+    // only the toggle, in its corner, stands for the open inspector.
+    resize(&mut app, narrow);
+    assert!(app.pane_inspectors.is_deferred(card));
+    assert_eq!(app.pane_inspector_layout(card), None);
+    assert!(app.pane_shows_inspector_toggle(card));
+    let toggle = mounted_toggle(&app, card, narrow).expect("the toggle is drawn");
+    assert!(
+        (narrow.width - (toggle.x + toggle.width))
+            <= app.card_trailing_gap(card) + CARD_PADDING + 0.5,
+        "at the pane's right edge: {toggle:?}"
+    );
+    assert!((toggle.y - TOGGLE_INSET).abs() <= 0.5, "{toggle:?}");
+    assert!(!app.pane_content_inputs_blocked(card));
+
+    // Pressed, it shows the inspector over the content, which owns the
+    // keyboard, without changing the pane's choice.
+    drop(app.update(Message::TogglePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Overlay)
+    );
+    assert!(app.pane_inspectors.is_expanded(card));
+    assert!(mounted_toggle(&app, card, narrow).is_some());
+    assert_eq!(app.saved_inspector_choices(), choices);
+
+    // Escape defers it again.
+    drop(app.update(Message::ClosePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert_eq!(app.pane_inspector_layout(card), None);
+    assert!(app.pane_inspectors.is_deferred(card));
+    assert!(mounted_toggle(&app, card, narrow).is_some());
+    assert_eq!(app.saved_inspector_choices(), choices);
+
+    // The inspector shortcut shows it too, as it is an open inspector,
+    // and pressed again defers it as Escape does.
+    drop(app.update(Message::ToggleContextInspector));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Overlay)
+    );
+    drop(app.update(Message::ToggleContextInspector));
+    app.settle_pane_inspectors();
+    assert_eq!(app.pane_inspector_layout(card), None);
+    assert!(app.pane_inspectors.is_deferred(card));
+    assert_eq!(app.saved_inspector_choices(), choices);
+
+    // A command that reveals a section there shows it over the
+    // content, and leaves the pane's choice alone too.
+    drop(app.reveal_context_section(card, context_sections::Section::Problems));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_expanded(card));
+    drop(app.update(Message::ClosePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_deferred(card));
+    assert_eq!(app.saved_inspector_choices(), choices);
+
+    // Widening docks the inspector as it was.
+    resize(&mut app, wide);
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Docked)
+    );
+    assert_eq!(app.saved_inspector_choices(), choices);
+
+    // Closed from over the content with its toggle, it is closed, and
+    // nothing docks once the pane widens.
+    resize(&mut app, narrow);
+    drop(app.update(Message::TogglePaneInspector(card)));
+    app.settle_pane_inspectors();
+    drop(app.update(Message::TogglePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert!(!app.pane_inspectors.is_deferred(card));
+    assert!(mounted_toggle(&app, card, narrow).is_some());
+
+    // Opened over the content from closed, Escape closes it again, as
+    // it was, and still closed once the pane widens.
+    drop(app.update(Message::TogglePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert_eq!(
+        app.pane_inspector_layout(card),
+        Some(InspectorLayout::Overlay)
+    );
+    assert!(!app.pane_inspectors.is_deferred(card));
+    drop(app.update(Message::ClosePaneInspector(card)));
+    app.settle_pane_inspectors();
+    assert!(!app.pane_inspectors.is_open(card));
+    assert!(!app.pane_inspectors.is_deferred(card));
+    assert!(mounted_toggle(&app, card, narrow).is_some());
+    assert!(app.saved_inspector_choices().closed.contains(&card));
+    resize(&mut app, wide);
+    assert_eq!(app.pane_inspector_layout(card), None);
+}
+
+#[test]
+fn source_control_follows_the_focused_open_inspector_or_stays_where_it_was() {
+    let panes = cards(3);
+    let mut inspectors = PaneInspectors::default();
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert_eq!(inspectors.source_control(), None);
+    open(&mut inspectors, panes[0]);
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert_eq!(inspectors.source_control(), Some(panes[0]));
+    // Focusing a pane with its inspector closed keeps it where it is.
+    inspectors.sync(
+        &panes,
+        Some(panes[2]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert_eq!(inspectors.source_control(), Some(panes[0]));
+    // Focusing another open one moves it there.
+    open(&mut inspectors, panes[1]);
+    inspectors.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert_eq!(inspectors.source_control(), Some(panes[1]));
+    // Closing that one hands it to the inspector still open.
+    let now = Instant::now();
+    inspectors.set_open(panes[1], false, false, None, now);
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    inspectors.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert_eq!(inspectors.source_control(), Some(panes[0]));
+    // With none open, none draws it.
+    inspectors.set_open(panes[0], false, false, None, now);
+    inspectors.advance(now + DIALOG_TRANSITION_DURATION);
+    inspectors.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert_eq!(inspectors.source_control(), None);
+}
+
+#[test]
+fn source_control_leaves_an_inspector_the_strip_scrolled_away() {
+    let panes = cards(3);
+    let mut inspectors = PaneInspectors::default();
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    open(&mut inspectors, panes[0]);
+    open(&mut inspectors, panes[2]);
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert_eq!(inspectors.source_control(), Some(panes[0]));
+    // Focus moves to a closed pane and the strip scrolls the owner away:
+    // the open inspector still in view draws it.
+    let on_screen = |card| card != panes[0];
+    inspectors.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        on_screen,
+    );
+    assert_eq!(inspectors.source_control(), Some(panes[2]));
+    assert!(inspectors.is_open(panes[0]), "scrolled away, still open");
+    // With no open inspector in view, none draws it.
+    inspectors.sync(
+        &panes,
+        Some(panes[1]),
+        |_| Availability::Available,
+        |_| false,
+        |card| card == panes[1],
+    );
+    assert_eq!(inspectors.source_control(), None);
+}
+
+/// The application pages, which belong to no worktree.
+const PAGES: [CardKind; 4] = [
+    CardKind::Settings,
+    CardKind::Accounts,
+    CardKind::Automations,
+    CardKind::Work,
+];
+
+#[test]
+fn only_panes_whose_work_belongs_to_a_worktree_offer_an_inspector() {
+    let directory = PathBuf::from("/work/project");
+    let recipe = crate::model::LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: directory.clone(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let url = Url::parse("http://localhost:8080/").unwrap();
+    let with_work = [
+        ("terminal", super::super::tests::terminal_card_state().kind),
+        (
+            "chat",
+            CardKind::Chat(crate::chat::Session {
+                id: crate::model::TerminalId::new(),
+                launch: crate::chat::Launch {
+                    provider: crate::agent::Provider::Omp,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: None,
+                terminal: None,
+                owned_codex_listener: None,
+                native_continuity: Default::default(),
+            }),
+        ),
+        (
+            "browser",
+            CardKind::Browser(crate::model::BrowserSession {
+                id: crate::model::BrowserId::new(),
+                current_url: url.clone(),
+                history: vec![url],
+                history_index: 0,
+                scroll_x: 0.0,
+                scroll_y: 0.0,
+                fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+            }),
+        ),
+        (
+            "repository",
+            CardKind::Repository(crate::model::RepositoryView {
+                project: ProjectId::new(),
+                repository: directory.clone(),
+                worktree: directory.clone(),
+                selected_file: None,
+            }),
+        ),
+        (
+            "editor",
+            CardKind::Repository(crate::model::RepositoryView {
+                project: ProjectId::new(),
+                repository: directory.clone(),
+                worktree: directory,
+                selected_file: Some("src/main.rs".into()),
+            }),
+        ),
+    ];
+    for (name, kind) in &with_work {
+        assert!(offers_inspector(kind), "a {name} pane has an inspector");
+    }
+    for page in &PAGES {
+        assert!(!offers_inspector(page), "{page:?} has no inspector");
+    }
+    let review = CardKind::PullRequests(crate::model::PullRequestView {
+        repository: PathBuf::from("/work/project"),
+        selected_number: Some(1),
+        file_panel_width: None,
+        file_panel_collapsed: None,
+    });
+    assert!(
+        !offers_inspector(&review),
+        "a pull request pane has no inspector"
+    );
+}
+
+/// A listed worktree of the sidebar's test model, and its primary one.
+const FIX: &str = "/repo/fix-sidebar";
+const MAIN: &str = "/repo/main";
+
+/// An app whose focused terminal works in [`FIX`], a worktree Projects
+/// lists.
+fn worktree_app() -> (Cagents, CardId) {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    app.sidebar_model = crate::sidebar::test_support::panel_model();
+    let terminal = app.workspace.focused().unwrap();
+    let CardKind::Terminal(session) = &mut app.card_state_mut(terminal).unwrap().kind else {
+        unreachable!("the test app's pane is a terminal")
+    };
+    session.launch.working_directory = FIX.into();
+    drop(app.rebind_source_control());
+    assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(FIX)));
+    (app, terminal)
+}
+
+/// The worktree the window's source control and files are bound to.
+fn active_worktree(app: &Cagents) -> Option<PathBuf> {
+    app.sidebar_state
+        .active_worktree()
+        .map(|key| key.canonical_path.clone())
+}
+
+/// Toggling an inspector, by its shortcut or its button, saves the
+/// window's view once and rebinds source control once: the update's
+/// projection syncs the inspectors and rebinds after them, so the toggle
+/// itself does neither.
+#[test]
+fn toggling_an_inspector_saves_and_rebinds_once() {
+    use super::super::terminal_output_tests::{settings_captures, source_control_rebinds};
+    let (mut app, card) = worktree_app();
+    for (message, open) in [
+        (Message::ToggleContextInspector, true),
+        (Message::ToggleContextInspector, false),
+        (Message::TogglePaneInspector(card), true),
+        (Message::TogglePaneInspector(card), false),
+    ] {
+        let (captures, rebinds) = (settings_captures(), source_control_rebinds());
+        drop(app.update(message));
+        assert_eq!(app.pane_inspectors.is_open(card), open);
+        assert_eq!(settings_captures() - captures, 1, "settings captured");
+        assert_eq!(
+            source_control_rebinds() - rebinds,
+            1,
+            "source control rebound"
+        );
+        app.settle_pane_inspectors();
+    }
+    // Still bound to what the pane's inspector draws.
+    assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(FIX)));
+}
+
+/// The view an inspector toggle saves is the one its rebind leaves. A
+/// browser's inspector in the main worktree's workspace takes source
+/// control from the fix worktree, whose file filter does not carry over,
+/// so the one save holds no trace of it.
+#[test]
+fn an_inspector_toggle_saves_the_view_it_rebinds() {
+    use super::super::terminal_output_tests::{captured_sidebar_view, settings_captures};
+    let (mut app, browser) = worktree_app();
+    let settings = tempfile::tempdir().unwrap();
+    app.settings_write_blocked = false;
+    app.settings_path = Some(settings.path().join("settings.toml"));
+    let url = Url::parse("http://localhost:8080/").unwrap();
+    app.card_state_mut(browser).unwrap().kind = CardKind::Browser(crate::model::BrowserSession {
+        id: crate::model::BrowserId::new(),
+        current_url: url.clone(),
+        history: vec![url],
+        history_index: 0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+    });
+    drop(app.workspace.resize_viewport(1200.0));
+    app.active_workspace = Some(MAIN.into());
+    app.sync_pane_inspectors();
+    let key = app.sidebar_state.active_worktree().cloned().unwrap();
+    assert_eq!(key.canonical_path, Path::new(FIX));
+    app.sidebar_state.apply(&SidebarAction::FilesQueryChanged {
+        key,
+        query: "draft".into(),
+    });
+    drop(captured_sidebar_view());
+
+    let captures = settings_captures();
+    drop(app.update(Message::ToggleContextInspector));
+    assert!(app.pane_inspectors.is_open(browser));
+    assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(MAIN)));
+    assert_eq!(settings_captures() - captures, 1);
+    let mut restored = crate::sidebar::SidebarState::default();
+    restored.restore_view(captured_sidebar_view().expect("the toggle saved the view"));
+    assert_eq!(
+        restored.files_query(),
+        "",
+        "the fix worktree's filter was saved"
+    );
+    assert!(!restored.files_filter_open());
+}
+
+/// A terminal app with `page` opened beside its terminal and focused.
+fn page_app(page: &CardKind) -> (Cagents, CardId, CardId) {
+    let (mut app, terminal) = worktree_app();
+    drop(app.open_utility_card(page.clone()));
+    let page = app.workspace.focused().unwrap();
+    assert_ne!(page, terminal, "the page opens as its own pane");
+    drop(app.workspace.resize_viewport(1200.0));
+    app.sync_pane_inspectors();
+    (app, terminal, page)
+}
+
+#[test]
+fn an_application_page_has_no_toggle_and_nothing_opens_its_inspector() {
+    let size = iced::Size::new(1200.0, 800.0);
+    for kind in &PAGES {
+        let (mut app, terminal, page) = page_app(kind);
+        assert!(!app.pane_has_inspector(page), "{kind:?}");
+        assert_eq!(
+            mounted_toggle(&app, page, size),
+            None,
+            "{kind:?} mounts no toggle, so it takes no room or focus stop"
+        );
+        assert_eq!(app.focused_inspector_pane(), None, "{kind:?}");
+
+        // Neither the shortcut, the toggle's message nor a command that
+        // shows its result in the inspector opens one.
+        drop(app.update(Message::ToggleContextInspector));
+        drop(app.update(Message::TogglePaneInspector(page)));
+        drop(app.set_pane_inspector_open(page, true));
+        app.settle_pane_inspectors();
+        assert!(!app.pane_inspectors.is_visible(page), "{kind:?}");
+        assert_eq!(app.pane_inspector_layout(page), None, "{kind:?}");
+        assert_eq!(app.pane_inspectors.source_control(), None, "{kind:?}");
+        assert!(app.saved_open_inspectors().is_empty(), "{kind:?}");
+
+        // The terminal beside it keeps its toggle and its inspector,
+        // which keeps source control and the panels' worktree while the
+        // page has focus.
+        assert!(mounted_toggle(&app, terminal, size).is_some(), "{kind:?}");
+        app.open_pane_inspector_now(terminal);
+        assert!(app.pane_inspectors.is_open(terminal), "{kind:?}");
+        drop(app.workspace.focus(page));
+        app.sync_pane_inspectors();
+        drop(app.rebind_source_control());
+        assert_eq!(
+            app.pane_inspectors.source_control(),
+            Some(terminal),
+            "{kind:?} never takes source control from the open inspector"
+        );
+        assert_eq!(
+            app.inspector_panel_pin().as_deref(),
+            Some(Path::new(FIX)),
+            "{kind:?}: the panels stay pinned to the terminal's worktree"
+        );
+        assert_eq!(
+            active_worktree(&app).as_deref(),
+            Some(Path::new(FIX)),
+            "{kind:?}"
+        );
+        drop(app.update(Message::ToggleContextInspector));
+        assert!(
+            app.pane_inspectors.is_open(terminal),
+            "{kind:?}: the shortcut on the page leaves another pane's inspector alone"
+        );
+    }
+}
+
+#[test]
+fn a_page_saved_open_restores_closed_and_leaves_other_panes_saved_open() {
+    let panes = cards(3);
+    let page = panes[1];
+    let availability = |card: CardId| {
+        if card == page {
+            Availability::Never
+        } else {
+            Availability::Available
+        }
+    };
+    // `saved` lists its panes sorted.
+    let mut others = vec![panes[0], panes[2]];
+    others.sort_unstable();
+    let mut restored = PaneInspectors::restore(Some(panes.clone()), false);
+    restored.sync(&panes, Some(page), availability, |_| false, |_| true);
+    assert!(!restored.is_open(page) && !restored.is_visible(page));
+    assert!(restored.is_open(panes[0]) && restored.is_open(panes[2]));
+    assert_eq!(restored.source_control(), Some(panes[0]));
+    assert_eq!(
+        restored.saved(|_| true),
+        others,
+        "the page's saved state is dropped, the others' kept"
+    );
+
+    // A legacy window restored focused on a page forgets its one
+    // inspector, rather than opening it whenever another pane is focused.
+    let mut legacy = PaneInspectors::restore(None, true);
+    legacy.sync(&panes, Some(page), availability, |_| false, |_| true);
+    legacy.sync(&panes, Some(panes[2]), availability, |_| false, |_| true);
+    assert!(panes.iter().all(|card| !legacy.is_open(*card)));
+    // Restored focused on a pane with one, it opens there.
+    let mut legacy = PaneInspectors::restore(None, true);
+    legacy.sync(&panes, Some(panes[2]), availability, |_| false, |_| true);
+    assert!(legacy.is_open(panes[2]));
+}
+
+/// The window view saves what the user left open, but never a page's,
+/// even before the workspace brings the page.
+#[test]
+fn the_window_view_never_saves_a_pages_inspector_open() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let terminal = app.workspace.focused().unwrap();
+    drop(app.open_utility_card(CardKind::Settings));
+    let page = app.workspace.focused().unwrap();
+    drop(app.workspace.resize_viewport(1200.0));
+    app.pane_inspectors = PaneInspectors::restore(Some(vec![terminal, page]), false);
+    assert_eq!(app.saved_open_inspectors(), vec![terminal]);
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(terminal));
+    assert!(!app.pane_inspectors.is_visible(page));
+    assert_eq!(app.saved_open_inspectors(), vec![terminal]);
+}
+
+/// A browser names no worktree: it shows the one the window is scoped
+/// to, so it has an inspector only in a worktree's workspace. Outside
+/// one, an inspector left open is hidden, still saved, and comes back.
+#[test]
+fn a_browser_has_an_inspector_only_in_a_worktrees_workspace() {
+    let (mut app, browser) = worktree_app();
+    let url = Url::parse("http://localhost:8080/").unwrap();
+    app.card_state_mut(browser).unwrap().kind = CardKind::Browser(crate::model::BrowserSession {
+        id: crate::model::BrowserId::new(),
+        current_url: url.clone(),
+        history: vec![url],
+        history_index: 0,
+        scroll_x: 0.0,
+        scroll_y: 0.0,
+        fidelity: crate::model::BrowserRestoreFidelity::UrlOnly,
+    });
+    drop(app.workspace.resize_viewport(1200.0));
+    app.sync_pane_inspectors();
+
+    let size = iced::Size::new(1200.0, 800.0);
+
+    // In the unscoped home strip.
+    assert!(mounted_toggle(&app, browser, size).is_none());
+    assert_eq!(
+        app.inspector_availability(browser),
+        Availability::Unavailable
+    );
+    assert_eq!(
+        app.focused_pane(),
+        workspace_widget::FocusedPane::NoInspector
+    );
+    drop(app.update(Message::ToggleContextInspector));
+    drop(app.update(Message::TogglePaneInspector(browser)));
+    app.settle_pane_inspectors();
+    assert!(!app.pane_inspectors.is_visible(browser));
+
+    // In a worktree's or channel's workspace, it shows that worktree.
+    app.active_workspace = Some(MAIN.into());
+    assert!(app.pane_has_inspector(browser));
+    assert!(mounted_toggle(&app, browser, size).is_some());
+    assert_eq!(app.focused_pane(), workspace_widget::FocusedPane::Other);
+    drop(app.update(Message::ToggleContextInspector));
+    app.settle_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(browser));
+    assert_eq!(app.pane_inspectors.source_control(), Some(browser));
+    assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(MAIN)));
+
+    // Back outside one, it hides at once but stays saved open.
+    app.active_workspace = None;
+    app.sync_pane_inspectors();
+    assert!(!app.pane_inspectors.is_visible(browser));
+    assert_eq!(app.pane_inspectors.source_control(), None);
+    assert_eq!(app.saved_open_inspectors(), vec![browser]);
+    app.active_workspace = Some(MAIN.into());
+    app.sync_pane_inspectors();
+    assert!(app.pane_inspectors.is_open(browser));
+}
+
+/// A pull request pane reviews its branch in its own list, summary and
+/// files, so it mounts no toggle, and neither the shortcut, the toggle's
+/// message nor a command that shows its result in the inspector opens
+/// one, even when a saved layout kept it open.
+#[test]
+fn a_pull_request_pane_has_no_inspector() {
+    let (mut app, card) = worktree_app();
+    app.pane_inspectors = PaneInspectors::restore(Some(vec![card]), false);
+    app.card_state_mut(card).unwrap().kind =
+        CardKind::PullRequests(crate::model::PullRequestView {
+            repository: MAIN.into(),
+            selected_number: Some(38),
+            file_panel_width: None,
+            file_panel_collapsed: None,
+        });
+    app.sync_pane_inspectors();
+    assert!(!app.pane_has_inspector(card));
+    assert_eq!(
+        mounted_toggle(&app, card, iced::Size::new(1200.0, 800.0)),
+        None
+    );
+    assert_eq!(app.focused_inspector_pane(), None);
+
+    drop(app.update(Message::ToggleContextInspector));
+    drop(app.update(Message::TogglePaneInspector(card)));
+    drop(app.set_pane_inspector_open(card, true));
+    app.settle_pane_inspectors();
+    assert!(!app.pane_inspectors.is_visible(card));
+    assert_eq!(app.pane_inspector_layout(card), None);
+    assert_eq!(app.pane_inspectors.source_control(), None);
+    assert!(app.saved_open_inspectors().is_empty());
+}
+
+/// Focusing a review pane selects its repository's main checkout in the
+/// sidebar, unlike a page, which selects nothing. A terminal's open
+/// inspector still keeps source control and the panels on the
+/// terminal's worktree, and the shortcut on the review pane leaves it
+/// alone.
+#[test]
+fn a_review_pane_leaves_another_panes_open_inspector_its_worktree() {
+    let size = iced::Size::new(1200.0, 800.0);
+    let (mut app, terminal) = worktree_app();
+    app.open_pane_inspector_now(terminal);
+    let (review, _) = app.add_pull_requests_card(MAIN.into());
+    drop(app.workspace.resize_viewport(1200.0));
+    drop(app.workspace.focus(review));
+    app.sync_pane_inspectors();
+    drop(app.rebind_source_control());
+    assert!(matches!(
+        app.sidebar_focus(),
+        crate::sidebar::SidebarFocus::Repository { worktree } if worktree == Path::new(MAIN)
+    ));
+
+    assert_eq!(app.pane_inspectors.source_control(), Some(terminal));
+    assert_eq!(app.inspector_panel_pin().as_deref(), Some(Path::new(FIX)));
+    assert_eq!(active_worktree(&app).as_deref(), Some(Path::new(FIX)));
+    assert!(mounted_toggle(&app, terminal, size).is_some());
+    drop(app.update(Message::ToggleContextInspector));
+    assert!(app.pane_inspectors.is_open(terminal));
+}
+
+#[test]
+fn closing_a_pane_forgets_its_inspector() {
+    let panes = cards(2);
+    let mut inspectors = PaneInspectors::default();
+    inspectors.sync(
+        &panes,
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    open(&mut inspectors, panes[1]);
+    inspectors.sync(
+        &panes[..1],
+        Some(panes[0]),
+        |_| Availability::Available,
+        |_| false,
+        |_| true,
+    );
+    assert!(!inspectors.is_visible(panes[1]));
+    assert!(inspectors.saved(|_| true).is_empty());
+}
+
+#[test]
+fn terminal_and_fileless_repository_reserve_clearance_while_toggle_floats() {
+    use cosmic::iced::advanced::{layout, widget::Tree};
+
+    let wide = iced::Size::new(1200.0, 800.0);
+    let narrow = iced::Size::new(600.0, 800.0);
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let terminal = app.workspace.focused().unwrap();
+    let surface = super::super::tests::unconnected_surface(dir.path(), TerminalId::new());
+    app.cards.insert(terminal, CardRuntime::Terminal(surface));
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(wide.width),
+    }));
+    app.settle_pane_inspectors();
+
+    // With the inspector closed, the terminal shows a floating toggle and
+    // reserves top clearance so row 0 at the top-right stays uncovered.
+    assert!(app.pane_shows_inspector_toggle(terminal));
+    let CardRuntime::Terminal(handle) = &app.cards[&terminal] else {
+        panic!("expected terminal card");
+    };
+    let props = app.terminal_content_props(
+        terminal,
+        handle,
+        app.card_state(terminal),
+        app.card_chrome.get(&terminal),
+        true,
+    );
+    assert!(props.reserve_toggle_clearance);
+
+    // Docking the inspector moves the toggle into the inspector header so
+    // the terminal reclaims its full height.
+    app.open_pane_inspector_now(terminal);
+    assert!(!app.pane_shows_inspector_toggle(terminal));
+    let CardRuntime::Terminal(handle) = &app.cards[&terminal] else {
+        panic!("expected terminal card");
+    };
+    let docked_props = app.terminal_content_props(
+        terminal,
+        handle,
+        app.card_state(terminal),
+        app.card_chrome.get(&terminal),
+        true,
+    );
+    assert!(!docked_props.reserve_toggle_clearance);
+
+    // Narrowing defers the inspector and floats the toggle again, so the
+    // terminal restores clearance automatically.
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(narrow.width),
+    }));
+    app.settle_pane_inspectors();
+    assert!(app.pane_shows_inspector_toggle(terminal));
+    let CardRuntime::Terminal(handle) = &app.cards[&terminal] else {
+        panic!("expected terminal card");
+    };
+    let narrow_props = app.terminal_content_props(
+        terminal,
+        handle,
+        app.card_state(terminal),
+        app.card_chrome.get(&terminal),
+        true,
+    );
+    assert!(narrow_props.reserve_toggle_clearance);
+
+    // A file-less Repository pane with a floating toggle reserves top
+    // clearance so its centered placeholder stays below the toggle even
+    // when the pane is short.
+    let descriptor = crate::model::RepositoryView {
+        project: ProjectId::new(),
+        repository: PathBuf::from("/srv/demo/.git"),
+        worktree: PathBuf::from("/srv/demo"),
+        selected_file: None,
+    };
+    let runtime = crate::repository_widget::RepositoryRuntime::new(descriptor.clone());
+    let repo = terminal;
+    app.card_state_mut(repo).unwrap().kind = CardKind::Repository(descriptor);
+    app.cards
+        .insert(repo, CardRuntime::Repository(Box::new(runtime)));
+    app.sync_pane_inspectors();
+    assert!(app.pane_shows_inspector_toggle(repo));
+
+    let short = iced::Size::new(420.0, 140.0);
+    let toggle = mounted_toggle(&app, repo, short).expect("floating toggle");
+    let mut view = app.card_view(repo, true, false);
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let mut tree = Tree::new(view.as_widget());
+    let root =
+        view.as_widget_mut()
+            .layout(&mut tree, &renderer, &layout::Limits::new(short, short));
+    let mut cleared_body_y: Option<f32> = None;
+    let mut stack = vec![cosmic::iced::advanced::Layout::new(&root)];
+    while let Some(node) = stack.pop() {
+        let bounds = node.bounds();
+        if bounds.y >= TOGGLE_CLEARANCE - 0.5
+            && bounds.height > 0.0
+            && bounds.width > 0.0
+            && (bounds.x - toggle.x).abs() > 1.0
+        {
+            cleared_body_y = Some(cleared_body_y.map_or(bounds.y, |best| best.min(bounds.y)));
+        }
+        stack.extend(node.children());
+    }
+    assert!(
+        cleared_body_y.is_some_and(|y| y >= toggle.y + toggle.height),
+        "placeholder should clear floating toggle {toggle:?}, got {cleared_body_y:?}"
+    );
+}
