@@ -57,10 +57,8 @@ pub(super) const NEW_WORK_HELD: &str =
 pub(super) type SharedRegistry = Arc<Mutex<Registry>>;
 
 pub(super) fn registry(host: &SharedHost) -> Result<SharedRegistry, String> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone()
+    host.services()
+        .execution_registry()
         .ok_or_else(|| "The agent execution registry is unavailable".into())
 }
 

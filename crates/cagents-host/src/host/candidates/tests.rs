@@ -703,8 +703,8 @@ fn feedback_failure_is_retryable_with_one_anchored_timeline_event() {
 }
 
 fn install_execution_registry(host: &SharedHost, path: &Path) {
-    host.lock().unwrap().execution_registry =
-        Some(Arc::new(Mutex::new(Registry::at(path).unwrap())));
+    host.services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(Registry::at(path).unwrap()))));
 }
 
 fn install_feedback_author(
@@ -816,7 +816,7 @@ fn author_feedback_timeline_tracks_delivery_and_reposts_after_workspace_downgrad
     assert_delivery(Some(MailboxState::Pending));
     assert_eq!(post(), first);
 
-    drop(host.lock().unwrap().execution_registry.take());
+    drop(host.services().take_execution_registry());
     Registry::downgrade_at(&registry_path, 44).unwrap().unwrap();
     install_execution_registry(&host, &registry_path);
     assert_delivery(None);

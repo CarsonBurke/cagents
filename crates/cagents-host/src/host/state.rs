@@ -427,8 +427,6 @@ pub(crate) struct HostState {
     pub(super) workspace_deferred_native: BTreeMap<TerminalId, uuid::Uuid>,
     #[cfg(target_os = "linux")]
     pub(super) workspace_deferred_interaction: BTreeMap<TerminalId, uuid::Uuid>,
-    /// Layout persistence and hydration never borrow the global terminal lock.
-    pub(super) execution_registry: Option<Arc<Mutex<super::model::Registry>>>,
     /// Connections that authenticated as an agent session, and its lineage.
     pub(super) agent_clients: BTreeMap<ClientId, crate::agent_execution::Lineage>,
     /// The capability each of those connections authenticated with last,
@@ -748,7 +746,6 @@ impl HostState {
             workspace_deferred_native: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             workspace_deferred_interaction: BTreeMap::new(),
-            execution_registry: None,
             agent_clients: BTreeMap::new(),
             agent_client_authorities: BTreeMap::new(),
             peers: Default::default(),
@@ -956,7 +953,7 @@ impl HostState {
         self.mail_posted.notify();
         self.model = Some(workspace.model);
         self.services.set_workspace_registry(workspace.workspace);
-        self.execution_registry = workspace.execution;
+        self.services.set_execution_registry(workspace.execution);
         self.services.set_mailbox_seal(workspace.mailbox_seal);
         self.services
             .set_delivered_frames(workspace.delivered_frames);
@@ -4654,12 +4651,12 @@ fn restore_relaunched_execution_authority(
     id: TerminalId,
 ) {
     let (registry, successor, mut sources) = {
+        let Some(registry) = host.services().execution_registry() else {
+            return;
+        };
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let (Some(registry), Some(record), Some(sources)) = (
-            state.execution_registry.clone(),
-            state.chats.get(&id),
-            state.upgrade_chats.get(&id),
-        ) else {
+        let (Some(record), Some(sources)) = (state.chats.get(&id), state.upgrade_chats.get(&id))
+        else {
             return;
         };
         (registry, record.session.clone(), sources.clone())

@@ -48,7 +48,8 @@ fn retained_source(host: &SharedHost, saved_boot: &str) -> Fixture {
     let directory = crate::fixture_tempdir().unwrap();
     let registry =
         super::super::model::Registry::at(&directory.path().join("lost-agent.sqlite")).unwrap();
-    host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
+    host.services()
+        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
     let marker = directory.path().join("provider-started");
     let program = directory.path().join("provider");
     std::fs::write(
@@ -136,7 +137,7 @@ fn paired_view(recipe: crate::model::LaunchRecipe) -> crate::model::TerminalSess
 }
 
 fn registry(host: &SharedHost) -> super::super::agent_execution::SharedRegistry {
-    host.lock().unwrap().execution_registry.clone().unwrap()
+    host.services().execution_registry().unwrap()
 }
 
 fn submit(directory: &std::path::Path, key: &str) -> Submit {

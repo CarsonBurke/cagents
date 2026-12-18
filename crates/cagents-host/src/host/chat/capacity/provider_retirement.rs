@@ -172,7 +172,10 @@ impl Sweep {
         self.retry_at.retain(|_, retry| *retry > tick);
         let (candidates, exited_outdated, registry) = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(registry) = state.execution_registry.clone().filter(|_| serving(&state))
+            let Some(registry) = state
+                .services
+                .execution_registry()
+                .filter(|_| serving(&state))
             else {
                 self.observed_idle.clear();
                 return;

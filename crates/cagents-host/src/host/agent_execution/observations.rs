@@ -153,7 +153,7 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
         {
             return Ok(());
         }
-        state.execution_registry.clone()
+        state.services.execution_registry()
     };
     // Serialize the callback, retry worker and teardown flush until each
     // committed observation is removed. Never run SQL under HostState.
@@ -199,7 +199,7 @@ fn drain(host: &SharedHost, source: Source) -> Result<(), String> {
             }
             let retry = {
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if store.is_none() && state.execution_registry.is_some() {
+                if store.is_none() && state.services.execution_registry().is_some() {
                     // The new writer can now commit this head.
                     return Err(
                         "The agent execution registry changed during the observation".into(),

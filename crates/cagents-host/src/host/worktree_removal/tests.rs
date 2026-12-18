@@ -212,7 +212,8 @@ fn hosted_and_durable_work_inside_the_worktree_refuses_its_removal() {
         })
         .unwrap();
     let registry = Arc::new(Mutex::new(registry));
-    host.lock().unwrap().execution_registry = Some(Arc::clone(&registry));
+    host.services()
+        .set_execution_registry(Some(Arc::clone(&registry)));
     let reservation = Reservation::install(&host, &worktree).unwrap();
     reservation.ensure_unoccupied(&host).unwrap();
 
@@ -268,9 +269,10 @@ fn hosted_and_durable_work_inside_the_worktree_refuses_its_removal() {
 fn an_agent_observation_in_the_worktree_is_waited_for_and_refuses_its_removal_if_it_stays() {
     let (root, worktree) = tree();
     let host = host();
-    host.lock().unwrap().execution_registry = Some(Arc::new(Mutex::new(
-        super::super::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap(),
-    )));
+    host.services()
+        .set_execution_registry(Some(Arc::new(Mutex::new(
+            super::super::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap(),
+        ))));
     let probes = Arc::clone(&host.lock().unwrap().agent_probes);
     let probe = |directory: PathBuf| super::super::activity::Probe {
         working_directory: directory,

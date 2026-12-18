@@ -6273,7 +6273,7 @@ fn full_mailbox_replies_are_retryable_without_reclassifying_invalid_requests() {
     assert!(refusal.retryable);
     assert_eq!(pending(), after);
 
-    host.lock().unwrap().execution_registry = None;
+    host.services().set_execution_registry(None);
     let refusal = invoke(Authority::default(), outgoing).unwrap_err();
     assert_eq!(refusal.code, ProtocolErrorCode::InvalidRequest);
     assert!(!refusal.retryable);

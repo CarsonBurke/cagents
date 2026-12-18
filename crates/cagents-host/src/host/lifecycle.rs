@@ -93,7 +93,7 @@ impl Lifecycle {
             (
                 state.development_idle() && !connected,
                 state.control_gate.clone(),
-                state.execution_registry.clone(),
+                state.services.execution_registry(),
                 state.upgrade_evidence.clone(),
             )
         };
@@ -229,7 +229,7 @@ impl Lifecycle {
             (
                 state.terminal_retention_deadline(self.retention, &BTreeSet::new()),
                 state.control_gate.clone(),
-                state.execution_registry.clone(),
+                state.services.execution_registry(),
             )
         };
         let deadline = deadline?;
@@ -369,7 +369,7 @@ fn observe_terminal_retirements(
             .collect::<Vec<_>>();
         (
             state.control_gate.clone(),
-            state.execution_registry.clone(),
+            state.services.execution_registry(),
             state.proof_handle(),
             observations,
         )
@@ -1152,7 +1152,7 @@ mod tests {
             state
                 .finish_spawn(1, source.clone(), handle.clone(), false)
                 .unwrap();
-            state.execution_registry.clone().unwrap()
+            state.services.execution_registry().unwrap()
         };
         let mut lifecycle = Lifecycle::testing(Duration::ZERO);
         lifecycle.maintain(&host, true);
@@ -1394,7 +1394,7 @@ mod tests {
             state
                 .finish_spawn(1, source.clone(), handle.clone(), false)
                 .unwrap();
-            let registry = state.execution_registry.clone().unwrap();
+            let registry = state.services.execution_registry().unwrap();
             let gate = state.control_gate.clone();
             drop(state.unregister_client(1));
             (registry, gate)
@@ -1524,7 +1524,7 @@ mod tests {
             state
                 .finish_spawn(1, source.clone(), handle.clone(), false)
                 .unwrap();
-            let registry = state.execution_registry.clone().unwrap();
+            let registry = state.services.execution_registry().unwrap();
             drop(state.unregister_client(1));
             registry
         };
@@ -1692,7 +1692,7 @@ mod tests {
                     Instant::now() + crate::host::chat::ACKNOWLEDGEMENT_GRACE,
                 ),
             );
-            state.execution_registry.clone().unwrap()
+            state.services.execution_registry().unwrap()
         };
         // Genuine disconnect removes both subscriptions. There is no durable
         // replacement pin yet: only the pending receipt prevents cleanup.
@@ -1839,7 +1839,7 @@ mod tests {
                 "A saved pane claimed this terminal while cleanup settled; result retained".into(),
             );
             state.terminal_retirements.insert(source.id, retirement);
-            state.execution_registry.clone().unwrap()
+            state.services.execution_registry().unwrap()
         };
         handle.begin_completed_retirement().unwrap();
         wait_until(|| {

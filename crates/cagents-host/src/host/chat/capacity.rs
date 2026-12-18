@@ -372,7 +372,7 @@ fn make_room(host: &SharedHost) -> bool {
             .iter()
             .filter_map(|(&id, record)| spare(&state, id, record))
             .collect();
-        (spares, state.execution_registry.clone())
+        (spares, state.services.execution_registry())
     };
     if spares.is_empty() {
         return false;
@@ -430,7 +430,7 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
             return false;
         }
         let source = record.session.clone();
-        let registry = state.execution_registry.clone();
+        let registry = state.services.execution_registry();
         match Reservation::closing(host, &mut state, &source) {
             Ok(fence) => (fence, registry),
             Err(_) => return false,
@@ -2021,7 +2021,8 @@ mod tests {
             &directory.path().join("capacity-model.sqlite"),
         )
         .unwrap();
-        host.lock().unwrap().execution_registry = Some(Arc::new(std::sync::Mutex::new(registry)));
+        host.services()
+            .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
         let mut source = session();
         source.proof = Some(host.lock().unwrap().proof().clone());
         source.launch.session_id = Some("12345678-1234-4234-8234-123456789abc".into());
@@ -2192,7 +2193,7 @@ mod tests {
             .unwrap()
             .subscribers
             .insert(0, false);
-        let registry = host.lock().unwrap().execution_registry.clone().unwrap();
+        let registry = host.services().execution_registry().unwrap();
         // Internal execution client 0 dispatches directly to the shared close
         // handler, avoiding the interactive ownership lookup's earlier lock.
         // Hold the real preflight boundary: close must reserve before waiting
@@ -2842,8 +2843,8 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
                 registry.register_agent_authority(&owned).unwrap();
             }
             assert!(registry.agent_for_session(source.id).unwrap().is_none());
-            host.lock().unwrap().execution_registry =
-                Some(Arc::new(std::sync::Mutex::new(registry)));
+            host.services()
+                .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
             assert!(
                 inspect(&host, source.id)
                     .unwrap()
@@ -2985,7 +2986,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         let host = host();
         let (_directory, source, handle) = history_reader(&host, false);
         let proof = inspect(&host, source.id).unwrap().proof;
-        let verified_registry = host.lock().unwrap().execution_registry.take().unwrap();
+        let verified_registry = host.services().take_execution_registry().unwrap();
         let blocked = inspect(&host, source.id).unwrap().release_blocked.unwrap();
         assert!(blocked.contains("registry is unavailable"), "{blocked}");
         assert!(release(&host, &proof, false).is_err());
@@ -3006,7 +3007,8 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
                 .unwrap()
                 .is_empty()
         );
-        host.lock().unwrap().execution_registry = Some(verified_registry);
+        host.services()
+            .set_execution_registry(Some(verified_registry));
         let fresh = inspect(&host, source.id).unwrap();
         assert_eq!(fresh.release_blocked, None);
         release(&host, &fresh.proof, false).unwrap();
@@ -3119,7 +3121,9 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         let registry = Arc::new(std::sync::Mutex::new(registry));
         {
             let mut state = host.lock().unwrap();
-            state.execution_registry = Some(registry.clone());
+            state
+                .services
+                .set_execution_registry(Some(registry.clone()));
             state.chat_handoffs.insert(source.id, receipt);
         }
         let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
@@ -3369,7 +3373,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
 
         let previous = host();
         let (fixture, source, _) = history_reader(&previous, false);
-        let registry = previous.lock().unwrap().execution_registry.clone();
+        let registry = previous.services().execution_registry();
         let connect = |host: &SharedHost, client_id, session: Session| {
             let (client, server) = UnixStream::pair().unwrap();
             let host = host.clone();
@@ -3399,8 +3403,8 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
             boot_id: BootId::new("new-boot"),
             host_incarnation: HostIncarnation::new("new-incarnation"),
         };
-        let mut state = HostState::new(proof.clone());
-        state.execution_registry = registry;
+        let state = HostState::new(proof.clone());
+        state.services.set_execution_registry(registry);
         let current = Arc::new(HostLock::new(state));
         let (restored, restored_server) = connect(&current, 72, saved.clone());
         let restored = restored.unwrap();
@@ -3803,7 +3807,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         let (_directory, source, _) = closed_history(&host);
         let proof = inspect(&host, source.id).unwrap().proof;
         release(&host, &proof, false).unwrap();
-        let registry = host.lock().unwrap().execution_registry.take().unwrap();
+        let registry = host.services().take_execution_registry().unwrap();
         let (missing, server) = restore_client(&host, source.clone(), 51);
         let missing = match missing {
             Err(failure) => failure,
@@ -3812,7 +3816,8 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         server.join().unwrap();
         assert!(host.lock().unwrap().chats.is_empty());
         assert!(host.lock().unwrap().chat_spawning.is_empty());
-        host.lock().unwrap().execution_registry = Some(registry.clone());
+        host.services()
+            .set_execution_registry(Some(registry.clone()));
         let (repaired, server) = restore_client(&host, source.clone(), 52);
         let repaired = repaired.unwrap();
         wait_for_client_history(&repaired, true);

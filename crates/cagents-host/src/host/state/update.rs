@@ -44,7 +44,7 @@ pub(in crate::host) fn inspect_interruption(
             })
         });
         (
-            state.execution_registry.clone(),
+            state.services.execution_registry(),
             record.handle.clone(),
             terminal,
             record.handle.owns_work()
@@ -159,7 +159,7 @@ pub(in crate::host) fn inspect_fenced(
     let (registry, handles, mut migrations, terminals, paired) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
-            state.execution_registry.clone(),
+            state.services.execution_registry(),
             state
                 .chats
                 .iter()
@@ -473,12 +473,7 @@ pub(in crate::host) fn mark_carried_agent_runs(
     host: &SharedHost,
     impact: &DaemonImpact,
 ) -> Result<Vec<crate::model::RunId>, ProtocolError> {
-    let Some(registry) = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone()
-    else {
+    let Some(registry) = host.services().execution_registry() else {
         return Ok(Vec::new());
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -508,11 +503,7 @@ pub(in crate::host) fn mark_carried_agent_runs(
 
 /// Withdraws [`mark_carried_agent_runs`]' marks after a refused preparation.
 pub(in crate::host) fn clear_carried_agent_runs(host: &SharedHost, runs: &[crate::model::RunId]) {
-    let registry = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .execution_registry
-        .clone();
+    let registry = host.services().execution_registry();
     if let Some(registry) = registry
         && let Err(error) = registry
             .lock()

@@ -2703,7 +2703,8 @@ mod tests {
         assert!(registry.model().is_err());
 
         let host = super::super::service::test_host();
-        host.lock().unwrap().execution_registry = Some(Arc::new(Mutex::new(registry)));
+        host.services()
+            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
         let handle = Handle::idle(Arc::downgrade(&host));
         for scope in [
             Scope::All,
@@ -2742,9 +2743,11 @@ mod tests {
         let host = super::super::service::test_host();
         let handle = Handle::idle(Arc::downgrade(&host));
         {
-            let mut state = host.lock().unwrap();
+            let state = host.lock().unwrap();
             state.services.set_work(Some(handle.clone()));
-            state.execution_registry = Some(registry.clone());
+            state
+                .services
+                .set_execution_registry(Some(registry.clone()));
         }
         let mut scanner = Scanner {
             settings_checked: Some(Instant::now()),
@@ -2774,10 +2777,11 @@ mod tests {
         assert_eq!(scanner.project_generation, handle.project_generation());
 
         // With no project edge, a later scanner tick needs no registry read.
-        host.lock().unwrap().execution_registry = None;
+        host.services().set_execution_registry(None);
         scanner.tick(&handle, &host);
         assert!(scanner.project_retry.is_none());
-        host.lock().unwrap().execution_registry = Some(registry.clone());
+        host.services()
+            .set_execution_registry(Some(registry.clone()));
 
         let mut first_read = true;
         let (selected, shared) = handle

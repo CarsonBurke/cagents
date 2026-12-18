@@ -6241,7 +6241,7 @@ fn chat_command(
         let handle = record.handle.clone();
         let deliveries = delivery.and_then(|_| state.services.chat_deliveries());
         let reopening = input_has_deferred_authority(&state, client, chat_id);
-        let registry = delivery.and_then(|_| state.execution_registry.clone());
+        let registry = delivery.and_then(|_| state.services.execution_registry());
         let awaits_prompt_receipt = command.awaits_prompt_receipt(record.session.launch.provider);
         (
             handle,

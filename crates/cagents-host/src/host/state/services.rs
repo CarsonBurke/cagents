@@ -2,8 +2,8 @@
 //! subsystems (`work`, `candidates`, `schedules`, `automations`,
 //! `prompt_answering`, `browser_cdp`, `mobile_relay`, `prompt_cache`,
 //! `chat_deliveries`, `background_chat_closes`, `delivered_frames`,
-//! `channel_titles`, `workspace_registry`, `mailbox`, `mailbox_seal`, and
-//! `notifications`).
+//! `channel_titles`, `workspace_registry`, `execution_registry`, `mailbox`,
+//! `mailbox_seal`, and `notifications`).
 //!
 //! # Lock order
 //!
@@ -34,6 +34,7 @@ struct Inner {
     delivered_frames: Option<Arc<super::super::model::DeliveredFrames>>,
     channel_titles: Option<super::super::workspace::titles::Updates>,
     workspace_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
+    execution_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
     mailbox: Option<super::super::agent_execution::mailbox::Handle>,
     mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
     notifications: Option<super::super::notifications::Handle>,
@@ -58,6 +59,7 @@ impl Default for Inner {
             delivered_frames: None,
             channel_titles: None,
             workspace_registry: None,
+            execution_registry: None,
             mailbox: None,
             mailbox_seal: None,
             notifications: None,
@@ -401,6 +403,37 @@ impl ServiceHandles {
             .unwrap_or_else(PoisonError::into_inner)
             .notifications = handle;
     }
+
+    pub(in crate::host) fn execution_registry(
+        &self,
+    ) -> Option<Arc<Mutex<super::super::model::Registry>>> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .execution_registry
+            .clone()
+    }
+
+    pub(in crate::host) fn set_execution_registry(
+        &self,
+        registry: Option<Arc<Mutex<super::super::model::Registry>>>,
+    ) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .execution_registry = registry;
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn take_execution_registry(
+        &self,
+    ) -> Option<Arc<Mutex<super::super::model::Registry>>> {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .execution_registry
+            .take()
+    }
 }
 
 #[cfg(test)]
@@ -435,6 +468,7 @@ mod tests {
             assert!(worker_host.services().delivered_frames().is_none());
             assert!(worker_host.services().channel_titles().is_none());
             assert!(worker_host.services().workspace_registry().is_none());
+            assert!(worker_host.services().execution_registry().is_none());
             assert!(worker_host.services().mailbox().is_none());
             assert!(worker_host.services().mailbox_seal().is_none());
             assert!(worker_host.services().notifications().is_none());
