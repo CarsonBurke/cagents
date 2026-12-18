@@ -3848,11 +3848,15 @@ fn every_shortcut_descriptor_has_a_unique_configurable_binding() {
     for descriptor in GLOBAL_SHORTCUT_DESCRIPTORS {
         assert!(!descriptor.label.is_empty());
         let keys = shortcut_keys(descriptor.action, &shortcuts);
-        // Showing or hiding checkouts changes a lasting preference, so it
-        // is the one action left for the user to bind.
+        // Showing or hiding checkouts changes a lasting preference, and New
+        // editor came after the chords near New terminal's were in people's
+        // tables, so those two are left for the user to bind.
         assert_eq!(
             keys.is_empty(),
-            descriptor.action == GlobalShortcut::ToggleCheckouts,
+            matches!(
+                descriptor.action,
+                GlobalShortcut::ToggleCheckouts | GlobalShortcut::NewEditor
+            ),
             "{} is bound by default exactly when it should be",
             descriptor.label
         );
