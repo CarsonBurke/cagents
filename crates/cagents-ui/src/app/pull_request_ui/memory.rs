@@ -288,6 +288,9 @@ impl Memory {
     /// Changes whenever what is remembered of `conversation` changes, however
     /// late that is, so its chats label again from it: 0 while nothing is.
     pub(in crate::app) fn revision(&self, conversation: TerminalId) -> u64 {
+        if self.lists.is_empty() {
+            return 0;
+        }
         self.lists
             .get(&conversation)
             .map_or(0, |held| held.revision)

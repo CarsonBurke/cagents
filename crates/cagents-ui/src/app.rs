@@ -673,7 +673,7 @@ pub struct Cagents {
     pull_request_observations: Arc<crate::pull_request_observations::Observations>,
     workspace_view_generation: u64,
     workspace_scroll_id: widget::Id,
-    github_availability: HashMap<ProjectId, GitHubAvailability>,
+    github_availability: window_state::GitHubAvailabilityMap,
     /// Locally derived read identity; never grants GitHub mutation authority.
     review_repositories: HashMap<ProjectId, GitHubRepoKey>,
     review_watches: HashMap<ProjectId, review_request_ui::Watch>,
@@ -1850,7 +1850,7 @@ impl Application for Cagents {
             pull_request_observations: Default::default(),
             workspace_view_generation: 0,
             workspace_scroll_id: widget::Id::new("workspace-strip-0"),
-            github_availability: HashMap::new(),
+            github_availability: window_state::GitHubAvailabilityMap::default(),
             review_repositories: HashMap::new(),
             review_watches: HashMap::new(),
             repository_generations: HashMap::new(),
