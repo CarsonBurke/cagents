@@ -1332,6 +1332,7 @@ impl Runtime {
                 command,
                 output,
                 status,
+                action,
                 ..
             } => {
                 // The provider's own account of what the command is for: the
@@ -1362,7 +1363,16 @@ impl Runtime {
                     && command.trim().is_empty()
                     && label.trim().is_empty();
                 if unwritten && output.is_empty() {
-                    rows.push(design::caption("Waiting for the command.").into());
+                    rows.push(
+                        design::caption(match action {
+                            chat::CommandAction::Run => "Waiting for the command.",
+                            chat::CommandAction::Read => "Waiting for the file to read.",
+                            chat::CommandAction::Search | chat::CommandAction::List => {
+                                "Waiting for the pattern."
+                            }
+                        })
+                        .into(),
+                    );
                 } else if output.is_empty() {
                     rows.push(design::caption("No output.").into());
                 } else {

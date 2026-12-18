@@ -147,9 +147,19 @@ impl ActiveMessages {
             .ok_or("Claude block arrived before message_start")?;
         let index = index.ok_or("Claude block has no index")?;
         let slot = match message.blocks.entry(index) {
-            // A replacement already owns one unit of the budget.
+            // A replacement already owns one unit of the budget. A restart
+            // of the same call is still the call its assistant frame carried.
             Entry::Occupied(mut entry) => {
-                entry.insert(build(&message.id, index));
+                let carried = entry
+                    .get()
+                    .as_ref()
+                    .filter(|block| block.carried)
+                    .map(|block| block.item.id.clone());
+                let mut block = build(&message.id, index);
+                if let Some(block) = &mut block {
+                    block.carried = carried.is_some_and(|id| id == block.item.id);
+                }
+                entry.insert(block);
                 entry.into_mut()
             }
             Entry::Vacant(entry) if self.block_count < MAX_TOOLS => {
@@ -321,6 +331,11 @@ impl Claude {
     /// would otherwise stay "running" with as much of its input as had
     /// arrived, often none, for as long as the conversation stays open.
     fn discard_unfinished_calls(&mut self, parent: &str, ids: Vec<String>, step: &mut Step) {
+        // A call whose result arrived ran, however its stream ended.
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !Self::completed_tool(&self.tools, Some(parent), id))
+            .collect();
         if ids.is_empty() {
             return;
         }

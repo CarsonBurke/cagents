@@ -1270,7 +1270,7 @@ fn a_call_its_retry_replaces_unclosed_leaves_the_transcript() {
 /// carried stays, and so does everything else the message said.
 #[test]
 fn a_call_its_message_ends_without_stays_only_once_carried() {
-    for end in ["message_stop", "result"] {
+    for end in ["message_stop", "result", "interrupted"] {
         let mut adapter = Claude::default();
         let mut frames = cut_off_call(None, "msg-1", "cut");
         frames.extend([
@@ -1282,14 +1282,18 @@ fn a_call_its_message_ends_without_stays_only_once_carried() {
                 "content_block":{"type":"text","text":"Partial"}})),
         ]);
         receive_all(&mut adapter, frames);
-        let ended = receive_all(
-            &mut adapter,
-            [if end == "result" {
-                json!({"type":"result","subtype":"success","is_error":false,"result":""})
-            } else {
-                stream(json!({"type":"message_stop"}))
-            }],
-        );
+        let ended = adapter
+            .receive(match end {
+                "result" => {
+                    json!({"type":"result","subtype":"success","is_error":false,"result":""})
+                }
+                // Stop pressed while the call was being written.
+                "interrupted" => json!({"type":"result","subtype":"error_during_execution",
+                    "is_error":true,"uuid":"r"}),
+                _ => stream(json!({"type":"message_stop"})),
+            })
+            .unwrap()
+            .events;
         let removed: Vec<&String> = ended
             .iter()
             .flat_map(|event| match event {
@@ -1304,8 +1308,8 @@ fn a_call_its_message_ends_without_stays_only_once_carried() {
 
 /// A command whose block stops before any of its input arrived was cut
 /// off: no command has no input. It leaves the transcript rather than
-/// becoming a raw "Bash" call, and an assistant frame that carries it after
-/// all brings it back whole.
+/// becoming a raw "Bash" call. One that an assistant frame carried whole
+/// before its stop stays as that frame left it.
 #[test]
 fn a_command_that_stops_without_input_leaves_until_carried() {
     let mut adapter = Claude::default();
@@ -1404,6 +1408,30 @@ fn only_the_unfinished_call_of_a_message_leaves() {
             if id == "stopped" && command == "ls")));
     let ended = receive_all(&mut adapter, [stream(json!({"type":"message_stop"}))]);
     assert_eq!(removed(&ended), ["cut"]);
+}
+
+/// A call a subagent's assistant frame carried stays in its transcript.
+#[test]
+fn a_subagents_carried_call_stays_when_its_message_ends() {
+    let mut adapter = Claude::default();
+    receive_all(&mut adapter, cut_off_call(Some("agent"), "msg-1", "tool-1"));
+    let carried = receive_all(
+        &mut adapter,
+        [
+            json!({"type":"assistant","uuid":"a1","parent_tool_use_id":"agent",
+            "message":{"id":"msg-1","content":[
+                {"type":"tool_use","id":"tool-1","name":"Bash","input":{"command":"ls"}}]}}),
+        ],
+    );
+    assert!(carried.iter().any(|event| matches!(event,
+        Event::SubagentItem { item: Item { content: ItemContent::Command { command, .. }, .. }, .. }
+            if command == "ls")));
+    let ended = receive_all(
+        &mut adapter,
+        [json!({"type":"stream_event","parent_tool_use_id":"agent",
+            "event":{"type":"message_stop"}})],
+    );
+    assert_eq!(removed(&ended), Vec::<&str>::new());
 }
 
 /// A subagent's cut-off call leaves that subagent's transcript.
