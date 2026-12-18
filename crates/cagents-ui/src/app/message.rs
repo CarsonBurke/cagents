@@ -544,6 +544,22 @@ pub enum Message {
     WorktreeBaseChanged(String),
     WorktreeDestinationChanged(String),
     ToggleWorktreeAdvanced,
+    WorktreeSetupLoaded {
+        project_id: ProjectId,
+        repository: PathBuf,
+        result: Result<Option<Box<worktree_dialog::LoadedWorktreeSetup>>, String>,
+    },
+    ToggleWorktreeSetupSkip,
+    TrustWorktreeSetup,
+    WorktreeSetupTrusted {
+        project_id: ProjectId,
+        fingerprint: String,
+        result: Result<(), String>,
+    },
+    WorktreeSetupPrepared {
+        worktree: PathBuf,
+        result: Result<Box<crate::worktree_setup::SetupPreparation>, String>,
+    },
     WorktreeInputResolved {
         project_id: ProjectId,
         operation_id: crate::model::OperationId,

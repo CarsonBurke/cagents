@@ -347,6 +347,10 @@ impl Cagents {
             .request
             .as_ref()
             .map(|request| request.repository.clone());
+        let setup_intent = operation
+            .request
+            .as_ref()
+            .and_then(|request| request.setup_intent.clone());
         let outcome = match result {
             Ok(report) => {
                 operation.created_worktree = match &report.outcome {
@@ -370,6 +374,10 @@ impl Cagents {
         if let (Some(repository), Some(WorktreeCreationOutcome::Created { worktree, warnings })) =
             (repository, outcome)
         {
+            let setup = setup_intent
+                .as_ref()
+                .map(|intent| self.prepare_worktree_setup_task(worktree.path.clone(), intent))
+                .unwrap_or_else(Task::none);
             if let Some(origin) = origin {
                 return Task::batch([
                     close,
@@ -379,6 +387,7 @@ impl Cagents {
                         worktree,
                         warnings,
                     }),
+                    setup,
                 ]);
             }
             return Task::batch([
@@ -389,6 +398,7 @@ impl Cagents {
                     worktree,
                     warnings,
                 }),
+                setup,
             ]);
         }
         close

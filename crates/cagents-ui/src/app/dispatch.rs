@@ -2273,6 +2273,32 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Message::WorktreeSetupLoaded {
+                project_id,
+                repository,
+                result,
+            } => {
+                self.finish_worktree_setup_load(project_id, repository, result);
+                Task::none()
+            }
+            Message::ToggleWorktreeSetupSkip => {
+                if let Some(dialog) = &mut self.worktree_dialog {
+                    dialog.toggle_setup_skip();
+                }
+                Task::none()
+            }
+            Message::TrustWorktreeSetup => self.trust_worktree_setup(),
+            Message::WorktreeSetupTrusted {
+                project_id,
+                fingerprint,
+                result,
+            } => {
+                self.finish_worktree_setup_trust(project_id, fingerprint, result);
+                Task::none()
+            }
+            Message::WorktreeSetupPrepared { worktree, result } => {
+                self.finish_worktree_setup_prepare(worktree, result.map(|prep| *prep))
+            }
             Message::WorktreeInputResolved {
                 project_id,
                 operation_id,
