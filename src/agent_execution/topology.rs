@@ -25,6 +25,16 @@ pub struct TopologyNode {
     pub children: Vec<TopologyNode>,
 }
 
+/// One pending approval or question surfaced across the orchestration fleet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    pub session_id: TerminalId,
+    pub title: Option<String>,
+    pub provider: Option<String>,
+    pub project_name: Option<String>,
+    pub summary: String,
+}
+
 /// Parent → child session forest with summary activity counters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Topology {
@@ -35,10 +45,16 @@ pub struct Topology {
     pub idle_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
+    #[serde(default)]
+    pub pending_requests: usize,
+    #[serde(default)]
+    pub rate_limited_sessions: usize,
+    #[serde(default)]
+    pub approvals: Vec<PendingApproval>,
 }
 
 /// Session activity and context-usage totals for one scope (overall, project,
-/// or worktree).
+/// worktree, or channel).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ScopeRollup {
     pub total_sessions: usize,
@@ -47,9 +63,15 @@ pub struct ScopeRollup {
     pub idle_sessions: usize,
     pub exited_sessions: usize,
     pub delegated_agents: usize,
+    #[serde(default)]
+    pub pending_requests: usize,
+    #[serde(default)]
+    pub rate_limited_sessions: usize,
     pub total_context_tokens: u64,
     pub max_context_fraction: Option<f64>,
     pub providers: BTreeMap<String, usize>,
+    #[serde(default)]
+    pub accounts: BTreeMap<String, usize>,
 }
 
 impl ScopeRollup {
@@ -57,6 +79,12 @@ impl ScopeRollup {
         self.total_sessions += 1;
         if member.session.delegation.is_some() {
             self.delegated_agents += 1;
+        }
+        if !member.exited && member.request.is_some() {
+            self.pending_requests += 1;
+        }
+        if !member.exited && member.limit.is_some() {
+            self.rate_limited_sessions += 1;
         }
         if member.exited {
             self.exited_sessions += 1;
@@ -82,7 +110,24 @@ impl ScopeRollup {
                 .entry(provider.executable().to_owned())
                 .or_default() += 1;
         }
+        if let Some(account) = &member.account {
+            let label = account
+                .label
+                .as_deref()
+                .filter(|label| !label.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| account.id.to_string());
+            *self.accounts.entry(label).or_default() += 1;
+        }
     }
+}
+
+/// Activity and context-usage rollup for one daemon-owned channel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelRollup {
+    pub channel: crate::model::ChannelId,
+    pub repository: Option<PathBuf>,
+    pub rollup: ScopeRollup,
 }
 
 /// Activity and context-usage rollup for one worktree or directory within a
@@ -102,12 +147,14 @@ pub struct ProjectRollup {
     pub worktrees: Vec<WorktreeRollup>,
 }
 
-/// Complete session & context-usage rollup across all listed projects and
-/// worktrees.
+/// Complete session & context-usage rollup across all listed projects,
+/// worktrees, and channels.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RollupReport {
     pub totals: ScopeRollup,
     pub projects: Vec<ProjectRollup>,
+    #[serde(default)]
+    pub channels: Vec<ChannelRollup>,
 }
 
 /// Builds a cycle-safe, deterministically ordered parent → child forest from a
@@ -193,9 +240,25 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
     }
 
     let mut totals = ScopeRollup::default();
+    let mut approvals = Vec::new();
     for member in &members {
         totals.observe(member);
+        if !member.exited
+            && let Some(request) = &member.request
+        {
+            approvals.push(PendingApproval {
+                session_id: member.session.id,
+                title: member.session.title.clone(),
+                provider: member
+                    .session
+                    .provider
+                    .map(|provider| provider.executable().to_owned()),
+                project_name: member.session.project_name.clone(),
+                summary: request.summary.clone(),
+            });
+        }
     }
+    approvals.sort_by(|a, b| a.session_id.cmp(&b.session_id));
 
     let roots = root_indices
         .into_iter()
@@ -210,6 +273,9 @@ pub fn build_topology(sessions: &Sessions) -> Topology {
         idle_sessions: totals.idle_sessions,
         exited_sessions: totals.exited_sessions,
         delegated_agents: totals.delegated_agents,
+        pending_requests: totals.pending_requests,
+        rate_limited_sessions: totals.rate_limited_sessions,
+        approvals,
     }
 }
 
@@ -227,8 +293,22 @@ pub fn build_rollup(sessions: &Sessions) -> RollupReport {
     }
 
     let mut buckets: BTreeMap<Option<PathBuf>, ProjectBucket> = BTreeMap::new();
+    let mut channel_buckets: BTreeMap<crate::model::ChannelId, (Option<PathBuf>, ScopeRollup)> =
+        BTreeMap::new();
     for member in &members {
         totals.observe(member);
+        if let Some(channel) = member.session.channel {
+            let entry = channel_buckets.entry(channel).or_insert_with(|| {
+                (
+                    member.session.channel_repository.clone(),
+                    ScopeRollup::default(),
+                )
+            });
+            if entry.0.is_none() {
+                entry.0 = member.session.channel_repository.clone();
+            }
+            entry.1.observe(member);
+        }
         let project_key = member
             .session
             .project
@@ -302,7 +382,28 @@ pub fn build_rollup(sessions: &Sessions) -> RollupReport {
             .then_with(|| a.project_name.cmp(&b.project_name))
     });
 
-    RollupReport { totals, projects }
+    let mut channels: Vec<ChannelRollup> = channel_buckets
+        .into_iter()
+        .map(|(channel, (repository, rollup))| ChannelRollup {
+            channel,
+            repository,
+            rollup,
+        })
+        .collect();
+    channels.sort_by(|a, b| {
+        let a_busy = a.rollup.waiting_sessions + a.rollup.active_sessions;
+        let b_busy = b.rollup.waiting_sessions + b.rollup.active_sessions;
+        b_busy
+            .cmp(&a_busy)
+            .then_with(|| b.rollup.total_sessions.cmp(&a.rollup.total_sessions))
+            .then_with(|| a.channel.cmp(&b.channel))
+    });
+
+    RollupReport {
+        totals,
+        projects,
+        channels,
+    }
 }
 
 fn unique_members(sessions: &Sessions) -> Vec<Member> {
@@ -544,5 +645,78 @@ mod tests {
         assert_eq!(report.projects[0].worktrees.len(), 2);
         assert_eq!(report.projects[1].project_name, "beta");
         assert_eq!(report.projects[1].rollup.exited_sessions, 1);
+    }
+
+    #[test]
+    fn rolls_up_channels_pending_approvals_rate_limits_and_accounts() {
+        let channel = crate::model::ChannelId::new();
+        let mut a = member(
+            "lead",
+            Provider::Claude,
+            ActivityState::Approval,
+            Lineage(TerminalId::new()),
+            None,
+            Some("/repos/alpha"),
+            Some("/repos/alpha"),
+            Some((40_000, Some(200_000))),
+        );
+        a.session.channel = Some(channel);
+        a.session.channel_repository = Some(PathBuf::from("/repos/alpha"));
+        a.request = Some(crate::chat::RequestSummary {
+            kind: crate::chat::RequestKind::Approval,
+            summary: "Run cargo test".into(),
+            id: "req-1".into(),
+            token: "tok-1".into(),
+            quick: Vec::new(),
+        });
+        a.account = Some(crate::agent_execution::directory::SessionAccount {
+            id: "claude/system".parse().unwrap(),
+            label: Some("work@example.com".into()),
+            status: None,
+            remaining: Vec::new(),
+            stale: false,
+            observed_at: None,
+            ordinary_usage_allowed: None,
+        });
+
+        let mut b = member(
+            "worker",
+            Provider::Codex,
+            ActivityState::Idle,
+            Lineage(TerminalId::new()),
+            Some(a.session.lineage),
+            Some("/repos/alpha"),
+            Some("/repos/alpha/.worktrees/w1"),
+            None,
+        );
+        b.session.channel = Some(channel);
+        b.limit = Some(crate::agent_execution::directory::UsageLimit {
+            summary: "Codex limit reached".into(),
+            reset: None,
+            resets_at: None,
+        });
+
+        let sessions = Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![a.clone(), b],
+        };
+
+        let topology = build_topology(&sessions);
+        assert_eq!(topology.pending_requests, 1);
+        assert_eq!(topology.rate_limited_sessions, 1);
+        assert_eq!(topology.approvals.len(), 1);
+        assert_eq!(topology.approvals[0].session_id, a.session.id);
+        assert_eq!(topology.approvals[0].summary, "Run cargo test");
+
+        let report = build_rollup(&sessions);
+        assert_eq!(report.totals.pending_requests, 1);
+        assert_eq!(report.totals.rate_limited_sessions, 1);
+        assert_eq!(report.totals.accounts.get("work@example.com"), Some(&1));
+        assert_eq!(report.channels.len(), 1);
+        assert_eq!(report.channels[0].channel, channel);
+        assert_eq!(report.channels[0].rollup.total_sessions, 2);
+        assert_eq!(report.channels[0].rollup.pending_requests, 1);
+        assert_eq!(report.channels[0].rollup.rate_limited_sessions, 1);
     }
 }

@@ -388,6 +388,20 @@ fn topology_human(topology: &cagents::agent_execution::topology::Topology) -> St
     for root in &topology.roots {
         push_topology_node(root, "", None, &mut lines);
     }
+    if !topology.approvals.is_empty() {
+        lines.push(format!("Pending approvals ({}):", topology.approvals.len()));
+        for approval in &topology.approvals {
+            let label = approval
+                .title
+                .as_deref()
+                .filter(|title| !title.is_empty())
+                .unwrap_or("untitled");
+            lines.push(format!(
+                "  {} ({label}): {}",
+                approval.session_id, approval.summary
+            ));
+        }
+    }
     lines.join("\n")
 }
 
@@ -411,6 +425,12 @@ fn format_scope_summary(rollup: &cagents::agent_execution::topology::ScopeRollup
     }
     if rollup.delegated_agents > 0 {
         parts.push(format!("{} delegated", rollup.delegated_agents));
+    }
+    if rollup.pending_requests > 0 {
+        parts.push(format!("{} pending", rollup.pending_requests));
+    }
+    if rollup.rate_limited_sessions > 0 {
+        parts.push(format!("{} limited", rollup.rate_limited_sessions));
     }
     if rollup.total_context_tokens > 0 {
         let mut ctx = format!("ctx {}", format_tokens(rollup.total_context_tokens));
@@ -448,6 +468,16 @@ fn rollup_human(report: &cagents::agent_execution::topology::RollupReport) -> St
             lines.push(format!(
                 "  {connector}{name}  {}",
                 format_scope_summary(&worktree.rollup)
+            ));
+        }
+    }
+    if !report.channels.is_empty() {
+        lines.push("Channels:".to_owned());
+        for channel in &report.channels {
+            lines.push(format!(
+                "  {}  {}",
+                channel.channel,
+                format_scope_summary(&channel.rollup)
             ));
         }
     }
