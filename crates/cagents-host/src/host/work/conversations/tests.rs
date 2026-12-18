@@ -74,6 +74,7 @@ fn facts(directory: &str) -> Facts {
                 others: BTreeMap::new(),
                 read: None,
                 others_read: BTreeMap::new(),
+                validator: None,
             })),
             local: Some(Arc::new(local)),
             not_github: false,

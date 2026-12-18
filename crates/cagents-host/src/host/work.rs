@@ -451,6 +451,7 @@ impl Tracked {
     }
 
     fn restore_snapshot(&mut self, synced_at_unix_ms: u64, snapshot: forge::Snapshot) {
+        self.memory.seed_from_snapshot(&snapshot);
         self.hints = Arc::new(snapshot.hints());
         self.snapshot = Some(Arc::new(snapshot));
         self.last_forge_activity_write = Some(Instant::now());
@@ -2036,9 +2037,16 @@ impl Handle {
             let synced_at = now_unix_ms();
             let listing_changed = matches!(
                 &outcome,
+                forge::Outcome::Synced(snapshot)
+                    if !previous_snapshot
+                        .as_deref()
+                        .is_some_and(|previous| previous.same_content(snapshot))
+            );
+            let snapshot_changed = matches!(
+                &outcome,
                 forge::Outcome::Synced(snapshot) if previous_snapshot.as_deref() != Some(snapshot)
             );
-            let snapshot_dirty = snapshot_dirty || listing_changed;
+            let snapshot_dirty = snapshot_dirty || snapshot_changed;
             let serialized = match &outcome {
                 forge::Outcome::Synced(snapshot) if snapshot_dirty => serde_json::to_string(snapshot)
                     .inspect_err(|error| tracing::warn!(%error, "the Work board forge snapshot could not be serialized"))
