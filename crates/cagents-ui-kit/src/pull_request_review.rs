@@ -1092,6 +1092,79 @@ impl State {
             .as_ref()
             .filter(|search| !query.is_empty() && search.query == query)
     }
+}
+
+/// Shell-level follow-ups remaining after [`State::apply_repository_effects`]
+/// has routed every repository-runtime effect into a [`crate::repository_widget::RepositoryRuntime`].
+pub struct AppliedRepositoryEffects {
+    /// Tasks emitted by [`crate::repository_widget::RepositoryRuntime::update`].
+    pub repository_tasks: Vec<iced::Task<crate::repository_widget::RepositoryAction>>,
+    /// External URLs to open in the shell's browser or system opener.
+    pub open_urls: Vec<Url>,
+    /// Pull-request checkout requested by the review, if any (last wins).
+    pub checkout: Option<CheckoutTarget>,
+    /// Existing checkout directory the user asked to open, if any (last wins).
+    pub open_checkout: Option<PathBuf>,
+    /// Updated selected PR number for shells that persist selection (last wins).
+    pub selection_changed: Option<Option<u64>>,
+}
+
+impl State {
+    /// Drains all accumulated [`Effect`]s, applies the repository-runtime
+    /// effects (`OpenFile`, `NextChange`, `PreviousChange`, `CloseFile`,
+    /// `RevealFileDiscussion`) directly to `runtime`, and returns the
+    /// remaining shell-level actions (URLs, checkout, selection persistence).
+    ///
+    /// Shared by both `cagents-ui` and `ceditor` so review-to-diff routing stays
+    /// identical across shells.
+    pub fn apply_repository_effects(
+        &mut self,
+        card: crate::model::CardId,
+        runtime: &mut crate::repository_widget::RepositoryRuntime,
+    ) -> AppliedRepositoryEffects {
+        use crate::repository_widget::RepositoryAction;
+
+        let mut applied = AppliedRepositoryEffects {
+            repository_tasks: Vec::new(),
+            open_urls: Vec::new(),
+            checkout: None,
+            open_checkout: None,
+            selection_changed: None,
+        };
+        for effect in self.take_effects() {
+            match effect {
+                Effect::OpenFile {
+                    path,
+                    old_path,
+                    basis,
+                } => applied.repository_tasks.push(runtime.update(
+                    RepositoryAction::OpenCommittedFile {
+                        card,
+                        path,
+                        old_path,
+                        basis,
+                    },
+                )),
+                Effect::NextChange => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::NextChange { card })),
+                Effect::PreviousChange => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::PreviousChange { card })),
+                Effect::CloseFile => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::BackToFiles { card })),
+                Effect::RevealFileDiscussion => applied
+                    .repository_tasks
+                    .push(runtime.update(RepositoryAction::RevealDiffTop { card })),
+                Effect::OpenUrl(url) => applied.open_urls.push(url),
+                Effect::Checkout(target) => applied.checkout = Some(target),
+                Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
+                Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
+            }
+        }
+        applied
+    }
 
     /// Takes the effects accumulated since the last drain, oldest first.
     pub fn take_effects(&mut self) -> Vec<Effect> {
@@ -7278,6 +7351,43 @@ pub(crate) mod tests {
         drop(state.set_source(None));
         assert!(state.target.is_none());
         assert_eq!(state.list, ListState::Idle);
+    }
+
+    #[test]
+    fn apply_repository_effects_routes_runtime_and_shell_effects() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut runtime =
+            crate::repository_widget::RepositoryRuntime::new(crate::model::RepositoryView {
+                project: crate::model::ProjectId::new(),
+                repository: dir.path().to_path_buf(),
+                worktree: dir.path().to_path_buf(),
+                selected_file: None,
+            });
+        let (mut state, _) = state();
+        let url = Url::parse("https://github.com/org/repo/pull/42").unwrap();
+        let checkout = CheckoutTarget::read_only(
+            dir.path().to_path_buf(),
+            42,
+            Oid::parse("0123456789abcdef0123456789abcdef01234567").unwrap(),
+        );
+        state.effects = vec![
+            Effect::NextChange,
+            Effect::PreviousChange,
+            Effect::CloseFile,
+            Effect::RevealFileDiscussion,
+            Effect::OpenUrl(url.clone()),
+            Effect::Checkout(checkout.clone()),
+            Effect::OpenCheckout(dir.path().to_path_buf()),
+            Effect::SelectionChanged(Some(42)),
+        ];
+
+        let applied = state.apply_repository_effects(crate::model::CardId::new(), &mut runtime);
+        assert!(state.take_effects().is_empty());
+        assert_eq!(applied.repository_tasks.len(), 4);
+        assert_eq!(applied.open_urls, vec![url]);
+        assert_eq!(applied.checkout, Some(checkout));
+        assert_eq!(applied.open_checkout, Some(dir.path().to_path_buf()));
+        assert_eq!(applied.selection_changed, Some(Some(42)));
     }
 }
 

@@ -304,50 +304,19 @@ impl Cagents {
                 .map(move |action| Message::PullRequestReview { card, action })
                 .map(cosmic::Action::App),
         ];
-        let mut selection: Option<Option<u64>> = dismissed_pending.then_some(None);
-        let mut links = Vec::new();
-        let mut checkout = None;
-        let mut checkout_open = None;
-        for effect in pane.review.take_effects() {
-            match effect {
-                pull_request_review::Effect::OpenFile {
-                    path,
-                    old_path,
-                    basis,
-                } => tasks.push(repository_task(pane.runtime.update(
-                    RepositoryAction::OpenCommittedFile {
-                        card,
-                        path,
-                        old_path,
-                        basis,
-                    },
-                ))),
-                pull_request_review::Effect::NextChange => tasks.push(repository_task(
-                    pane.runtime.update(RepositoryAction::NextChange { card }),
-                )),
-                pull_request_review::Effect::PreviousChange => tasks.push(repository_task(
-                    pane.runtime
-                        .update(RepositoryAction::PreviousChange { card }),
-                )),
-                pull_request_review::Effect::CloseFile => tasks.push(repository_task(
-                    pane.runtime.update(RepositoryAction::BackToFiles { card }),
-                )),
-                pull_request_review::Effect::RevealFileDiscussion => tasks.push(repository_task(
-                    pane.runtime
-                        .update(RepositoryAction::RevealDiffTop { card }),
-                )),
-                pull_request_review::Effect::OpenUrl(url) => links.push(url),
-                pull_request_review::Effect::Checkout(target) => {
-                    checkout = pane
-                        .project(&self.sidebar_model)
-                        .map(|project| (project, target));
-                }
-                pull_request_review::Effect::OpenCheckout(path) => checkout_open = Some(path),
-                pull_request_review::Effect::SelectionChanged(number) => {
-                    selection = Some(number);
-                }
-            }
-        }
+        let applied = pane
+            .review
+            .apply_repository_effects(card, &mut pane.runtime);
+        tasks.extend(applied.repository_tasks.into_iter().map(repository_task));
+        let selection = applied
+            .selection_changed
+            .or_else(|| dismissed_pending.then_some(None));
+        let links = applied.open_urls;
+        let checkout = applied.checkout.and_then(|target| {
+            pane.project(&self.sidebar_model)
+                .map(|project| (project, target))
+        });
+        let checkout_open = applied.open_checkout;
         if let Some(number) = selection
             && let Some(state) = self.card_state_mut(card)
             && let CardKind::PullRequests(view) = &mut state.kind

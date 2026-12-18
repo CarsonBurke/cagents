@@ -396,6 +396,31 @@ impl AttachmentState {
     }
 }
 
+/// Formats a failed or unavailable [`LspStatus`] into a user-facing diagnostic
+/// message (preserving full server stderr when present), or `None` for healthy
+/// or idle states.
+pub fn language_server_failure(status: LspStatus) -> Option<String> {
+    match status {
+        LspStatus::Missing { program, .. } => Some(format!("`{program}` was not found on PATH")),
+        LspStatus::Unavailable { reason } => Some(reason),
+        LspStatus::Failed {
+            reason,
+            stderr_tail,
+            ..
+        } => {
+            if stderr_tail.is_empty() {
+                Some(reason)
+            } else {
+                Some(format!(
+                    "{reason}\n\nServer stderr:\n{}",
+                    stderr_tail.join("\n")
+                ))
+            }
+        }
+        LspStatus::Disabled | LspStatus::Starting | LspStatus::Ready => None,
+    }
+}
+
 /// Whether a published diagnostics list still describes the buffer on screen.
 ///
 /// `published` is the version the manager stamped the list with; `document` is
