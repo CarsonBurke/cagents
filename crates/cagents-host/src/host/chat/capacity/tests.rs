@@ -198,9 +198,9 @@ fn same_launch_can_retry_after_pending_admission_and_shutdown_end() {
     let host = host();
     let mut source = session();
     source.launch.session_id = Some("92bec561-2706-4e26-a34d-468f5a67148c".into());
-    host.lock().unwrap().shutting_down = true;
+    host.lock().unwrap().set_shutting_down(true);
     assert!(Reservation::new(&host, &source).err().unwrap().retryable);
-    host.lock().unwrap().shutting_down = false;
+    host.lock().unwrap().set_shutting_down(false);
     let held = Reservation::new(&host, &source).unwrap();
     assert!(Reservation::new(&host, &source).err().unwrap().retryable);
     let mut changed = source.clone();
@@ -2080,7 +2080,7 @@ fn saved_history_preparation_retries_pending_transitions_without_changing_identi
         {
             let mut state = host.lock().unwrap();
             match pending {
-                0 => state.shutting_down = true,
+                0 => state.set_shutting_down(true),
                 1 => {
                     state.chat_spawning.insert(source.id, source.clone());
                 }
@@ -2117,7 +2117,7 @@ fn saved_history_preparation_retries_pending_transitions_without_changing_identi
             .push("--different-recipe".into());
         {
             let mut state = host.lock().unwrap();
-            state.shutting_down = false;
+            state.set_shutting_down(false);
             state.chat_spawning.remove(&source.id);
             state.native_actor_startups.remove(&source.id);
             state.chats.get_mut(&source.id).unwrap().returning_terminal = false;

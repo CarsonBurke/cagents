@@ -382,7 +382,7 @@ fn work(
 fn candidates(host: &SharedHost) -> Option<(Vec<Candidate>, bool)> {
     let (gate, waiting) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return None;
         }
         let waiting = state.services.notifications().map(|notifications| {
@@ -410,7 +410,7 @@ fn candidates(host: &SharedHost) -> Option<(Vec<Candidate>, bool)> {
     });
     let _control = gate.shared();
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down {
+    if state.shutting_down() {
         return None;
     }
     let proof = state.proof();
@@ -511,7 +511,7 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
     let probes = Arc::clone(host.agent_probes());
     let current = || {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        !state.shutting_down
+        !state.shutting_down()
             && state.proof() == &candidate.proof
             && state
                 .terminals
@@ -570,7 +570,7 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
     };
     if observation.attention.is_some() || observation.clear_attention.is_some() {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.shutting_down
+        if !state.shutting_down()
             && !state.notification_closed.contains(&candidate.id)
             && state.proof() == &candidate.proof
             && state

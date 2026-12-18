@@ -392,7 +392,7 @@ fn late_child_reply_survives_committed_carry_and_final_save_failures_without_rec
         )
         .unwrap_err();
         assert!(refusal.message.contains("not committed"));
-        assert!(!original.lock().unwrap().shutting_down);
+        assert!(!original.lock().unwrap().shutting_down());
         assert!(owner.root.is_current());
         // Discovery is reached only AFTER the real carried reader is cut.
         // Its injected failure must drop the host-owned exact guard and wait
@@ -416,7 +416,7 @@ fn late_child_reply_survives_committed_carry_and_final_save_failures_without_rec
                 .message
                 .contains("injected checkpoint discovery failure after reader cut")
         );
-        assert!(!original.lock().unwrap().shutting_down);
+        assert!(!original.lock().unwrap().shutting_down());
         assert!(!original.lock().unwrap().has_committed_upgrade());
         let rollback_probe = PreparedTerminalInput::prepare(handle.clone()).unwrap();
         drop(rollback_probe);

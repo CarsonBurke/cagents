@@ -38,7 +38,7 @@ pub(super) fn chat_command(
     let delivery = delivery.filter(|_| gives_work);
     let (handle, deliveries, registry, reopening, awaits_prompt_receipt) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return Err(unavailable("Daemon is shutting down"));
         }
         let record = attached(&state, client, chat_id)?;
@@ -849,7 +849,7 @@ pub(super) fn completed_queue_page(
                 })
         }
     };
-    if state.shutting_down || !same_source {
+    if state.shutting_down() || !same_source {
         return Err(retryable_unavailable(
             "Native ownership changed while its exact queued input was loading",
         ));
@@ -885,7 +885,7 @@ pub(super) fn retired_queue_attestation_page(
     let bytes = queue_transfer::encode(&queue)?;
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     validate_proof(source.proof.as_ref(), state.proof())?;
-    if state.shutting_down || state.chats.contains_key(&source.id) {
+    if state.shutting_down() || state.chats.contains_key(&source.id) {
         return Err(retryable_unavailable(
             "Native ownership changed while its retired queue evidence was loading",
         ));
@@ -1341,7 +1341,7 @@ pub(super) fn process_inner(
             super::super::account_lifecycle::ensure_idle(host)?;
             let (owners, closing) = {
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if state.shutting_down {
+                if state.shutting_down() {
                     return Err(unavailable("Daemon is shutting down"));
                 }
                 if let Some(receipt) = state.chat_handoffs.get_mut(&chat_id) {

@@ -131,7 +131,7 @@ pub(in crate::host) struct Grant {
 
 impl Grant {
     fn current(&self, state: &HostState, client: ClientId) -> bool {
-        !state.shutting_down
+        !state.shutting_down()
             && Instant::now() < self.expires
             && state.clients.contains_key(&client)
             && state.proof() == &self.proof

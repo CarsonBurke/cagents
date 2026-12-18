@@ -1212,7 +1212,7 @@ mod startup_retryability_tests {
                 Err(SetupError::Invalid(_)),
             ));
         }
-        host.lock().unwrap().shutting_down = true;
+        host.lock().unwrap().set_shutting_down(true);
         assert!(matches!(
             restore_for_start(&host, 0, &source, &proof, owner),
             Err(SetupError::Unavailable(_)),
@@ -1938,7 +1938,7 @@ pub(super) fn finish_outdated_exited_attachment(
 ) -> Result<bool, String> {
     let (source, target) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return Ok(false);
         }
         let Some(record) = state.chats.get(&id) else {
@@ -2102,7 +2102,7 @@ pub(super) fn recover_cleanup_attachment_for_start(
             return Err("This conversation is not a running recoverable cleanup attachment".into());
         }
         if record.handle.is_completed()
-            || state.shutting_down
+            || state.shutting_down()
             || state.chat_handoffs.contains_key(&requested.id)
             || state.native_closing.contains_key(&requested.id)
         {
@@ -2297,7 +2297,7 @@ fn restore_actor_inner(
     if let Some(target) = replacing {
         target.require_current(host).map_err(|error| {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down || state.chat_handoffs.contains_key(&requested.id) {
+            if state.shutting_down() || state.chat_handoffs.contains_key(&requested.id) {
                 SetupError::Unavailable(error.message)
             } else {
                 SetupError::Invalid(error.message)
@@ -2801,7 +2801,7 @@ impl<'a> CloseAuthority<'a> {
     fn permits(self, state: &HostState) -> bool {
         match self {
             Self::Shutdown(startup, _) => startup.owns_exit(state),
-            _ => !state.shutting_down,
+            _ => !state.shutting_down(),
         }
     }
 
@@ -3645,7 +3645,7 @@ pub(in crate::host) fn defer_proved_shutdown(
         {
             return Ok(false);
         }
-        if !state.shutting_down
+        if !state.shutting_down()
             || !state.chats.get(&requested.id).is_some_and(|record| {
                 record.execution_instance == identity.instance
                     && record.session == *requested

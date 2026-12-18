@@ -1241,7 +1241,7 @@ pub(super) fn publish_installed_terminal(
     if let (Some(reservation), Some(sql)) = (&pending.reservation, &sql) {
         reservation.validate(sql)?;
     }
-    if state.shutting_down
+    if state.shutting_down()
         || state.ordinary_exit_cleanup_pending()
         || !state
             .terminals

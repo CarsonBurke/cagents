@@ -729,7 +729,7 @@ pub(super) fn record_event_from(
         // This observer is already installed before adoption commit. It
         // covers natural completion even when later publication failed, and
         // a restored original has no local child-reaper reservation to wake.
-        let wake_exit = state.ordinary_exit_cleanup_pending && worker.is_some() && completed;
+        let wake_exit = state.ordinary_exit_cleanup_pending() && worker.is_some() && completed;
         if root_ended || matches!(wire_event, WireTerminalEvent::AgentActivityChanged { .. }) {
             state.tally_updates.notify_one();
         }

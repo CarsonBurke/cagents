@@ -169,7 +169,11 @@ fn watch(
         relaying(host, client)?;
         // Refused rather than answered, so the linked computer waits before
         // asking again instead of asking a stopping daemon at once.
-        if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+        if host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shutting_down()
+        {
             return Err(ProtocolError::daemon_shutdown_committed());
         }
         let now = super::super::now();

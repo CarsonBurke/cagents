@@ -20,7 +20,7 @@ pub(in crate::host) fn collect(
 ) -> Result<usize, String> {
     let (notifications, generation, evidence) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.startup_state() != StartupState::Ready || state.shutting_down {
+        if state.startup_state() != StartupState::Ready || state.shutting_down() {
             return Ok(0);
         }
         let (Some(notifications), Some(evidence)) =
@@ -89,7 +89,7 @@ pub(in crate::host) fn collect(
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     if state.inventory_generation != generation
         || state.startup_state() != StartupState::Ready
-        || state.shutting_down
+        || state.shutting_down()
     {
         return Ok(0);
     }

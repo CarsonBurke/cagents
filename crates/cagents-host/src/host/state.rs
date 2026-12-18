@@ -54,7 +54,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -212,6 +212,137 @@ impl SharedHeldFollowups {
     }
 }
 
+/// Atomic lifecycle phase flags shared between [`HostLock`] and [`HostState`]
+/// so request-admission gates (`ensure_open`, `ensure_control_open`,
+/// `ensure_terminal_close_open`) and background workers checking shutdown never
+/// serialize on `HostMutex<HostState>`.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedLifecycle(Arc<AtomicU8>);
+
+/// Point-in-time snapshot of [`SharedLifecycle`] loaded in a single atomic read.
+#[derive(Clone, Copy, Default)]
+pub(in crate::host) struct LifecycleSnapshot(u8);
+
+impl LifecycleSnapshot {
+    const SHUTTING_DOWN: u8 = 1 << 0;
+    const ORDINARY_EXIT_CONTROL_PENDING: u8 = 1 << 1;
+    const ORDINARY_EXIT_CLEANUP_PENDING: u8 = 1 << 2;
+    const ORDINARY_EXIT_CLEANUP_FAILED: u8 = 1 << 3;
+    const ORDINARY_EXIT_REGISTRATION_CLOSED: u8 = 1 << 4;
+    const SHUTDOWN_REQUESTED: u8 = 1 << 5;
+
+    pub(in crate::host) fn shutting_down(self) -> bool {
+        self.0 & Self::SHUTTING_DOWN != 0
+    }
+
+    pub(in crate::host) fn shutdown_requested(self) -> bool {
+        self.0 & Self::SHUTDOWN_REQUESTED != 0
+    }
+
+    pub(in crate::host) fn ordinary_exit_admitted(self) -> bool {
+        self.0 & (Self::ORDINARY_EXIT_CONTROL_PENDING | Self::ORDINARY_EXIT_CLEANUP_PENDING) != 0
+    }
+
+    pub(in crate::host) fn ordinary_exit_cleanup_pending(self) -> bool {
+        self.0 & Self::ORDINARY_EXIT_CLEANUP_PENDING != 0
+    }
+
+    pub(in crate::host) fn ordinary_exit_cleanup_failed(self) -> bool {
+        self.0 & Self::ORDINARY_EXIT_CLEANUP_FAILED != 0
+    }
+
+    pub(in crate::host) fn ordinary_exit_registration_closed(self) -> bool {
+        self.0 & Self::ORDINARY_EXIT_REGISTRATION_CLOSED != 0
+    }
+
+    pub(in crate::host) fn terminal_close_admission_open(self) -> bool {
+        !self.ordinary_exit_registration_closed()
+            && (!self.shutting_down() || self.ordinary_exit_cleanup_pending())
+    }
+}
+
+impl SharedLifecycle {
+    pub(in crate::host) fn snapshot(&self) -> LifecycleSnapshot {
+        LifecycleSnapshot(self.0.load(Ordering::Acquire))
+    }
+
+    pub(in crate::host) fn shutting_down(&self) -> bool {
+        self.snapshot().shutting_down()
+    }
+
+    pub(in crate::host) fn shutdown_requested(&self) -> bool {
+        self.snapshot().shutdown_requested()
+    }
+
+    fn set_flag(&self, bit: u8, value: bool) {
+        if value {
+            self.0.fetch_or(bit, Ordering::AcqRel);
+        } else {
+            self.0.fetch_and(!bit, Ordering::AcqRel);
+        }
+    }
+
+    pub(in crate::host) fn set_shutting_down(&self, value: bool) {
+        self.set_flag(LifecycleSnapshot::SHUTTING_DOWN, value);
+    }
+
+    pub(in crate::host) fn set_shutdown_requested(&self, value: bool) {
+        self.set_flag(LifecycleSnapshot::SHUTDOWN_REQUESTED, value);
+    }
+
+    pub(in crate::host) fn begin_ordinary_exit_control(&self) {
+        self.0.fetch_or(
+            LifecycleSnapshot::ORDINARY_EXIT_CONTROL_PENDING
+                | LifecycleSnapshot::SHUTTING_DOWN
+                | LifecycleSnapshot::SHUTDOWN_REQUESTED,
+            Ordering::AcqRel,
+        );
+    }
+
+    pub(in crate::host) fn begin_ordinary_exit_cleanup(&self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                Some(
+                    (v & !LifecycleSnapshot::ORDINARY_EXIT_CONTROL_PENDING)
+                        | LifecycleSnapshot::ORDINARY_EXIT_CLEANUP_PENDING
+                        | LifecycleSnapshot::SHUTTING_DOWN
+                        | LifecycleSnapshot::SHUTDOWN_REQUESTED,
+                )
+            });
+    }
+
+    pub(in crate::host) fn clear_shutdown_and_request(&self) {
+        self.0.fetch_and(
+            !(LifecycleSnapshot::SHUTTING_DOWN | LifecycleSnapshot::SHUTDOWN_REQUESTED),
+            Ordering::AcqRel,
+        );
+    }
+
+    pub(in crate::host) fn set_ordinary_exit_cleanup_failed(&self, failed: bool) {
+        self.set_flag(LifecycleSnapshot::ORDINARY_EXIT_CLEANUP_FAILED, failed);
+    }
+
+    pub(in crate::host) fn close_ordinary_exit_registration(&self) {
+        self.set_flag(LifecycleSnapshot::ORDINARY_EXIT_REGISTRATION_CLOSED, true);
+    }
+}
+
+/// Leaf-locked device identity shared between [`HostLock`] and [`HostState`] so
+/// client handshakes never acquire `HostMutex<HostState>` just to read it.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedDeviceId(Arc<Mutex<Option<crate::device::DeviceId>>>);
+
+impl SharedDeviceId {
+    pub(in crate::host) fn get(&self) -> Option<crate::device::DeviceId> {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(in crate::host) fn set(&self, device_id: Option<crate::device::DeviceId>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = device_id;
+    }
+}
+
 /// Leaf-locked wakeup sender for the background history-reader retirement
 /// worker, shared between [`HostLock`] and [`HostState`] so callers never
 /// acquire `HostMutex<HostState>` merely to nudge history retirement.
@@ -317,6 +448,8 @@ pub(crate) struct HostLock {
     held_followups: SharedHeldFollowups,
     watchers_state: watchers::SharedWatchers,
     history_retirement: SharedHistoryRetirement,
+    lifecycle: SharedLifecycle,
+    device_id: SharedDeviceId,
 }
 
 impl HostLock {
@@ -348,6 +481,8 @@ impl HostLock {
         let held_followups = state.held_followups.clone();
         let watchers_state = state.watchers_state.clone();
         let history_retirement = state.history_retirement.clone();
+        let lifecycle = state.lifecycle.clone();
+        let device_id = state.device_id.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -377,6 +512,8 @@ impl HostLock {
             held_followups,
             watchers_state,
             history_retirement,
+            lifecycle,
+            device_id,
         }
     }
 
@@ -394,6 +531,27 @@ impl HostLock {
 
     pub(in crate::host) fn execution(&self) -> &execution::ExecutionCoordination {
         &self.execution
+    }
+
+    pub(in crate::host) fn lifecycle(&self) -> &SharedLifecycle {
+        &self.lifecycle
+    }
+
+    pub(in crate::host) fn shutting_down(&self) -> bool {
+        self.lifecycle.shutting_down()
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.lifecycle.shutdown_requested()
+    }
+
+    pub(in crate::host) fn device_id(&self) -> Option<crate::device::DeviceId> {
+        self.device_id.get()
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn set_device_id(&self, device_id: Option<crate::device::DeviceId>) {
+        self.device_id.set(device_id);
     }
 
     pub(in crate::host) fn services(&self) -> &services::ServiceHandles {
@@ -902,7 +1060,7 @@ pub(crate) struct HostState {
     /// subscriber's queue, and cloning three `String`s per subscriber per frame
     /// made per-frame allocation scale with the number of attached views.
     proof: Arc<HostSessionProof>,
-    pub(super) device_id: Option<crate::device::DeviceId>,
+    pub(super) device_id: SharedDeviceId,
     /// Where this daemon allocates each Codex conversation's own listener.
     pub(super) codex_listeners: super::chat::SharedCodexListenerRoots,
     pub(super) terminals: BTreeMap<TerminalId, TerminalRecord>,
@@ -1019,18 +1177,10 @@ pub(crate) struct HostState {
     pub(super) phone_watch: Arc<super::notifications::phone_watch::PhoneWatch>,
     subscriptions: Subscriptions,
     last_viewport_epoch: u64,
-    pub(super) shutting_down: bool,
-    shutdown_requested: bool,
+    pub(super) lifecycle: SharedLifecycle,
     shutdown_signal: tokio::sync::watch::Sender<()>,
-    /// Ordinary exit has closed new child reservations but still owns exact
-    /// preexisting tickets. This is independent of terminal/model inventory.
-    ordinary_exit_control_pending: bool,
-    ordinary_exit_cleanup_pending: bool,
     ordinary_exit_cleanup_failure: Option<u8>,
     ordinary_exit_cleanup_retry: bool,
-    /// Registration and the final delivery snapshot share this HostState lock.
-    /// A client thread accepted before the seal may register only as closed.
-    ordinary_exit_registration_closed: bool,
     /// An admitted checked Close owns its correlated reply through queueing.
     /// Its terminal may be the final startup owner blocking ordinary exit.
     custody_replies: BTreeSet<ClientId>,
@@ -1160,7 +1310,7 @@ impl HostState {
     /// Keep the Claude settings watcher aligned with whether `id` is a live
     /// attached Claude conversation.
     pub(super) fn sync_claude_settings_watch(&self, id: TerminalId) {
-        if !self.shutting_down
+        if !self.shutting_down()
             && let Some(record) = self.chats.get(&id)
             && record.session.launch.provider == crate::agent::Provider::Claude
             && !record.subscribers.is_empty()
@@ -1258,7 +1408,7 @@ impl HostState {
             account_lifecycle: Default::default(),
             worktree_removals: Default::default(),
             proof,
-            device_id: None,
+            device_id: SharedDeviceId::default(),
             codex_listeners: super::chat::SharedCodexListenerRoots::new(
                 super::chat::CodexListenerRoots::at(std::env::temp_dir()),
             ),
@@ -1315,14 +1465,10 @@ impl HostState {
             phone_watch: Arc::default(),
             subscriptions: Subscriptions::default(),
             last_viewport_epoch: 0,
-            shutting_down: false,
-            shutdown_requested: false,
+            lifecycle: SharedLifecycle::default(),
             shutdown_signal: tokio::sync::watch::Sender::new(()),
-            ordinary_exit_control_pending: false,
-            ordinary_exit_cleanup_pending: false,
             ordinary_exit_cleanup_failure: None,
             ordinary_exit_cleanup_retry: false,
-            ordinary_exit_registration_closed: false,
             custody_replies: BTreeSet::new(),
             inventory_generation: 0,
             terminal_list_cursors: BTreeMap::new(),
@@ -1379,7 +1525,11 @@ impl HostState {
 
     pub(crate) fn register_client(&mut self, client_id: ClientId) -> Arc<DeliveryQueue> {
         let delivery = Arc::new(DeliveryQueue::new(client_id, DEFAULT_CLIENT_QUEUE_CAPACITY));
-        if self.ordinary_exit_registration_closed {
+        if self
+            .lifecycle
+            .snapshot()
+            .ordinary_exit_registration_closed()
+        {
             // The existing writer closes both stream directions when this
             // already-closed queue drains; its reader cannot hang final join.
             delivery.close_after_drain();
@@ -1391,6 +1541,7 @@ impl HostState {
         delivery
     }
 
+    #[cfg(test)]
     pub(super) fn record_client_peer(
         &mut self,
         client: ClientId,
@@ -2574,7 +2725,7 @@ impl HostState {
                 true,
             ));
         }
-        if self.shutting_down {
+        if self.shutting_down() {
             return Err(ProtocolError::new(
                 ProtocolErrorCode::TerminalUnavailable,
                 "the cagents daemon is shutting down",
@@ -2877,7 +3028,7 @@ impl HostState {
     ) -> Result<(), ProtocolError> {
         let terminal_id = session.id;
         self.cancel_spawn(terminal_id);
-        if self.shutting_down {
+        if self.shutting_down() {
             return Err(ProtocolError::new(
                 ProtocolErrorCode::TerminalUnavailable,
                 "the cagents daemon accepted shutdown while this terminal was spawning",
@@ -3109,7 +3260,7 @@ impl HostState {
         if !verified(&client) || self.watchers_state.any_model_watcher(|id| !verified(&id)) {
             return Err("A window has not established directory protection".into());
         }
-        if self.shutting_down
+        if self.shutting_down()
             || self.upgrade.is_some()
             || self.inventory_count() != 0
             // An original Child can remain ours after its hosted record is
@@ -3199,7 +3350,7 @@ impl HostState {
         &mut self,
         now: Instant,
     ) -> Result<ShutdownPreflight, ShutdownOutcome> {
-        if self.shutting_down {
+        if self.shutting_down() {
             return Err(ShutdownOutcome::AlreadyShuttingDown);
         }
         if self.shutdown_capabilities.len() == MAX_SHUTDOWN_CAPABILITIES {
@@ -3266,7 +3417,7 @@ impl HostState {
         now: Instant,
     ) -> Result<(), String> {
         let count = self.inventory_count();
-        if self.shutting_down {
+        if self.shutting_down() {
             return Err("Daemon is already shutting down".into());
         }
         if !self.terminal_retirements.is_empty() {
@@ -3377,7 +3528,7 @@ impl HostState {
             }
             ShutdownOperation::Preflight => return ShutdownOutcome::InvalidCapability,
         };
-        if self.shutting_down && !retry {
+        if self.shutting_down() && !retry {
             return ShutdownOutcome::AlreadyShuttingDown;
         }
         if expected_generation.is_some_and(|generation| generation != self.inventory_generation) {
@@ -3400,8 +3551,22 @@ impl HostState {
         }
     }
 
+    pub(super) fn shutting_down(&self) -> bool {
+        self.lifecycle.shutting_down()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_shutting_down(&mut self, value: bool) {
+        self.lifecycle.set_shutting_down(value);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_shutdown_requested(&mut self, value: bool) {
+        self.lifecycle.set_shutdown_requested(value);
+    }
+
     fn begin_shutdown(&mut self) {
-        self.shutting_down = true;
+        self.lifecycle.set_shutting_down(true);
         self.claude_settings.clear();
         self.shutdown_signal.send_replace(());
         self.mail_posted.notify();
@@ -3410,35 +3575,33 @@ impl HostState {
     /// Check and subscribe under the same lock. A shutdown between subscribing
     /// and the first poll remains visible, even if startup recovery reopens.
     pub(super) fn watch_shutdown(&self) -> Result<tokio::sync::watch::Receiver<()>, ProtocolError> {
-        if self.shutting_down {
+        if self.shutting_down() {
             return Err(ProtocolError::daemon_shutdown_committed());
         }
         Ok(self.shutdown_signal.subscribe())
     }
 
     pub(super) fn begin_ordinary_exit_control(&mut self) {
-        self.ordinary_exit_control_pending = true;
+        self.lifecycle.begin_ordinary_exit_control();
         self.begin_shutdown();
-        self.shutdown_requested = true;
     }
 
     pub(super) fn ordinary_exit_admitted(&self) -> bool {
-        self.ordinary_exit_control_pending || self.ordinary_exit_cleanup_pending
+        self.lifecycle.snapshot().ordinary_exit_admitted()
     }
 
     pub(super) fn begin_ordinary_exit_cleanup(&mut self) {
-        self.ordinary_exit_control_pending = false;
-        self.ordinary_exit_cleanup_pending = true;
+        self.lifecycle.begin_ordinary_exit_cleanup();
         self.begin_shutdown();
-        self.shutdown_requested = true;
     }
 
     pub(super) fn ordinary_exit_cleanup_pending(&self) -> bool {
-        self.ordinary_exit_cleanup_pending
+        self.lifecycle.snapshot().ordinary_exit_cleanup_pending()
     }
 
     pub(super) fn fail_ordinary_exit_cleanup(&mut self, failed_attempts: u8) {
         self.ordinary_exit_cleanup_failure = Some(failed_attempts);
+        self.lifecycle.set_ordinary_exit_cleanup_failed(true);
     }
 
     pub(super) fn ordinary_exit_cleanup_failed(&self) -> bool {
@@ -3458,6 +3621,7 @@ impl HostState {
 
     pub(super) fn begin_ordinary_exit_cleanup_attempt(&mut self) {
         self.ordinary_exit_cleanup_failure = None;
+        self.lifecycle.set_ordinary_exit_cleanup_failed(false);
     }
 
     pub(super) fn shutdown_state(&self) -> crate::terminal_ipc::ShutdownState {
@@ -3465,25 +3629,24 @@ impl HostState {
 
         match self.ordinary_exit_cleanup_failure {
             Some(failed_attempts) => ShutdownState::CleanupFailed { failed_attempts },
-            None if self.shutting_down => ShutdownState::Draining,
+            None if self.shutting_down() => ShutdownState::Draining,
             None => ShutdownState::Running,
         }
-    }
-
-    pub(super) fn terminal_close_admission_open(&self) -> bool {
-        !self.ordinary_exit_registration_closed
-            && (!self.shutting_down || self.ordinary_exit_cleanup_pending)
     }
 
     /// Called only after the exit caller holds the core's sealed absence
     /// proof. Includes clients registered during the pending cleanup interval.
     pub(super) fn close_ordinary_exit_registration(&mut self) -> Vec<Arc<DeliveryQueue>> {
-        self.ordinary_exit_registration_closed = true;
+        self.lifecycle.close_ordinary_exit_registration();
         self.clients.values().cloned().collect()
     }
 
     pub(super) fn begin_custody_reply(&mut self, client: ClientId) -> Result<(), ProtocolError> {
-        if self.ordinary_exit_registration_closed {
+        if self
+            .lifecycle
+            .snapshot()
+            .ordinary_exit_registration_closed()
+        {
             return Err(ProtocolError::new(
                 ProtocolErrorCode::TerminalUnavailable,
                 "Ordinary daemon exit has sealed child cleanup and client delivery",
@@ -3501,7 +3664,7 @@ impl HostState {
     }
 
     pub(super) fn finish_custody_reply(&mut self, client: ClientId) {
-        if self.custody_replies.remove(&client) && self.ordinary_exit_cleanup_pending {
+        if self.custody_replies.remove(&client) && self.ordinary_exit_cleanup_pending() {
             crate::daemon::wake();
         }
     }
@@ -3635,13 +3798,12 @@ impl HostState {
         }
         // A late startup result cannot revoke already-owned ordinary exit.
         if !self.ordinary_exit_admitted() {
-            if self.shutting_down
+            if self.shutting_down()
                 && let Some(courier) = self.services.mailbox()
             {
                 courier.wake();
             }
-            self.shutting_down = false;
-            self.shutdown_requested = false;
+            self.lifecycle.clear_shutdown_and_request();
         }
     }
 
@@ -3660,7 +3822,7 @@ impl HostState {
             {
                 self.publication_pending.remove(&id);
             }
-            if self.ordinary_exit_cleanup_pending {
+            if self.ordinary_exit_cleanup_pending() {
                 // An adopted holder may have no local reaper credit. Exact
                 // checked Close must wake the exit caller even if its client
                 // remains connected and no reaper epoch changes.
@@ -3699,11 +3861,11 @@ impl HostState {
             return;
         }
         self.begin_shutdown();
-        self.shutdown_requested = true;
+        self.lifecycle.set_shutdown_requested(true);
     }
 
     pub(crate) fn is_shutting_down(&self) -> bool {
-        self.shutdown_requested
+        self.lifecycle.shutdown_requested()
     }
 
     pub(crate) fn graceful_shutdown(&mut self) -> (Vec<TerminalHandle>, Vec<Arc<DeliveryQueue>>) {

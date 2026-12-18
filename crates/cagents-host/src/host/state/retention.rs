@@ -178,8 +178,8 @@ impl HostState {
         record: &TerminalRecord,
         replacements: &HashSet<TerminalId>,
     ) -> bool {
-        !self.shutting_down
-            && !self.shutdown_requested
+        !self.shutting_down()
+            && !self.is_shutting_down()
             && self.upgrade.is_none()
             // A failed worker join or holder release can revoke completion.
             && record.handle.is_completed()
@@ -277,8 +277,8 @@ impl HostState {
             && self.native_actor_startups.is_empty()
             && self.native_adoption_failures.is_empty()
             && self.upgrade.is_none()
-            && !self.shutting_down
-            && !self.shutdown_requested
+            && !self.shutting_down()
+            && !self.is_shutting_down()
             && !self
                 .chats
                 .values()
@@ -562,12 +562,12 @@ mod tests {
         assert!(observed_candidates(&state, &empty).is_empty());
         state.terminal_retirements.remove(&only);
         assert_eq!(observed_candidates(&state, &empty), expected);
-        state.shutting_down = true;
+        state.set_shutting_down(true);
         assert!(observed_candidates(&state, &empty).is_empty());
-        state.shutting_down = false;
-        state.shutdown_requested = true;
+        state.set_shutting_down(false);
+        state.set_shutdown_requested(true);
         assert!(observed_candidates(&state, &empty).is_empty());
-        state.shutdown_requested = false;
+        state.set_shutdown_requested(false);
 
         // No retained cache may keep a removed receipt's replacement excluded.
         state.chat_handoffs.clear();

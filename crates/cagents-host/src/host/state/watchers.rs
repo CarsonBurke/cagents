@@ -77,6 +77,14 @@ impl SharedWatchers {
             .insert(client_id, delivery);
     }
 
+    pub(in crate::host) fn contains_client(&self, client_id: ClientId) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .deliveries
+            .contains_key(&client_id)
+    }
+
     /// Removes a disconnecting client's delivery, mobile registrations, and
     /// notification watcher. Broadcasts `BridgePresence` if the client owned a
     /// registered mobile bridge and returns any removed notification presence.

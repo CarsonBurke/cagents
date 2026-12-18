@@ -806,7 +806,7 @@ impl ScriptedActors {
 impl Drop for ScriptedActors {
     fn drop(&mut self) {
         // Stop the outcome broker this HOST may have started.
-        self.host.lock().unwrap().shutting_down = true;
+        self.host.lock().unwrap().set_shutting_down(true);
     }
 }
 

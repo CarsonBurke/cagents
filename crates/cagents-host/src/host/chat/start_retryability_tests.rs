@@ -1141,7 +1141,7 @@ fn connect_shutdown_can_retry_but_an_exact_other_host_is_blocked() {
         .err()
         .expect("Connect must refuse before any Start")
     };
-    host.lock().unwrap().shutting_down = true;
+    host.lock().unwrap().set_shutting_down(true);
     let failure = attempt(None);
     assert_eq!(
         failure.recovery,
@@ -1154,7 +1154,7 @@ fn connect_shutdown_can_retry_but_an_exact_other_host_is_blocked() {
         "{}",
         failure.message
     );
-    host.lock().unwrap().shutting_down = false;
+    host.lock().unwrap().set_shutting_down(false);
     let mut other = proof;
     other.host_incarnation = "different-exact-daemon".into();
     let failure = attempt(Some(other));
@@ -1208,9 +1208,9 @@ fn publication_retries_transient_changes_and_blocks_a_lost_reservation() {
         "an unchanged start publishes"
     );
 
-    state.shutting_down = true;
+    state.set_shutting_down(true);
     assert!(retryable(refusal(&state, &proof), "shutdown"));
-    state.shutting_down = false;
+    state.set_shutting_down(false);
 
     let mut restarted = proof.clone();
     restarted.host_incarnation = HostIncarnation::new("publication-restarted");

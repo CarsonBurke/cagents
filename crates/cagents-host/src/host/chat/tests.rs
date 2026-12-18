@@ -2990,7 +2990,12 @@ for line in sys.stdin:
     let failure = super::super::state::prepare_upgrade(&host, capability, false).unwrap_err();
     assert!(failure.message.contains("execution environment"));
     assert!(!handle.is_completed());
-    assert!(!host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down);
+    assert!(
+        !host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shutting_down()
+    );
 
     // Losing the executable after native startup must retain the selected
     // account for retry, even though the native actor has already closed.
@@ -3240,7 +3245,12 @@ for line in sys.stdin:
     let failure = super::super::state::prepare_upgrade(&host, capability, false).unwrap_err();
     assert!(failure.message.contains("execution environment"));
     assert!(!terminal_handle.is_completed());
-    assert!(!host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down);
+    assert!(
+        !host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shutting_down()
+    );
     terminal_handle.shutdown().unwrap();
 }
 

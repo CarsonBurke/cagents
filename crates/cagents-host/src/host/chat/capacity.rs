@@ -364,7 +364,7 @@ pub(in crate::host) fn owes_nothing(
 fn make_room(host: &SharedHost) -> bool {
     let (mut spares, registry) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down || usage(&state) < state.native_chat_capacity {
+        if state.shutting_down() || usage(&state) < state.native_chat_capacity {
             return false;
         }
         let spares: Vec<_> = state
@@ -586,7 +586,7 @@ impl Reservation {
         replacing: Option<&CloseTarget>,
     ) -> Result<Option<Self>, ProtocolError> {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return Err(retryable_unavailable("Daemon is shutting down"));
         }
         if let Some(pending) = state.chat_spawning.get(&source.id) {
@@ -864,7 +864,7 @@ fn inspected_record(
     else {
         unreachable!()
     };
-    let blocked = if state.shutting_down {
+    let blocked = if state.shutting_down() {
         Some("Daemon is shutting down")
     } else if state.chat_spawning.contains_key(&id)
         || state.native_closing.contains_key(&id)
@@ -1132,7 +1132,7 @@ pub(in crate::host) fn open_saved_history(
             return Err(mismatch);
         }
         session.proof = Some(state.proof().clone());
-        if state.shutting_down
+        if state.shutting_down()
             || state.chat_spawning.contains_key(&session.id)
             || state.native_closing.contains_key(&session.id)
             || state.chat_handoffs.contains_key(&session.id)
@@ -1283,7 +1283,7 @@ fn install_saved_history(
             None => None,
         };
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if state.shutting_down()
             || state.chats.contains_key(&id)
             || state.chat_spawning.get(&id) != Some(&session)
         {
@@ -1385,7 +1385,7 @@ pub(super) fn prepare_saved_history(
         ));
     }
     if record.returning_terminal
-        || state.shutting_down
+        || state.shutting_down()
         || state.chat_spawning.contains_key(&source.id)
         || state.native_closing.contains_key(&source.id)
         || state.native_actor_startups.contains_key(&source.id)
@@ -1558,7 +1558,7 @@ impl PendingRelease {
 
     fn require_current(&self, host: &SharedHost) -> Result<(), ProtocolError> {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down || !self.matches(&state) {
+        if state.shutting_down() || !self.matches(&state) {
             return Err(error(
                 "The exact native history reader changed; its successor was preserved",
             ));

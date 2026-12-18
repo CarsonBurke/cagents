@@ -123,7 +123,7 @@ fn confirmed_carry_failures_preserve_real_owners_through_shutdown() {
         )
         .unwrap_err();
         assert!(refusal.message.contains("not committed"));
-        assert!(!host.lock().unwrap().shutting_down);
+        assert!(!host.lock().unwrap().shutting_down());
         assert!(owner.root.is_current());
 
         prepare_upgrade_with_carry_policy(&host, capability(), false, Some(&holders), true, || {

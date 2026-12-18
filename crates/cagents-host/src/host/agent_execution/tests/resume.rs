@@ -1271,7 +1271,7 @@ fn an_interrupted_resume_is_left_for_the_next_daemon_of_the_boot() {
     opt_in(true);
     let (host, accepted, _) = stopped_agent(BootId::new("a-later-boot"));
     let before = session_of(&host, accepted.agent.id);
-    host.lock().unwrap().shutting_down = true;
+    host.lock().unwrap().set_shutting_down(true);
     let pass = ran(after_boot(&host));
     assert!(pass.interrupted, "{pass:?}");
     assert!(
@@ -1279,7 +1279,7 @@ fn an_interrupted_resume_is_left_for_the_next_daemon_of_the_boot() {
         "{pass:?}"
     );
     assert_eq!(handled_boot(), None);
-    host.lock().unwrap().shutting_down = false;
+    host.lock().unwrap().set_shutting_down(false);
     assert_eq!(stopped_ids(&host), [before.id]);
 
     drop(host);
