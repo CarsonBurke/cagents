@@ -208,6 +208,32 @@ class PruneWorktreesTest(unittest.TestCase):
         )
         self.assertNotIn("feat/squashed", branches)
 
+    def test_prunes_only_empty_untracked_stray_shots_wrappers(self) -> None:
+        stray = self.repo / "pr9999"
+        (stray / "shots").mkdir(parents=True)
+
+        non_empty = self.repo / "keep-shots"
+        (non_empty / "shots").mkdir(parents=True)
+        (non_empty / "shots" / "before.webp").write_bytes(b"RIFF")
+
+        with_sibling = self.repo / "keep-sibling"
+        (with_sibling / "shots").mkdir(parents=True)
+        (with_sibling / "notes.txt").write_text("keep\n")
+
+        dry = run_prune(self.repo, "--json")
+        self.assertEqual(dry.returncode, 0, dry.stderr)
+        dry_plan = json.loads(dry.stdout)
+        self.assertEqual(dry_plan["stray_shots"], [str(stray)])
+        self.assertTrue(stray.exists())
+
+        applied = run_prune(self.repo, "--apply", "--json")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        applied_plan = json.loads(applied.stdout)
+        self.assertEqual(applied_plan["stray_shots"], [str(stray)])
+        self.assertFalse(stray.exists())
+        self.assertTrue(non_empty.exists())
+        self.assertTrue(with_sibling.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
