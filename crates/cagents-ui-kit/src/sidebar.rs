@@ -62,6 +62,7 @@ pub use members::{
 
 pub mod navigation;
 
+mod context_menus;
 mod project_list;
 mod rail;
 mod source_control;

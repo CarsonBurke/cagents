@@ -20,6 +20,7 @@ mod document_watch;
 mod file_history;
 mod file_host;
 mod runtime;
+mod save_and_reload;
 mod update;
 mod view;
 pub use device_host::{EarlierSaves, SelectedDevice, UnreachableDevice};
