@@ -8,7 +8,7 @@ use crate::agent_execution::{
     Operation, Reply,
     directory::{Listed, Listing, Scope, Sessions},
 };
-use crate::agents_ui::{Action, Effect};
+use crate::agents_ui::{Action, Effect, SessionUsage};
 
 /// How often the live agent directory is refreshed while on screen.
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
@@ -28,10 +28,39 @@ impl Cagents {
         cosmic::iced::time::every(POLL_INTERVAL).map(|_| Message::AgentsUi(Action::Refresh))
     }
 
+    /// Snapshots live token and spend figures from open chat panes so the
+    /// Agents view rolls up provider-reported and API-equivalent spend by
+    /// session, project, worktree, and channel with no extra daemon RPCs.
+    fn sync_agents_session_usage(&mut self) {
+        let mut usage_map = HashMap::new();
+        for runtime in self.cards.values() {
+            if let CardRuntime::Chat(runtime) = runtime {
+                let usage = runtime.usage();
+                if usage.input_tokens > 0
+                    || usage.output_tokens > 0
+                    || usage.cost_microusd.is_some()
+                    || usage.cost_estimate.is_some()
+                {
+                    usage_map.insert(
+                        runtime.session.id,
+                        SessionUsage {
+                            input_tokens: usage.input_tokens,
+                            output_tokens: usage.output_tokens,
+                            cost_microusd: usage.cost_microusd,
+                            cost_estimate: usage.cost_estimate,
+                        },
+                    );
+                }
+            }
+        }
+        self.agents_ui.set_session_usage(usage_map);
+    }
+
     /// Triggers an immediate refresh when the Agents view comes on screen.
     pub(super) fn agents_shown(&mut self) -> Task<Message> {
         self.agents_ui
             .offer_candidates(self.work_ui.offers_candidates());
+        self.sync_agents_session_usage();
         match self.agents_ui.begin_fetch() {
             Some(ticket) => fetch_agents(ticket),
             None => Task::none(),
@@ -39,7 +68,6 @@ impl Cagents {
     }
 
     /// Opens the Work pane directly on the Agents topology & rollups view.
-    #[allow(dead_code)]
     pub(super) fn open_agents(&mut self) -> Task<Message> {
         let layout = self.update_work_ui(crate::work_ui::Action::Layout(
             crate::work_ui::Layout::Agents,
@@ -50,10 +78,14 @@ impl Cagents {
     }
 
     pub(super) fn update_agents_ui(&mut self, action: Action) -> Task<Message> {
+        if matches!(action, Action::Loaded { .. } | Action::Refresh) {
+            self.sync_agents_session_usage();
+        }
         let Some(effect) = self.agents_ui.update(action) else {
             return Task::none();
         };
         match effect {
+            Effect::Open => self.open_agents(),
             Effect::Focus(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)
             }

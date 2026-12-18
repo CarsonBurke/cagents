@@ -1,6 +1,10 @@
 use super::*;
 
 impl Runtime {
+    pub(in crate::app) fn usage(&self) -> &crate::chat::Usage {
+        &self.snapshot.usage
+    }
+
     pub(in crate::app) fn completion_token(&self) -> Option<completion::Token> {
         let caret = self.composer.cursor();
         // A selection is text the reader is about to act on, not a word they
