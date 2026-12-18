@@ -56,8 +56,8 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     let outdated_actor = is_outdated_actor(record);
     if state.held_followups.contains_key(&id)
         || state
-            .mailbox
-            .as_ref()
+            .services
+            .mailbox()
             .is_some_and(|courier| courier.has_pending_compaction(id))
         || state
             .chat_work_instances
@@ -112,8 +112,8 @@ fn exited_outdated_candidate(
         || state.chat_close_reservations.contains_key(&id)
         || state.held_followups.contains_key(&id)
         || state
-            .mailbox
-            .as_ref()
+            .services
+            .mailbox()
             .is_some_and(|courier| courier.has_pending_compaction(id))
         || state
             .chat_work_instances

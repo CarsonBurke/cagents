@@ -104,10 +104,8 @@ pub(in crate::host::agent_execution) fn compact(
         return Ok(reply(session, None, CompactionState::Unsupported));
     }
     let courier = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox
-        .clone()
+        .services()
+        .mailbox()
         .ok_or("The conversation courier is unavailable")?;
     let now = super::super::now();
     let limited = target.provider.is_some_and(|provider| {
@@ -139,10 +137,8 @@ pub(in crate::host::agent_execution) fn status(
 ) -> Result<TrackedCompaction, String> {
     caller(host, authority)?;
     let courier = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox
-        .clone()
+        .services()
+        .mailbox()
         .ok_or("The conversation courier is unavailable")?;
     let (session, state, owner) = {
         let state = courier.0.state.lock().unwrap_or_else(|p| p.into_inner());

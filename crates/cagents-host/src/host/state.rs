@@ -442,10 +442,6 @@ pub(crate) struct HostState {
     pub(super) rollouts: Arc<super::agent_execution::Rollouts>,
     /// The connections watching the device's load, and its sampler.
     pub(super) device_stats: super::device_stats::Watch,
-    /// Wakes the courier that hands messages to idle conversations.
-    pub(super) mailbox: Option<super::agent_execution::mailbox::Handle>,
-    /// The legacy verifier and recipient-bound records for courier prompts.
-    pub(super) mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
     /// Signalled when mail is left, and when the daemon begins to stop, so a
     /// linked computer's watch for its sessions' mail answers.
     pub(super) mail_posted: Arc<super::model::MailPosted>,
@@ -643,7 +639,7 @@ impl HostState {
         if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
         }
-        if let Some(courier) = &self.mailbox {
+        if let Some(courier) = self.services.mailbox() {
             courier.wake();
         }
         if self
@@ -690,7 +686,7 @@ impl HostState {
         self.chat_spawning.remove(&source.id);
         if let Some(retirement) = self.retiring_providers.remove(&source.id) {
             retirement.finish();
-            if let Some(courier) = &self.mailbox {
+            if let Some(courier) = self.services.mailbox() {
                 courier.wake();
             }
         }
@@ -760,8 +756,6 @@ impl HostState {
             services: services::ServiceHandles::default(),
             rollouts: Arc::default(),
             device_stats: Default::default(),
-            mailbox: None,
-            mailbox_seal: None,
             mail_posted: Arc::default(),
             execution: execution::ExecutionCoordination::default(),
             idle_adoptions: BTreeMap::new(),
@@ -965,7 +959,7 @@ impl HostState {
         self.model = Some(workspace.model);
         self.services.set_workspace_registry(workspace.workspace);
         self.execution_registry = workspace.execution;
-        self.mailbox_seal = workspace.mailbox_seal;
+        self.services.set_mailbox_seal(workspace.mailbox_seal);
         self.services
             .set_delivered_frames(workspace.delivered_frames);
         #[cfg(target_os = "linux")]
@@ -1235,7 +1229,7 @@ impl HostState {
             .forget_resident(record.execution_instance);
         self.mobile_chat_ended(id);
         // Its lineage may have no live conversation left for its messages.
-        if let Some(courier) = &self.mailbox {
+        if let Some(courier) = self.services.mailbox() {
             courier.wake();
         }
         Some(record)
@@ -2205,7 +2199,7 @@ impl HostState {
         if let Some(notifications) = &self.notifications {
             notifications.retire(terminal_id);
         }
-        if let Some(courier) = &self.mailbox {
+        if let Some(courier) = self.services.mailbox() {
             courier.wake();
         }
         let clients: Vec<_> = self
@@ -2619,7 +2613,7 @@ impl HostState {
             },
         );
         // This is the live terminal even if saving its pane fails later.
-        if let Some(courier) = &self.mailbox {
+        if let Some(courier) = self.services.mailbox() {
             courier.wake();
         }
         let Some(client_id) = subscriber else {
@@ -3339,7 +3333,7 @@ impl HostState {
         // A late startup result cannot revoke already-owned ordinary exit.
         if !self.ordinary_exit_admitted() {
             if self.shutting_down
-                && let Some(courier) = &self.mailbox
+                && let Some(courier) = self.services.mailbox()
             {
                 courier.wake();
             }
@@ -7558,7 +7552,7 @@ fn start_terminal_view_owned_reserved(
             if adopting {
                 state.settle_startup_custody(&terminal_id);
                 if state.remove_terminal_record(terminal_id).is_some()
-                    && let Some(courier) = &state.mailbox
+                    && let Some(courier) = state.services.mailbox()
                 {
                     courier.wake();
                 }
@@ -8605,7 +8599,7 @@ fn record_event_from(
         // The exact worker's provider can now receive inbox attention, or
         // its departure can leave a single live member of a lineage.
         if (provider_changed || completed)
-            && let Some(courier) = &state.mailbox
+            && let Some(courier) = state.services.mailbox()
         {
             courier.wake();
         }

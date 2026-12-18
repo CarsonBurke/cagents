@@ -130,14 +130,13 @@ pub(in crate::host) fn recognizer(
     host: &SharedHost,
     session: TerminalId,
 ) -> Option<Arc<Recognizer>> {
-    let (seal, frames, registry) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        (
-            state.mailbox_seal.clone()?,
-            state.services.delivered_frames(),
-            state.execution_registry.clone(),
-        )
-    };
+    let seal = host.services().mailbox_seal()?;
+    let frames = host.services().delivered_frames();
+    let registry = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .execution_registry
+        .clone();
     let Some(frames) = frames else {
         return Some(Arc::new(seal.recognizer()));
     };
@@ -164,13 +163,8 @@ pub(super) fn deliver_run(
     handle: &chat::runtime::Handle,
     text: String,
 ) -> Result<(), Rejection> {
-    let (seal, frames) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        (
-            state.mailbox_seal.clone(),
-            state.services.delivered_frames(),
-        )
-    };
+    let seal = host.services().mailbox_seal();
+    let frames = host.services().delivered_frames();
     if let (Some(seal), Some(frames)) = (seal, frames)
         && handle.accepts_mailbox_evidence()
     {
@@ -306,11 +300,7 @@ pub(super) fn with_open_control<T>(host: &SharedHost, work: impl FnOnce() -> T) 
 /// a confirmed update holds it from its confirmation until it is installed,
 /// and the successor starts what was held.
 pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
-    let courier = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox
-        .clone();
+    let courier = host.services().mailbox();
     // A daemon can serve requests after recovery without a background courier.
     // Synchronous admission still has to honor the launch fence and drain.
     courier.as_ref().map_or_else(
@@ -323,11 +313,7 @@ pub(in crate::host) fn defers_for_update(host: &SharedHost) -> bool {
 /// installing, when the daemon accepts no new work at all. Until then, work
 /// it holds is accepted and waits for the update.
 pub(in crate::host) fn refuses_for_update(host: &SharedHost) -> bool {
-    let courier = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox
-        .clone();
+    let courier = host.services().mailbox();
     match courier
         .as_ref()
         .and_then(|courier| courier.0.update_runtime.as_ref())
@@ -376,10 +362,8 @@ pub(in crate::host) fn hand(
         }
         let registry = registry(host)?;
         let seal = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .mailbox_seal
-            .clone()
+            .services()
+            .mailbox_seal()
             .ok_or("The mailbox key is unavailable")?;
         let message = &delivery.sent.message;
         let route = to_agent(host, &registry, &seal, message, limited)?;
@@ -660,10 +644,8 @@ pub(super) fn hand_earlier(
     limited: bool,
 ) -> Result<(), String> {
     let seal = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox_seal
-        .clone()
+        .services()
+        .mailbox_seal()
         .ok_or("The mailbox key is unavailable")?;
     // Each pass settles the oldest one, or stops; the bound only guards
     // against a message that settles without leaving the line.
@@ -908,11 +890,7 @@ pub(super) fn owner_run_prompt(
     body: &str,
 ) -> Option<String> {
     host.services().delivered_frames()?;
-    let seal = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox_seal
-        .clone()?;
+    let seal = host.services().mailbox_seal()?;
     let live = directory::live_sessions(host);
     let title = registry(host).ok().and_then(|registry| {
         let model = registry
@@ -1417,10 +1395,7 @@ fn parent(
 }
 
 fn courier_handle(host: &SharedHost) -> Option<Handle> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .mailbox
-        .clone()
+    host.services().mailbox()
 }
 
 pub(in crate::host) fn wake(host: &SharedHost) {
@@ -1637,16 +1612,11 @@ impl Courier {
 
     fn start_in(host: &SharedHost, update_runtime: Option<PathBuf>) -> Result<Self, String> {
         let registry = registry(host)?;
-        let (seal, frames) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                state
-                    .mailbox_seal
-                    .clone()
-                    .ok_or("The mailbox key is unavailable")?,
-                state.services.delivered_frames(),
-            )
-        };
+        let seal = host
+            .services()
+            .mailbox_seal()
+            .ok_or("The mailbox key is unavailable")?;
+        let frames = host.services().delivered_frames();
         let handle = Handle(Arc::new(Inner {
             claim_epoch: uuid::Uuid::new_v4(),
             update_runtime,
@@ -1670,12 +1640,12 @@ impl Courier {
         // Publish the handle before the first pass reads HostState, so no
         // edge raised in between goes to a courier that is not there yet,
         // and the first pass sees its update fence before it claims work.
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let thread = std::thread::Builder::new()
             .name("message-courier".into())
             .spawn(move || owner.run())
             .map_err(|error| error.to_string())?;
-        state.mailbox = Some(handle.clone());
+        state.services.set_mailbox(Some(handle.clone()));
         drop(state);
         handle
             .0
@@ -3158,7 +3128,9 @@ mod tests {
             state.execution_registry = Some(Arc::new(Mutex::new(
                 crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
             )));
-            state.mailbox_seal = Some(Arc::new(Seal::new([7; 32])));
+            state
+                .services
+                .set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
         }
         let courier = Courier::start_in(&host, Some(runtime.clone())).unwrap();
         courier.wait_for_scan(0);
@@ -3202,7 +3174,9 @@ mod tests {
             state.execution_registry = Some(Arc::new(Mutex::new(
                 crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
             )));
-            state.mailbox_seal = Some(Arc::new(Seal::new([7; 32])));
+            state
+                .services
+                .set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
         }
         let courier = Courier::start_in(&host, Some(runtime.clone())).unwrap();
         courier.wait_for_scan(0);
@@ -3965,7 +3939,7 @@ mod tests {
         {
             let mut state = fixture.host.lock().unwrap();
             state.execution_registry = Some(fixture.registry.clone());
-            state.mailbox = Some(fixture.courier.clone());
+            state.services.set_mailbox(Some(fixture.courier.clone()));
         }
         let target = fixture.session.to_string();
         let operation = || Operation::Compact(target[..8].into());
@@ -4025,7 +3999,7 @@ mod tests {
         {
             let mut state = fixture.host.lock().unwrap();
             state.execution_registry = Some(fixture.registry.clone());
-            state.mailbox = Some(fixture.courier.clone());
+            state.services.set_mailbox(Some(fixture.courier.clone()));
         }
         let request = |operation| {
             let Reply::TrackedCompaction(result) =
@@ -4076,7 +4050,7 @@ mod tests {
         {
             let mut state = fixture.host.lock().unwrap();
             state.execution_registry = Some(fixture.registry.clone());
-            state.mailbox = Some(fixture.courier.clone());
+            state.services.set_mailbox(Some(fixture.courier.clone()));
         }
         let compact = || {
             super::super::process(
@@ -4322,7 +4296,7 @@ mod tests {
         {
             let mut state = fixture.host.lock().unwrap();
             state.execution_registry = Some(fixture.registry.clone());
-            state.mailbox = Some(fixture.courier.clone());
+            state.services.set_mailbox(Some(fixture.courier.clone()));
         }
         drop(
             fixture
@@ -4823,7 +4797,9 @@ mod tests {
         {
             let mut state = fixture.host.lock().unwrap();
             state.execution_registry = Some(fixture.registry.clone());
-            state.mailbox_seal = Some(fixture.courier.0.seal.clone());
+            state
+                .services
+                .set_mailbox_seal(Some(fixture.courier.0.seal.clone()));
             state
                 .services
                 .set_delivered_frames(fixture.courier.0.frames.clone());

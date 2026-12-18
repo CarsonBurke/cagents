@@ -814,7 +814,7 @@ fn changed_for_instance(
     if matches!(
         &update,
         Update::PromptAvailable | Update::Activity { .. } | Update::FailureChanged
-    ) && let Some(courier) = &state.mailbox
+    ) && let Some(courier) = state.services.mailbox()
     {
         courier.wake();
     }

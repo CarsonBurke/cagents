@@ -9042,7 +9042,7 @@ fn assert_update_defers_delivery(start_courier: bool) {
     let first = submit(&host, &Authority::default(), request.clone()).unwrap();
     assert_eq!(settled(&host, first.run.id).state, State::Succeeded);
     let courier = start_courier.then(|| mailbox::Courier::start_with_update_fence(&host).unwrap());
-    assert_eq!(host.lock().unwrap().mailbox.is_some(), start_courier);
+    assert_eq!(host.services().mailbox().is_some(), start_courier);
     let agent_request = |operation| {
         crate::host::client::process_request(
             &host,
