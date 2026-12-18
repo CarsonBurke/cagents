@@ -111,6 +111,9 @@ impl Claude {
                 // agent tasks running across a reset, and their later reports
                 // still name these.
                 background_level,
+                level_activity,
+                task_parents,
+                stranded_agents,
                 started_tasks,
                 published_background_tasks,
                 background_agents,
