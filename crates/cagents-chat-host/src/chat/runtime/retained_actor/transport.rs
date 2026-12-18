@@ -55,6 +55,39 @@ use wire::*;
 
 const ARGUMENT: &str = "--cagents-native-actor";
 pub(super) const PROTOCOL: u32 = 2;
+
+/// Whether a provider's native protocol speaks line-delimited JSON and can run
+/// inside the out-of-process retained actor helper.
+pub(super) fn supports_retained_json_lines(provider: crate::agent::Provider) -> bool {
+    matches!(
+        provider,
+        crate::agent::Provider::Claude
+            | crate::agent::Provider::Omp
+            | crate::agent::Provider::Antigravity
+            | crate::agent::Provider::Muse
+    )
+}
+
+/// The installed native-continuity capability reported for a retained helper
+/// hosting `provider`.
+pub(super) fn retained_continuity(provider: crate::agent::Provider) -> chat::NativeContinuity {
+    match provider {
+        crate::agent::Provider::Claude => {
+            chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
+        }
+        _ => chat::NativeContinuity::ReconnectOnly,
+    }
+}
+
+/// Whether `provider` requires UUID-formatted conversation session IDs.
+pub(super) fn requires_uuid_session_id(provider: crate::agent::Provider) -> bool {
+    matches!(
+        provider,
+        crate::agent::Provider::Claude
+            | crate::agent::Provider::Omp
+            | crate::agent::Provider::Antigravity
+    )
+}
 const CAPABILITY: &str = registry::RETAINED_CLAUDE_CAPABILITY;
 const STARTUP_EXIT_CAPABILITY: &str = "retained-actor-startup-exit";
 #[cfg(target_os = "macos")]
@@ -406,7 +439,11 @@ struct Startup {
     source: chat::Session,
     program: String,
     arguments: Vec<String>,
-    prepared_identity: chat::protocol::claude::PreparedIdentity,
+    /// Claude-only prepared launch identity. `Option<T>` serializes `Some(v)`
+    /// identically to `v` in JSON, preserving wire compatibility with older
+    /// helpers while letting non-Claude `JsonLines` providers omit it.
+    #[serde(default)]
+    prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
     environment: BTreeMap<String, String>,
     working_directory: PathBuf,
     directory_fd: Option<RawFd>,
@@ -1158,15 +1195,13 @@ impl RemoteActor {
             deadline,
         )?;
         let resolved = resolved?;
+        let expected_continuity = retained_continuity(self.0.source.launch.provider);
         if resolved.id != self.0.identity.record.terminal
             || resolved.proof.as_ref() != Some(&self.0.proof)
-            || resolved.launch.provider != crate::agent::Provider::Claude
+            || resolved.launch.provider != self.0.source.launch.provider
             || resolved.launch.recipe != self.0.source.launch.recipe
             || resolved.owned_codex_listener.is_some()
-            || !matches!(
-                resolved.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
-            )
+            || resolved.native_continuity != expected_continuity
             || !resolved.has_valid_native_continuity()
         {
             return Err(
@@ -1444,14 +1479,17 @@ impl RemoteActor {
     pub fn spawn(
         mut spec: ProcessSpec,
         source: chat::Session,
-        prepared_identity: chat::protocol::claude::PreparedIdentity,
+        prepared_identity: Option<chat::protocol::claude::PreparedIdentity>,
         recovery_environment: BTreeMap<String, String>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        if source.launch.provider != crate::agent::Provider::Claude
+        if !supports_retained_json_lines(source.launch.provider)
             || !matches!(spec.transport, TransportSpec::JsonLines)
         {
-            return Err("Retained actors require the Claude stream-json transport".into());
+            return Err("Retained actors require a JsonLines provider transport".into());
+        }
+        if source.launch.provider == crate::agent::Provider::Claude && prepared_identity.is_none() {
+            return Err("Retained Claude actor launch lacks prepared identity".into());
         }
         spec.withhold_environment();
         let proof = source
