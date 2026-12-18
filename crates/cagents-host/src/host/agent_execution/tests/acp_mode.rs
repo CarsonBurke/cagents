@@ -322,6 +322,81 @@ fn a_strict_antigravity_lead_delegates_only_children_that_ask() {
 }
 
 #[test]
+fn a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child() {
+    if isolated("host::agent_execution::tests::acp_mode::a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child").is_some() {
+        return;
+    }
+    use crate::agent_execution::permission::Tier;
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "agy", "agy");
+    let system_settings = crate::agent::antigravity::settings_path(None, &root.join("home"));
+    std::fs::create_dir_all(system_settings.parent().unwrap()).unwrap();
+    std::fs::write(&system_settings, r#"{"enableTerminalSandbox":true}"#).unwrap();
+
+    let agy_auto = |id: &str| {
+        let mut req = request.clone();
+        let Destination::New(spec) = &mut req.destination else {
+            unreachable!()
+        };
+        spec.provider = Provider::Antigravity;
+        spec.permission_mode = Some("auto".into());
+        req.idempotency_key = id.to_owned();
+        req
+    };
+    let person = Authority::default();
+    let lead = submit(&host, &person, agy_auto("sandboxed-lead")).unwrap();
+    assert_eq!(settled(&host, lead.run.id).state, State::Succeeded);
+    let lead_authority = agent_authority(&host, lead.agent.id);
+
+    // Sandboxed Antigravity ranks as AutoEdit across providers (#7872).
+    let lead_ceiling = caller_ceiling(&host, &lead_authority).unwrap().unwrap();
+    assert_eq!(lead_ceiling.tier(), Tier::AutoEdit);
+    assert!(lead_ceiling.requires_sandbox(Provider::Antigravity));
+    assert!(!lead_ceiling.may_approve());
+
+    // It cannot start an unsandboxed Claude bypassPermissions child.
+    let mut claude_bypass = request.clone();
+    let Destination::New(spec) = &mut claude_bypass.destination else {
+        unreachable!()
+    };
+    spec.provider = Provider::Claude;
+    spec.permission_mode = Some("bypassPermissions".into());
+    claude_bypass.idempotency_key = "claude-bypass".into();
+    assert!(submit(&host, &lead_authority, claude_bypass).is_err());
+
+    // It can start an Antigravity child in `auto`, which inherits `--sandbox`.
+    let child = submit(&host, &lead_authority, agy_auto("sandboxed-child")).unwrap();
+    assert_eq!(settled(&host, child.run.id).state, State::Succeeded);
+    let (record, _) = status(&host, &lead_authority, child.agent.id).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("expected chat session for Antigravity child");
+    };
+    assert!(
+        crate::agent::antigravity::names_sandbox(&session.launch.recipe.arguments),
+        "child launch should inherit --sandbox: {:?}",
+        session.launch.recipe.arguments
+    );
+    let child_authority = agent_authority(&host, child.agent.id);
+    assert_eq!(
+        caller_ceiling(&host, &child_authority)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        Tier::AutoEdit
+    );
+
+    assert!(
+        close(&host, &lead_authority, child.agent.id)
+            .unwrap()
+            .closed
+    );
+    assert!(close(&host, &person, lead.agent.id).unwrap().closed);
+}
+
+#[test]
 fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
     if isolated("host::agent_execution::tests::acp_mode::a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running").is_some() {
         return;

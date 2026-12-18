@@ -476,11 +476,12 @@ impl Adapter for Acp {
         )
     }
 
-    fn delegation_restriction(&self) -> Option<crate::agent_execution::permission::Restriction> {
+    fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
         self.permission_settings
             .as_ref()
-            .and_then(|settings| settings.delegation_restriction)
-            .or(self.bypass_restriction)
+            .map(|settings| settings.delegation_restrictions.clone())
+            .filter(|restrictions| !restrictions.is_empty())
+            .unwrap_or_else(|| self.bypass_restrictions.clone())
     }
 
     fn interrupt_interactive_turn(&mut self) -> Result<Step, String> {

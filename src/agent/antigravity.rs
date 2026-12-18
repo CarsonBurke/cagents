@@ -417,24 +417,28 @@ impl ToolPermission {
 /// How Antigravity's command line and settings restrict what the agent does
 /// beyond its mode, which neither its children nor its own terminals may
 /// escape. A sandbox comes first, since it also keeps the agent from its own
-/// terminals. Strict review counts only where the settings decide approvals,
-/// `reviewed`, as they don't once its bypass switch approves everything.
+/// terminals; strict review or permission rules are reported alongside it so a
+/// sandboxed session with additional rules still caps at asking (#7872). Strict
+/// review counts only where the settings decide approvals, `reviewed`, as they
+/// don't once its bypass switch approves everything.
 #[cfg(any(feature = "ui", feature = "host", test))]
-pub fn restriction(
+pub fn restrictions(
     arguments: &[String],
     settings: &serde_json::Map<String, serde_json::Value>,
     reviewed: bool,
-) -> Option<crate::agent_execution::permission::Restriction> {
+) -> Vec<crate::agent_execution::permission::Restriction> {
     use crate::agent_execution::permission::Restriction;
+    let mut active = Vec::new();
     if names_sandbox(arguments)
         || settings
             .get("enableTerminalSandbox")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
     {
-        Some(Restriction::Sandbox)
-    } else if reviewed && ToolPermission::from_settings(settings) == Some(ToolPermission::Strict) {
-        Some(Restriction::StrictReview)
+        active.push(Restriction::Sandbox);
+    }
+    if reviewed && ToolPermission::from_settings(settings) == Some(ToolPermission::Strict) {
+        active.push(Restriction::StrictReview);
     } else if let Some(rules) = settings.get("permissions")
         && ["ask", "deny"].into_iter().any(|kind| {
             rules
@@ -443,10 +447,21 @@ pub fn restriction(
                 .is_some_and(|rules| !rules.is_empty())
         })
     {
-        Some(Restriction::PermissionRules)
-    } else {
-        None
+        active.push(Restriction::PermissionRules);
     }
+    active
+}
+
+/// The first restriction from [`restrictions`], if any.
+#[cfg(any(feature = "ui", feature = "host", test))]
+pub fn restriction(
+    arguments: &[String],
+    settings: &serde_json::Map<String, serde_json::Value>,
+    reviewed: bool,
+) -> Option<crate::agent_execution::permission::Restriction> {
+    restrictions(arguments, settings, reviewed)
+        .into_iter()
+        .next()
 }
 
 /// The `toolPermission` a settings document sets, or `RequestReview` when it

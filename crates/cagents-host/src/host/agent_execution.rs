@@ -187,13 +187,11 @@ fn session_ceiling(
             );
             // What the provider's reported mode omits, such as Antigravity
             // settings' sandbox or rules, caps it rather than refusing every
-            // child and the session's own terminals (#7859).
-            Ok(
-                match handle.and_then(|handle| handle.delegation_restriction()) {
-                    Some(restriction) => ceiling.restricted(restriction),
-                    None => ceiling,
-                },
-            )
+            // child and the session's own terminals (#7859, #7872).
+            let restrictions = handle
+                .map(|handle| handle.delegation_restrictions())
+                .unwrap_or_default();
+            Ok(restrictions.into_iter().fold(ceiling, Ceiling::restricted))
         }
         HostedSession::Terminal(source) => {
             // An Antigravity or Claude terminal's settings-derived mode and
@@ -339,7 +337,7 @@ fn spawn_spec(
     registry: &SharedRegistry,
     authority: &Authority,
     spec: &Spec,
-) -> Result<(Spec, Arc<std::fs::File>), String> {
+) -> Result<(Spec, Arc<std::fs::File>, bool), String> {
     let mut selected = spec.clone();
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     selected.target.repository =
@@ -356,16 +354,18 @@ fn spawn_spec(
         &selected.target.repository,
         &model.projects,
     )?;
+    let mut inherit_sandbox = false;
     if let Some(ceiling) = caller_ceiling(host, authority)? {
         selected.permission_mode =
             Some(ceiling.child(spec.provider, spec.permission_mode.as_deref())?);
+        inherit_sandbox = ceiling.requires_sandbox(spec.provider);
     }
     if let Some(crate::agent_execution::Placement::Worktree { repository, .. }) =
         &mut selected.target.placement
     {
         *repository = selected.target.repository.clone();
     }
-    Ok((selected, directory))
+    Ok((selected, directory, inherit_sandbox))
 }
 
 fn previous_spawn(
@@ -397,7 +397,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         return Ok(previous);
     }
 
-    let (mut selected, directory) =
+    let (mut selected, directory, inherit_sandbox) =
         spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
     let recorded = working_directory::identity(&directory).map_err(invalid)?;
     // Choosing and reserving an account is one step, so launches made
@@ -426,7 +426,7 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
         if let Some(previous) = previous_spawn(&execution_registry, &owner, request)? {
             return Ok(previous);
         }
-        let (current, current_directory) =
+        let (current, current_directory, current_sandbox) =
             spawn_spec(host, &execution_registry, authority, spec).map_err(invalid)?;
         if current.target.repository != selected.target.repository
             || current.target.directory != selected.target.directory
@@ -436,7 +436,8 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
                 "The agent working directory changed during the usage check".into(),
             ));
         }
-        if current.permission_mode != selected.permission_mode {
+        if current.permission_mode != selected.permission_mode || current_sandbox != inherit_sandbox
+        {
             return Err(invalid("The issuing agent's permission mode changed during the usage check. Try starting the agent again.".into()));
         }
         let installation = account_selection::AccountSelection::installation().map_err(invalid)?;
@@ -465,7 +466,8 @@ pub(super) fn spawn<E: From<AcceptanceError>>(
     if accepted.created {
         reservation.bind(accepted.run.id);
         announce(host, &execution_registry);
-        dispatch_accepted_in_directory(host, accepted.clone(), directory).map_err(invalid)?;
+        dispatch_accepted_with_options(host, accepted.clone(), Some(directory), inherit_sandbox)
+            .map_err(invalid)?;
     }
     Ok(accepted)
 }
@@ -1237,7 +1239,7 @@ fn refuse_limited(
 /// commits before the worker can spawn a process or submit a provider prompt.
 /// Schedulers call this after committing their atomic firing/acceptance row.
 pub(super) fn dispatch_accepted(host: &SharedHost, accepted: Accepted) -> Result<(), String> {
-    dispatch_accepted_with_directory(host, accepted, None)
+    dispatch_accepted_with_options(host, accepted, None, false)
 }
 
 pub(super) fn dispatch_accepted_in_directory(
@@ -1245,13 +1247,14 @@ pub(super) fn dispatch_accepted_in_directory(
     accepted: Accepted,
     directory: Arc<std::fs::File>,
 ) -> Result<(), String> {
-    dispatch_accepted_with_directory(host, accepted, Some(directory))
+    dispatch_accepted_with_options(host, accepted, Some(directory), false)
 }
 
-fn dispatch_accepted_with_directory(
+fn dispatch_accepted_with_options(
     host: &SharedHost,
     accepted: Accepted,
     directory: Option<Arc<std::fs::File>>,
+    inherit_sandbox: bool,
 ) -> Result<(), String> {
     let registry =
         registry(host).inspect_err(|_| account_selection::release_run(host, accepted.run.id))?;
@@ -1273,7 +1276,7 @@ fn dispatch_accepted_with_directory(
     std::thread::Builder::new()
         .name("agent-dispatch".into())
         .spawn(move || {
-            let dispatched = dispatch(&worker, &accepted, directory);
+            let dispatched = dispatch(&worker, &accepted, directory, inherit_sandbox);
             // The conversation is hosted and counts for itself now, or it
             // never started.
             account_selection::release_run(&worker, run);
@@ -1549,6 +1552,7 @@ fn dispatch(
     host: &SharedHost,
     accepted: &Accepted,
     directory: Option<Arc<std::fs::File>>,
+    inherit_sandbox: bool,
 ) -> Result<(), (State, String)> {
     let before = |message| (State::Failed, message);
     let control = host
@@ -1641,6 +1645,14 @@ fn dispatch(
                 accepted.agent.spec.provider,
                 crate::chat::ANTIGRAVITY_BYPASS,
             );
+        }
+        // A sandboxed Antigravity parent passes `--sandbox` to its Antigravity
+        // child so the child stays inside the same sandbox (#7872).
+        if inherit_sandbox
+            && accepted.agent.spec.provider == crate::agent::Provider::Antigravity
+            && !crate::agent::antigravity::names_sandbox(&session.launch.recipe.arguments)
+        {
+            session.launch.recipe.arguments.push("--sandbox".into());
         }
         #[cfg(target_os = "linux")]
         super::chat::record_agent_search_path(&mut session.launch);

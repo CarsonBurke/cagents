@@ -223,7 +223,7 @@ impl StartupPermissionPolicy {
 
 pub(super) struct PermissionSettings {
     _directory: tempfile::TempDir,
-    pub delegation_restriction: Option<Restriction>,
+    pub delegation_restrictions: Vec<Restriction>,
     pub(super) document: Arc<SettingsDocument>,
 }
 
@@ -231,12 +231,12 @@ pub(super) struct PermissionSettings {
 /// the account's own settings rather than a pinned copy: its sandbox and
 /// permission rules still apply, so neither a child nor its own terminals
 /// may escape them. Settings that can't be read count as restricting it.
-pub(super) fn bypass_restriction(launch: &Launch, arguments: &[String]) -> Option<Restriction> {
+pub(super) fn bypass_restrictions(launch: &Launch, arguments: &[String]) -> Vec<Restriction> {
     match chat::antigravity_account_settings(&launch.recipe) {
         Ok(settings) => {
-            crate::agent::antigravity::restriction(arguments, &settings.unwrap_or_default(), false)
+            crate::agent::antigravity::restrictions(arguments, &settings.unwrap_or_default(), false)
         }
-        Err(_) => Some(Restriction::UnreadableSettings),
+        Err(_) => vec![Restriction::UnreadableSettings],
     }
 }
 
@@ -279,7 +279,8 @@ pub(super) fn pin_permission_settings(
             settings
         }
     };
-    let delegation_restriction = crate::agent::antigravity::restriction(arguments, &settings, true);
+    let delegation_restrictions =
+        crate::agent::antigravity::restrictions(arguments, &settings, true);
 
     let create_overlay = || -> std::io::Result<_> {
         let mut builder = tempfile::Builder::new();
@@ -310,7 +311,7 @@ pub(super) fn pin_permission_settings(
     arguments.extend(["--cli_dir_name".into(), name]);
     Ok(PermissionSettings {
         _directory: directory,
-        delegation_restriction,
+        delegation_restrictions,
         document: Arc::new(settings),
     })
 }
@@ -510,16 +511,16 @@ mod tests {
             let mut arguments = vec!["acp".into()];
             let PermissionSettings {
                 _directory: keeper,
-                delegation_restriction,
+                delegation_restrictions,
                 ..
             } = pin_permission_settings(&launch, &mut arguments, None).unwrap();
             assert_eq!(
-                delegation_restriction,
-                Some(if ambient == "strict" {
+                delegation_restrictions,
+                vec![if ambient == "strict" {
                     Restriction::StrictReview
                 } else {
                     Restriction::PermissionRules
-                })
+                }]
             );
             let local = keeper.path().join("settings.json");
             let mut pinned = original.clone();
@@ -572,35 +573,39 @@ mod tests {
         );
         let arguments: Vec<String> = vec!["acp".into(), BYPASS_SWITCH.into()];
         let source = root.join("settings.json");
-        assert_eq!(bypass_restriction(&launch, &arguments), None);
+        assert_eq!(bypass_restrictions(&launch, &arguments), Vec::new());
         for (settings, expected) in [
-            (json!({"toolPermission": "strict"}), None),
+            (json!({"toolPermission": "strict"}), vec![]),
             (
                 json!({"enableTerminalSandbox": true}),
-                Some(Restriction::Sandbox),
+                vec![Restriction::Sandbox],
             ),
             (
                 json!({"permissions": {"deny": ["command(rm)"]}}),
-                Some(Restriction::PermissionRules),
+                vec![Restriction::PermissionRules],
+            ),
+            (
+                json!({"enableTerminalSandbox": true, "permissions": {"deny": ["command(rm)"]}}),
+                vec![Restriction::Sandbox, Restriction::PermissionRules],
             ),
         ] {
             std::fs::write(&source, settings.to_string()).unwrap();
             assert_eq!(
-                bypass_restriction(&launch, &arguments),
+                bypass_restrictions(&launch, &arguments),
                 expected,
                 "{settings}"
             );
         }
         std::fs::write(&source, b"{").unwrap();
         assert_eq!(
-            bypass_restriction(&launch, &arguments),
-            Some(Restriction::UnreadableSettings)
+            bypass_restrictions(&launch, &arguments),
+            vec![Restriction::UnreadableSettings]
         );
         std::fs::remove_file(&source).unwrap();
         let sandboxed: Vec<String> = vec!["acp".into(), "--sandbox".into()];
         assert_eq!(
-            bypass_restriction(&launch, &sandboxed),
-            Some(Restriction::Sandbox)
+            bypass_restrictions(&launch, &sandboxed),
+            vec![Restriction::Sandbox]
         );
     }
 
@@ -626,8 +631,8 @@ mod tests {
                 .unwrap();
         assert_eq!(recovered.document, original.document);
         assert_eq!(
-            recovered.delegation_restriction,
-            Some(Restriction::StrictReview)
+            recovered.delegation_restrictions,
+            vec![Restriction::StrictReview]
         );
         assert_eq!(
             read_settings(&recovered._directory.path().join("settings.json"))
