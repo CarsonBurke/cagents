@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
 """No Cargo/provider calls: exercise orchestration, identity and Linux lock mount."""
 from contextlib import ExitStack, contextmanager
-import importlib.machinery
-import importlib.util
 import errno
 import json
 import os
@@ -16,11 +14,12 @@ import unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
-source = Path(__file__).resolve().parents[1] / "scripts/hot-development"
-loader = importlib.machinery.SourceFileLoader("hot_development", str(source))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-hot = importlib.util.module_from_spec(spec)
-loader.exec_module(hot)
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+source = ROOT / "scripts/hot-development"
+hot = script_loader.load_script("hot_development", source)
 
 # Bounds only a hang: a passing sandboxed run returns long before it.
 HANG_GUARD = 60

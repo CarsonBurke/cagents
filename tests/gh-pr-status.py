@@ -1,14 +1,13 @@
 #!/usr/bin/python3
 """Offline bootstrap, concurrency and shared-wire coverage; never builds Rust."""
 import errno
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -16,10 +15,10 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-loader = importlib.machinery.SourceFileLoader("gh_pr_status", str(ROOT / "scripts/gh-pr-status"))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-status = importlib.util.module_from_spec(spec)
-loader.exec_module(status)
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+status = script_loader.load_repo_script(ROOT, "scripts/gh-pr-status", name="gh_pr_status")
 # Bounds only a hang; a passing wait returns as soon as its event arrives.
 HANG_GUARD = 60
 
@@ -722,10 +721,7 @@ print(json.dumps(dict(reason='compiler-artifact',target=dict(name='cagents',kind
         self.assertIn("review decision is unknown", report["data"]["limitations"][0])
 
     def test_the_fallback_and_land_pr_agree_on_which_checks_passed(self):
-        land_loader = importlib.machinery.SourceFileLoader("land_pr", str(ROOT / "scripts/land-pr"))
-        land_spec = importlib.util.spec_from_loader(land_loader.name, land_loader)
-        land = importlib.util.module_from_spec(land_spec)
-        land_loader.exec_module(land)
+        land = script_loader.load_repo_script(ROOT, "scripts/land-pr", name="land_pr", register=False)
         runs = [{"__typename": "CheckRun", "status": status, "conclusion": conclusion}
                 for status in ("COMPLETED", "IN_PROGRESS", "QUEUED")
                 for conclusion in ("SUCCESS", "NEUTRAL", "SKIPPED", "FAILURE", "CANCELLED", "TIMED_OUT", None)]

@@ -10,7 +10,6 @@ import array
 import contextlib
 import errno
 import fcntl
-import importlib.machinery
 import importlib.util
 import io
 import json
@@ -32,6 +31,9 @@ import unittest.mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 # Isolated Python (-I) leaves this directory off sys.path.
 _custody_spec = importlib.util.spec_from_file_location("fixture_custody", ROOT / "tests/fixture_custody.py")
 fixture_custody = importlib.util.module_from_spec(_custody_spec)
@@ -41,9 +43,7 @@ FixtureDirectory = fixture_custody.FixtureDirectory
 # Bounds only a hang: every wait it guards returns as soon as what it waits for happens.
 HANG_GUARD = 60
 
-_loader = importlib.machinery.SourceFileLoader("build_host", str(ROOT / "scripts/build-host"))
-build_host = importlib.util.module_from_spec(importlib.util.spec_from_loader("build_host", _loader))
-_loader.exec_module(build_host)
+build_host = script_loader.load_repo_script(ROOT, "scripts/build-host", name="build_host")
 
 # Records each call, with which of the fixture's shares were held and the
 # build's environment, then waits for its release file if one is named.
