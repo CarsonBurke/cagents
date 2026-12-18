@@ -1704,7 +1704,9 @@ fn codex_start_fixture(root: &std::path::Path) -> Fixture {
         environment
     };
     fixture.source.launch.recipe.environment = environment;
-    fixture.host.lock().unwrap().codex_listeners = CodexListenerRoots::at(root.into());
+    fixture
+        .host
+        .set_codex_listeners(CodexListenerRoots::at(root.into()));
     fixture
 }
 

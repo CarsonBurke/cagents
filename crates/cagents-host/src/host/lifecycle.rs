@@ -94,7 +94,7 @@ impl Lifecycle {
                 state.development_idle() && !connected,
                 state.control_gate.clone(),
                 state.services.execution_registry(),
-                state.upgrade_evidence.clone(),
+                state.upgrade_evidence.get(),
             )
         };
         let now = Instant::now();
@@ -1038,7 +1038,7 @@ mod tests {
         let store = Arc::new(Store::open(&paths.directory).unwrap());
         let retained = UnattachedChat::new(evidence.clone(), "retained fixture".into());
         store.record_unattached(&[retained], &[]).unwrap();
-        host.lock().unwrap().upgrade_evidence = Some(store.clone());
+        host.set_upgrade_evidence(Some(store.clone()));
 
         let mut lifecycle = Lifecycle::testing(Duration::ZERO);
         lifecycle.idle = IdleTimer::new(true, Duration::ZERO);
