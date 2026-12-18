@@ -1,6 +1,6 @@
 use super::*;
 use cagents_ui_kit::{
-    lsp::{LspDiagnostic, LspRequestId},
+    lsp::{LspDiagnostic, LspRequestId, LspStatus},
     repository_widget::{AsyncIdentity, EditorAction},
 };
 

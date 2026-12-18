@@ -16,7 +16,7 @@ use cagents_ui_kit::{
     design,
     editor::language::DocumentLanguage,
     editor_assistance::{self, AttachmentState, DocumentUpdate, OpenDocument, RoutedEvent},
-    lsp::{LspDocumentId, LspEvent, LspManager, LspPosition, LspStatus},
+    lsp::{LspDocumentId, LspEvent, LspManager, LspPosition},
     pull_request_review::{self, ReviewSource},
     repository_widget::{
         self, CompletionTarget, HunkStaging, LspIntent, OldPath, RepositoryAction, RepositoryFile,
@@ -1114,27 +1114,7 @@ fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
     )
 }
 
-fn language_server_failure(status: LspStatus) -> Option<String> {
-    match status {
-        LspStatus::Missing { program, .. } => Some(format!("`{program}` was not found on PATH")),
-        LspStatus::Unavailable { reason } => Some(reason),
-        LspStatus::Failed {
-            reason,
-            stderr_tail,
-            ..
-        } => {
-            if stderr_tail.is_empty() {
-                Some(reason)
-            } else {
-                Some(format!(
-                    "{reason}\n\nServer stderr:\n{}",
-                    stderr_tail.join("\n")
-                ))
-            }
-        }
-        LspStatus::Disabled | LspStatus::Starting | LspStatus::Ready => None,
-    }
-}
+use cagents_ui_kit::editor_assistance::language_server_failure;
 
 fn file_operation_destination(source: &Path, name: &str) -> Result<PathBuf, String> {
     let mut components = Path::new(name).components();
@@ -3489,53 +3469,19 @@ impl Editor {
         let Some(tab) = self.tab_mut(id) else {
             return Task::none();
         };
-        let mut tasks = Vec::new();
-        let mut checkout_target = None;
-        let mut checkout_open = None;
-        for effect in tab.review.take_effects() {
-            match effect {
-                pull_request_review::Effect::OpenFile {
-                    path,
-                    old_path,
-                    basis,
-                } => tasks.push(repository_task(tab.runtime.update(
-                    RepositoryAction::OpenCommittedFile {
-                        card: id,
-                        path,
-                        old_path,
-                        basis,
-                    },
-                ))),
-                pull_request_review::Effect::NextChange => tasks.push(repository_task(
-                    tab.runtime
-                        .update(RepositoryAction::NextChange { card: id }),
-                )),
-                pull_request_review::Effect::PreviousChange => tasks.push(repository_task(
-                    tab.runtime
-                        .update(RepositoryAction::PreviousChange { card: id }),
-                )),
-                pull_request_review::Effect::CloseFile => tasks.push(repository_task(
-                    tab.runtime
-                        .update(RepositoryAction::BackToFiles { card: id }),
-                )),
-                pull_request_review::Effect::RevealFileDiscussion => tasks.push(repository_task(
-                    tab.runtime
-                        .update(RepositoryAction::RevealDiffTop { card: id }),
-                )),
-                pull_request_review::Effect::OpenUrl(url) => {
-                    tasks.push(Self::open_external_link(url.to_string()));
-                }
-                // The shell keeps no session state for the review, so the
-                // selection has nothing to update here.
-                pull_request_review::Effect::SelectionChanged(_) => {}
-                pull_request_review::Effect::Checkout(target) => checkout_target = Some(target),
-                pull_request_review::Effect::OpenCheckout(path) => checkout_open = Some(path),
-            }
+        let applied = tab.review.apply_repository_effects(id, &mut tab.runtime);
+        let mut tasks: Vec<Task<Message>> = applied
+            .repository_tasks
+            .into_iter()
+            .map(repository_task)
+            .collect();
+        for url in applied.open_urls {
+            tasks.push(Self::open_external_link(url.to_string()));
         }
-        if let Some(target) = checkout_target {
+        if let Some(target) = applied.checkout {
             self.begin_review_checkout(id, target);
         }
-        if let Some(path) = checkout_open {
+        if let Some(path) = applied.open_checkout {
             self.selection_epoch = self.selection_epoch.wrapping_add(1);
             tasks.push(Self::open(path, self.selection_epoch));
         }
