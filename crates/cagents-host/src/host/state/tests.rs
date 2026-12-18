@@ -4788,3 +4788,41 @@ fn a_confirmed_preparation_retries_an_inventory_that_moved() {
         refused
     );
 }
+
+#[test]
+fn held_followups_queries_do_not_block_on_host_state_mutex() {
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let chat = TerminalId::new();
+    let other_chat = TerminalId::new();
+    assert!(!host.held_followups().is_held(chat));
+    assert!(host.held_followups().held_chats().is_empty());
+
+    // Hold HostMutex<HostState> on this thread and exercise SharedHeldFollowups
+    // concurrently from another thread to prove leaf-lock independence.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let handle = std::thread::spawn(move || {
+        assert!(worker_host.held_followups().set_held(chat, 11, true));
+        assert!(!worker_host.held_followups().set_held(chat, 11, true));
+        assert!(worker_host.held_followups().set_held(chat, 12, true));
+        assert!(worker_host.held_followups().set_held(other_chat, 11, true));
+        assert!(worker_host.held_followups().is_held(chat));
+        assert!(worker_host.held_followups().has_client(11));
+        assert_eq!(worker_host.held_followups().held_chats().len(), 2);
+        assert!(worker_host.held_followups().set_held(chat, 12, false));
+        assert!(worker_host.held_followups().is_held(chat));
+    });
+    handle.join().unwrap();
+    drop(guard);
+
+    // Unregistering client 11 clears its holds across every chat atomically.
+    let mut state = host.lock().unwrap();
+    assert!(state.held_followups.has_client(11));
+    drop(state.unregister_client(11));
+    drop(state);
+
+    assert!(!host.held_followups().is_held(chat));
+    assert!(!host.held_followups().is_held(other_chat));
+    assert!(!host.held_followups().has_client(11));
+    assert!(host.held_followups().held_chats().is_empty());
+}

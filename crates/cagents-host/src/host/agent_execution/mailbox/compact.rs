@@ -350,7 +350,7 @@ impl Handle {
                 .get(session)
                 .filter(|record| record.handle.same_attachment(conversation))
                 .map_or(Availability::Exited, |_| state.chat_availability(*session));
-            (availability, state.held_followups.contains_key(session))
+            (availability, state.held_followups.is_held(*session))
         };
         if availability == Availability::Exited && !conversation.provider_parked() {
             return (

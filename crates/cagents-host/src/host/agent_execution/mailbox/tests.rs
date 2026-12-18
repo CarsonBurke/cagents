@@ -1270,15 +1270,10 @@ impl Delivering {
 
     /// Has a window declare it holds the person's follow-ups, or not.
     fn hold_followups(&self, held: bool) {
-        let mut state = self.host.lock().unwrap();
         if held {
-            state
-                .held_followups
-                .entry(self.session)
-                .or_default()
-                .insert(1);
+            self.host.held_followups().set_held(self.session, 1, true);
         } else {
-            state.held_followups.remove(&self.session);
+            self.host.held_followups().clear_chat(self.session);
         }
     }
 
