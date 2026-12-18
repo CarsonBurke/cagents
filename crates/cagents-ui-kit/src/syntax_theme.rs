@@ -88,7 +88,7 @@ pub(crate) fn style_token<T>(
             "keyword.operator",
             "keyword.operator.word",
             "storage.type.rust",
-            "support.type.primitive.rust",
+            "cagents.type.primitive.rust",
         ]
         .map(|name| Scope::new(name).expect("the token scopes parse"))
     });
@@ -215,14 +215,16 @@ const RULES: &[(Role, &str)] = &[
         Role::Function,
         "entity.name.function, support.function, variable.function, support.macro",
     ),
-    // Rust primitive types are elevated to `support.type.primitive.rust` in
-    // `style_token`, so `support.type` catches them in every position without
-    // colouring keywords like `let`, `const`, or `type`.
+    // Rust primitive types are elevated to `cagents.type.primitive.rust` in
+    // `style_token`, so generated palettes colour them as types in every
+    // position without altering built-in syntect themes or keywords like
+    // `let`, `const`, or `type`.
     (
         Role::Type,
         "entity.name.type, entity.name.class, entity.name.struct, entity.name.enum, \
          entity.name.union, entity.name.trait, entity.name.impl, entity.name.interface, \
-         entity.other.inherited-class, support.type, support.class, support.function.builtin",
+         entity.other.inherited-class, support.type, support.class, support.function.builtin, \
+         cagents.type.primitive.rust",
     ),
     (
         Role::Constant,

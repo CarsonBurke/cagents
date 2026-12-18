@@ -3838,6 +3838,10 @@
         [
           "release_recovered",
           "Unit"
+        ],
+        [
+          "moved",
+          "Unit"
         ]
       ]
     },
@@ -6180,33 +6184,6 @@
         ]
       ]
     },
-    "cagents::chat::ChangeKind": {
-      "Enum": [
-        [
-          "Added",
-          "Unit"
-        ],
-        [
-          "Deleted",
-          "Unit"
-        ],
-        [
-          "Updated",
-          "Unit"
-        ],
-        [
-          "Renamed",
-          {
-            "Struct": [
-              [
-                "from",
-                "Str"
-              ]
-            ]
-          }
-        ]
-      ]
-    },
     "cagents::chat::Choice": {
       "Struct": [
         [
@@ -6463,7 +6440,7 @@
                 "after",
                 {
                   "Option": {
-                    "Container": "cagents::chat::FileChangeKey"
+                    "Container": "cagents::chat::file_change::FileChangeKey"
                   }
                 }
               ]
@@ -6481,14 +6458,14 @@
               [
                 "key",
                 {
-                  "Container": "cagents::chat::FileChangeKey"
+                  "Container": "cagents::chat::file_change::FileChangeKey"
                 }
               ],
               [
                 "cursor",
                 {
                   "Option": {
-                    "Container": "cagents::chat::FilePatchCursor"
+                    "Container": "cagents::chat::file_change::FilePatchCursor"
                   }
                 }
               ],
@@ -6580,26 +6557,6 @@
         ]
       ]
     },
-    "cagents::chat::CommandAction": {
-      "Enum": [
-        [
-          "Run",
-          "Unit"
-        ],
-        [
-          "Read",
-          "Unit"
-        ],
-        [
-          "Search",
-          "Unit"
-        ],
-        [
-          "List",
-          "Unit"
-        ]
-      ]
-    },
     "cagents::chat::DeliveryKind": {
       "Enum": [
         [
@@ -6685,211 +6642,6 @@
         [
           "choices_only",
           "Bool"
-        ]
-      ]
-    },
-    "cagents::chat::FileChangeKey": {
-      "Struct": [
-        [
-          "source",
-          {
-            "Container": "cagents::chat::FileChangeSource"
-          }
-        ],
-        [
-          "path",
-          "Str"
-        ]
-      ]
-    },
-    "cagents::chat::FileChangePage": {
-      "Struct": [
-        [
-          "request_id",
-          "U64"
-        ],
-        [
-          "key",
-          {
-            "Container": "cagents::chat::FileChangeKey"
-          }
-        ],
-        [
-          "revision",
-          "U64"
-        ],
-        [
-          "patches",
-          {
-            "Seq": {
-              "Container": "cagents::chat::file_change::FileChangePatch"
-            }
-          }
-        ],
-        [
-          "next",
-          {
-            "Option": {
-              "Container": "cagents::chat::FilePatchCursor"
-            }
-          }
-        ],
-        [
-          "error",
-          {
-            "Option": "Str"
-          }
-        ]
-      ]
-    },
-    "cagents::chat::FileChangeSource": {
-      "Enum": [
-        [
-          "Conversation",
-          "Unit"
-        ],
-        [
-          "Subagent",
-          {
-            "Struct": [
-              [
-                "id",
-                "Str"
-              ]
-            ]
-          }
-        ]
-      ]
-    },
-    "cagents::chat::FileChangeSummary": {
-      "Struct": [
-        [
-          "ownership_unverified",
-          "Bool"
-        ],
-        [
-          "resolved_path",
-          {
-            "Option": "Str"
-          }
-        ],
-        [
-          "revision",
-          "U64"
-        ],
-        [
-          "key",
-          {
-            "Container": "cagents::chat::FileChangeKey"
-          }
-        ],
-        [
-          "kind",
-          {
-            "Container": "cagents::chat::ChangeKind"
-          }
-        ],
-        [
-          "succeeded",
-          "U64"
-        ],
-        [
-          "pending",
-          "U64"
-        ],
-        [
-          "failed",
-          "U64"
-        ],
-        [
-          "additions",
-          {
-            "Option": "U64"
-          }
-        ],
-        [
-          "deletions",
-          {
-            "Option": "U64"
-          }
-        ],
-        [
-          "imported",
-          "U64"
-        ]
-      ]
-    },
-    "cagents::chat::FileChangesCoverage": {
-      "Struct": [
-        [
-          "has_unloaded_history",
-          "Bool"
-        ],
-        [
-          "has_imported_history",
-          "Bool"
-        ],
-        [
-          "has_incomplete_delegated_history",
-          "Bool"
-        ],
-        [
-          "has_uncached_changes",
-          "Bool"
-        ]
-      ]
-    },
-    "cagents::chat::FileChangesSummary": {
-      "Struct": [
-        [
-          "request_id",
-          "U64"
-        ],
-        [
-          "revision",
-          "U64"
-        ],
-        [
-          "files",
-          {
-            "Seq": {
-              "Container": "cagents::chat::FileChangeSummary"
-            }
-          }
-        ],
-        [
-          "total_files",
-          "U64"
-        ],
-        [
-          "applied_files",
-          "U64"
-        ],
-        [
-          "has_more",
-          "Bool"
-        ],
-        [
-          "coverage",
-          {
-            "Container": "cagents::chat::FileChangesCoverage"
-          }
-        ]
-      ]
-    },
-    "cagents::chat::FilePatchCursor": {
-      "Struct": [
-        [
-          "ordinal",
-          "I64"
-        ],
-        [
-          "file_index",
-          "U64"
-        ],
-        [
-          "offset",
-          "U64"
         ]
       ]
     },
@@ -7013,7 +6765,7 @@
               [
                 "action",
                 {
-                  "Container": "cagents::chat::CommandAction"
+                  "Container": "cagents::chat::file_change::CommandAction"
                 }
               ],
               [
@@ -7074,7 +6826,7 @@
                 "results",
                 {
                   "Seq": {
-                    "Container": "cagents::chat::SearchResult"
+                    "Container": "cagents::chat::file_change::SearchResult"
                   }
                 }
               ]
@@ -7160,18 +6912,6 @@
         ]
       ]
     },
-    "cagents::chat::LineOrigin": {
-      "Enum": [
-        [
-          "File",
-          "Unit"
-        ],
-        [
-          "Excerpt",
-          "Unit"
-        ]
-      ]
-    },
     "cagents::chat::Model": {
       "Struct": [
         [
@@ -7216,20 +6956,6 @@
                 "U32"
               ]
             ]
-          }
-        ]
-      ]
-    },
-    "cagents::chat::OwnedCodexListener": {
-      "Struct": [
-        [
-          "socket",
-          "Str"
-        ],
-        [
-          "allocator",
-          {
-            "Container": "cagents::model::HostSessionProof"
           }
         ]
       ]
@@ -7604,22 +7330,6 @@
         ]
       ]
     },
-    "cagents::chat::SearchResult": {
-      "Struct": [
-        [
-          "title",
-          "Str"
-        ],
-        [
-          "url",
-          "Str"
-        ],
-        [
-          "snippet",
-          "Str"
-        ]
-      ]
-    },
     "cagents::chat::SendNow": {
       "Enum": [
         [
@@ -7672,7 +7382,7 @@
           "owned_codex_listener",
           {
             "Option": {
-              "Container": "cagents::chat::OwnedCodexListener"
+              "Container": "cagents::chat::continuity::OwnedCodexListener"
             }
           }
         ],
@@ -8054,7 +7764,7 @@
         [
           "file_changes",
           {
-            "Container": "cagents::chat::FileChangesSummary"
+            "Container": "cagents::chat::file_change::FileChangesSummary"
           }
         ],
         [
@@ -8322,6 +8032,67 @@
         ]
       ]
     },
+    "cagents::chat::continuity::OwnedCodexListener": {
+      "Struct": [
+        [
+          "socket",
+          "Str"
+        ],
+        [
+          "allocator",
+          {
+            "Container": "cagents::model::HostSessionProof"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::ChangeKind": {
+      "Enum": [
+        [
+          "Added",
+          "Unit"
+        ],
+        [
+          "Deleted",
+          "Unit"
+        ],
+        [
+          "Updated",
+          "Unit"
+        ],
+        [
+          "Renamed",
+          {
+            "Struct": [
+              [
+                "from",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::CommandAction": {
+      "Enum": [
+        [
+          "Run",
+          "Unit"
+        ],
+        [
+          "Read",
+          "Unit"
+        ],
+        [
+          "Search",
+          "Unit"
+        ],
+        [
+          "List",
+          "Unit"
+        ]
+      ]
+    },
     "cagents::chat::file_change::FileChange": {
       "Struct": [
         [
@@ -8331,7 +8102,7 @@
         [
           "kind",
           {
-            "Container": "cagents::chat::ChangeKind"
+            "Container": "cagents::chat::file_change::ChangeKind"
           }
         ],
         [
@@ -8341,7 +8112,61 @@
         [
           "lines",
           {
-            "Container": "cagents::chat::LineOrigin"
+            "Container": "cagents::chat::file_change::LineOrigin"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangeKey": {
+      "Struct": [
+        [
+          "source",
+          {
+            "Container": "cagents::chat::file_change::FileChangeSource"
+          }
+        ],
+        [
+          "path",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangePage": {
+      "Struct": [
+        [
+          "request_id",
+          "U64"
+        ],
+        [
+          "key",
+          {
+            "Container": "cagents::chat::file_change::FileChangeKey"
+          }
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "patches",
+          {
+            "Seq": {
+              "Container": "cagents::chat::file_change::FileChangePatch"
+            }
+          }
+        ],
+        [
+          "next",
+          {
+            "Option": {
+              "Container": "cagents::chat::file_change::FilePatchCursor"
+            }
+          }
+        ],
+        [
+          "error",
+          {
+            "Option": "Str"
           }
         ]
       ]
@@ -8359,7 +8184,7 @@
         [
           "kind",
           {
-            "Container": "cagents::chat::ChangeKind"
+            "Container": "cagents::chat::file_change::ChangeKind"
           }
         ],
         [
@@ -8387,8 +8212,187 @@
         [
           "lines",
           {
-            "Container": "cagents::chat::LineOrigin"
+            "Container": "cagents::chat::file_change::LineOrigin"
           }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangeSource": {
+      "Enum": [
+        [
+          "Conversation",
+          "Unit"
+        ],
+        [
+          "Subagent",
+          {
+            "Struct": [
+              [
+                "id",
+                "Str"
+              ]
+            ]
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangeSummary": {
+      "Struct": [
+        [
+          "ownership_unverified",
+          "Bool"
+        ],
+        [
+          "resolved_path",
+          {
+            "Option": "Str"
+          }
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "key",
+          {
+            "Container": "cagents::chat::file_change::FileChangeKey"
+          }
+        ],
+        [
+          "kind",
+          {
+            "Container": "cagents::chat::file_change::ChangeKind"
+          }
+        ],
+        [
+          "succeeded",
+          "U64"
+        ],
+        [
+          "pending",
+          "U64"
+        ],
+        [
+          "failed",
+          "U64"
+        ],
+        [
+          "additions",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "deletions",
+          {
+            "Option": "U64"
+          }
+        ],
+        [
+          "imported",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangesCoverage": {
+      "Struct": [
+        [
+          "has_unloaded_history",
+          "Bool"
+        ],
+        [
+          "has_imported_history",
+          "Bool"
+        ],
+        [
+          "has_incomplete_delegated_history",
+          "Bool"
+        ],
+        [
+          "has_uncached_changes",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FileChangesSummary": {
+      "Struct": [
+        [
+          "request_id",
+          "U64"
+        ],
+        [
+          "revision",
+          "U64"
+        ],
+        [
+          "files",
+          {
+            "Seq": {
+              "Container": "cagents::chat::file_change::FileChangeSummary"
+            }
+          }
+        ],
+        [
+          "total_files",
+          "U64"
+        ],
+        [
+          "applied_files",
+          "U64"
+        ],
+        [
+          "has_more",
+          "Bool"
+        ],
+        [
+          "coverage",
+          {
+            "Container": "cagents::chat::file_change::FileChangesCoverage"
+          }
+        ]
+      ]
+    },
+    "cagents::chat::file_change::FilePatchCursor": {
+      "Struct": [
+        [
+          "ordinal",
+          "I64"
+        ],
+        [
+          "file_index",
+          "U64"
+        ],
+        [
+          "offset",
+          "U64"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::LineOrigin": {
+      "Enum": [
+        [
+          "File",
+          "Unit"
+        ],
+        [
+          "Excerpt",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::chat::file_change::SearchResult": {
+      "Struct": [
+        [
+          "title",
+          "Str"
+        ],
+        [
+          "url",
+          "Str"
+        ],
+        [
+          "snippet",
+          "Str"
         ]
       ]
     },
@@ -11992,7 +11996,7 @@
           "owned_codex_listener",
           {
             "Option": {
-              "Container": "cagents::chat::OwnedCodexListener"
+              "Container": "cagents::chat::continuity::OwnedCodexListener"
             }
           }
         ],
@@ -15473,7 +15477,7 @@
               [
                 "summary",
                 {
-                  "Container": "cagents::chat::FileChangesSummary"
+                  "Container": "cagents::chat::file_change::FileChangesSummary"
                 }
               ]
             ]
@@ -15490,7 +15494,7 @@
               [
                 "page",
                 {
-                  "Container": "cagents::chat::FileChangePage"
+                  "Container": "cagents::chat::file_change::FileChangePage"
                 }
               ]
             ]

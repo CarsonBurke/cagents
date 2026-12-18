@@ -231,8 +231,15 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
         + 365 * 24 * 3600;
 
     let host = Host::start(&profile);
+    // Hosts without a desktop keyring also emit a one-time CookiesWithoutKeyring
+    // notice on the profile's first launch; either way OfferImport is sent once.
+    let startup: Vec<_> = host
+        .until_pong()
+        .into_iter()
+        .filter(|event| !matches!(event, Event::CookiesWithoutKeyring))
+        .collect();
     assert_eq!(
-        host.until_pong(),
+        startup,
         [Event::OfferImport {
             reason: ImportOffer::New
         }]

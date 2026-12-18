@@ -1029,7 +1029,10 @@ impl Cagents {
                 return Task::none();
             }
         };
-        let scope = self.new_pane_view(&working_directory);
+        let scope = self.new_pane_view_with_redirect(
+            &working_directory,
+            !ephemeral && self.shared_views.creating_default.is_none(),
+        );
         Task::batch([
             scope,
             self.insert_chat_card_with_lifetime(session, None, ephemeral, None, None),
