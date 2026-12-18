@@ -31,6 +31,9 @@ static EVENT_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug)]
 pub(crate) enum Command {
     Import(super::ImportRequest),
+    /// Wakes the browser client so it notices that an active import's cancel
+    /// flag has been set without polling (#8095).
+    CancelImport,
     /// The person was offered the import the engine asked for.
     ImportOffered,
     Navigate(Url),
@@ -671,6 +674,11 @@ impl BrowserHandle {
 
     pub fn import_cookies(&self, request: super::ImportRequest) -> Result<(), BrowserError> {
         self.mailbox.send(Command::Import(request))
+    }
+
+    /// Wakes the browser client thread to observe import cancellation (#8095).
+    pub fn cancel_import(&self) -> Result<(), BrowserError> {
+        self.mailbox.send(Command::CancelImport)
     }
 
     /// Says the person was offered the import [`BrowserEvent::OfferImport`]

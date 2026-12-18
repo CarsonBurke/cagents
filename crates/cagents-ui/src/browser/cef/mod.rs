@@ -56,9 +56,6 @@ use super::{
 /// What a pane reports when the host process ends under it.
 const HOST_GONE: &str = "The browser host stopped unexpectedly";
 
-/// How often a running import's cancel flag is checked.
-const CANCEL_POLL: Duration = Duration::from_millis(100);
-
 /// How long a cancelled import waits for the host to say what it set.
 const CANCEL_DEADLINE: Duration = Duration::from_secs(5);
 
@@ -93,11 +90,11 @@ impl Import {
     }
 
     /// How long the client may sleep before [`Import::watch`] has work.
-    fn wake_within(&self, now: Instant) -> Duration {
-        match self.cancelled {
-            None => CANCEL_POLL,
-            Some(asked) => (asked + CANCEL_DEADLINE).saturating_duration_since(now),
-        }
+    /// Returns `None` while the import has not been cancelled so the client
+    /// sleeps until woken by [`Command::CancelImport`] or host activity (#8095).
+    fn wake_within(&self, now: Instant) -> Option<Duration> {
+        self.cancelled
+            .map(|asked| (asked + CANCEL_DEADLINE).saturating_duration_since(now))
     }
 }
 
@@ -924,6 +921,7 @@ impl Client {
             Command::Hibernate => self.hibernate(index),
             Command::Restore => self.restore(index),
             Command::Import(request) => self.import(index, request),
+            Command::CancelImport => self.watch_import(),
             Command::ImportOffered => {
                 if let Some(host) = &mut self.host {
                     host.send(Request::ImportOffered);
@@ -2112,16 +2110,19 @@ impl Client {
             fds.len() - 1
         });
         // SAFETY: polling descriptors this thread holds open throughout.
-        // A running import is checked for cancelling now and then.
-        let timeout = self.import.as_ref().map_or(-1, |import| {
-            // Rounded up, so it never wakes just short of the deadline.
-            import
-                .wake_within(Instant::now())
-                .as_micros()
-                .div_ceil(1000)
-                .try_into()
-                .unwrap_or(libc::c_int::MAX)
-        });
+        // Sleep indefinitely unless a cancelled import is waiting on its
+        // confirmation deadline; cancelling wakes the client via `self.wake` (#8095).
+        let timeout = self
+            .import
+            .as_ref()
+            .and_then(|import| import.wake_within(Instant::now()))
+            .map_or(-1, |wait| {
+                // Rounded up, so it never wakes just short of the deadline.
+                wait.as_micros()
+                    .div_ceil(1000)
+                    .try_into()
+                    .unwrap_or(libc::c_int::MAX)
+            });
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if let (Some(read), Some(slot)) = (read, compositor) {
             // Reading promptly matters: the UI thread's own read of the
@@ -2403,7 +2404,7 @@ mod tests {
         let (mut import, answer) = pending_import();
         let start = Instant::now();
         assert!(matches!(import.watch(start), (None, false)));
-        assert_eq!(import.wake_within(start), CANCEL_POLL);
+        assert_eq!(import.wake_within(start), None);
         import.cancel.store(true, Ordering::Relaxed);
         assert!(matches!(
             import.watch(start),
@@ -2412,7 +2413,7 @@ mod tests {
         // Asked once, then waited for.
         let later = start + CANCEL_DEADLINE / 2;
         assert!(matches!(import.watch(later), (None, false)));
-        assert_eq!(import.wake_within(later), CANCEL_DEADLINE / 2);
+        assert_eq!(import.wake_within(later), Some(CANCEL_DEADLINE / 2));
         assert!(answer.try_recv().is_err());
         assert!(matches!(
             import.watch(start + CANCEL_DEADLINE),
