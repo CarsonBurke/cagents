@@ -11,12 +11,78 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::{agent::ActivityState, model::TerminalId};
+use crate::{
+    agent::{ActivityState, Provider},
+    model::TerminalId,
+};
 
 use super::{
     Lineage,
-    directory::{Member, Owner, Relation, Sessions},
+    directory::{Member, Members, Owner, Relation, Sessions},
 };
+
+/// Filter predicate for narrowing session listings, lineage trees, and rollups.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionFilter {
+    pub provider: Option<Provider>,
+    pub attention: bool,
+}
+
+/// Whether `member` is a live session currently needing attention: rate-limited,
+/// failed, waiting on user approval/question, or running a delegated agent that
+/// is waiting or failed. Exited sessions need no attention.
+pub fn member_needs_attention(member: &Member) -> bool {
+    !member.exited
+        && (member.limit.is_some()
+            || member.failure.is_some()
+            || member.session.state.waits_on_user()
+            || member
+                .session
+                .delegation
+                .as_ref()
+                .is_some_and(|delegation| {
+                    matches!(
+                        delegation.run_state,
+                        Some(super::State::Waiting | super::State::Failed)
+                    )
+                }))
+}
+
+impl SessionFilter {
+    pub fn is_active(&self) -> bool {
+        self.provider.is_some() || self.attention
+    }
+
+    pub fn matches(&self, member: &Member) -> bool {
+        if let Some(provider) = self.provider
+            && member.session.provider != Some(provider)
+        {
+            return false;
+        }
+        if self.attention && !member_needs_attention(member) {
+            return false;
+        }
+        true
+    }
+
+    pub fn filter_sessions(&self, mut directory: Sessions) -> Sessions {
+        if !self.is_active() {
+            return directory;
+        }
+        directory.caller = directory.caller.filter(|member| self.matches(member));
+        directory.sessions.retain(|member| self.matches(member));
+        directory
+    }
+
+    pub fn filter_members(&self, mut members: Members) -> Members {
+        if !self.is_active() {
+            return members;
+        }
+        members.caller = members.caller.filter(|member| self.matches(member));
+        members.sessions.retain(|member| self.matches(member));
+        members
+    }
+}
 
 /// One session in a parent → child orchestration tree.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -718,5 +784,99 @@ mod tests {
         assert_eq!(report.channels[0].rollup.total_sessions, 2);
         assert_eq!(report.channels[0].rollup.pending_requests, 1);
         assert_eq!(report.channels[0].rollup.rate_limited_sessions, 1);
+    }
+
+    #[test]
+    fn session_filter_narrows_by_provider_and_attention_state() {
+        let working_claude = member(
+            "working-claude",
+            Provider::Claude,
+            ActivityState::Working,
+            Lineage(TerminalId::new()),
+            None,
+            Some("/repos/cagents"),
+            Some("/repos/cagents"),
+            None,
+        );
+        let waiting_claude = member(
+            "waiting-claude",
+            Provider::Claude,
+            ActivityState::Approval,
+            Lineage(TerminalId::new()),
+            None,
+            Some("/repos/cagents"),
+            Some("/repos/cagents"),
+            None,
+        );
+        let mut exited_waiting_claude = member(
+            "exited-claude",
+            Provider::Claude,
+            ActivityState::Approval,
+            Lineage(TerminalId::new()),
+            None,
+            Some("/repos/cagents"),
+            Some("/repos/cagents"),
+            None,
+        );
+        exited_waiting_claude.exited = true;
+
+        let mut limited_codex = member(
+            "limited-codex",
+            Provider::Codex,
+            ActivityState::Idle,
+            Lineage(TerminalId::new()),
+            None,
+            Some("/repos/cagents"),
+            Some("/repos/cagents"),
+            None,
+        );
+        limited_codex.limit = Some(crate::agent_execution::directory::UsageLimit {
+            summary: "5h window reached".into(),
+            reset: None,
+            resets_at: None,
+        });
+
+        let directory = Sessions {
+            caller: Some(working_claude),
+            scope: Scope::All,
+            sessions: vec![waiting_claude, exited_waiting_claude, limited_codex],
+        };
+
+        let attention = SessionFilter {
+            provider: None,
+            attention: true,
+        }
+        .filter_sessions(directory.clone());
+        assert!(attention.caller.is_none());
+        let titles: Vec<_> = attention
+            .sessions
+            .iter()
+            .filter_map(|m| m.session.title.as_deref())
+            .collect();
+        assert_eq!(titles, vec!["waiting-claude", "limited-codex"]);
+
+        let claude_attention = SessionFilter {
+            provider: Some(Provider::Claude),
+            attention: true,
+        }
+        .filter_sessions(directory.clone());
+        let titles: Vec<_> = claude_attention
+            .sessions
+            .iter()
+            .filter_map(|m| m.session.title.as_deref())
+            .collect();
+        assert_eq!(titles, vec!["waiting-claude"]);
+
+        let codex_only = SessionFilter {
+            provider: Some(Provider::Codex),
+            attention: false,
+        }
+        .filter_sessions(directory);
+        let titles: Vec<_> = codex_only
+            .sessions
+            .iter()
+            .filter_map(|m| m.session.title.as_deref())
+            .collect();
+        assert_eq!(titles, vec!["limited-codex"]);
     }
 }

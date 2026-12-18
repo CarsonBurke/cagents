@@ -25,6 +25,13 @@ pub struct SessionsArgs {
     /// Show per-project and per-worktree session and context usage rollups.
     #[arg(long, conflicts_with_all = ["tree", "fields", "limit"])]
     pub rollup: bool,
+    /// Show only sessions for this provider (e.g., claude, codex, agy, muse, omp).
+    #[arg(long, value_parser = super::agents::parse_provider)]
+    pub provider: Option<crate::agent::Provider>,
+    /// Show only live sessions that need attention (pending approval or question,
+    /// failed, rate-limited, or running an agent that is waiting or failed).
+    #[arg(long)]
+    pub attention: bool,
     #[command(flatten)]
     pub fields: FieldsArgs,
 }
