@@ -593,6 +593,11 @@ pub enum Message {
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
     PullRequestDraftChanged(bool),
     PullRequestRetryConfirmed(bool),
+    PullRequestDictate,
+    PullRequestDictationStop,
+    PullRequestDictationDiscard,
+    PullRequestDictationDownload,
+    PullRequestDictationDismiss,
     SubmitPullRequest,
     PullRequestCreated {
         dialog: Box<PullRequestDialog>,
