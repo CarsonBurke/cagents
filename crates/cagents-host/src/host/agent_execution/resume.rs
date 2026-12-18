@@ -1768,13 +1768,7 @@ pub(in crate::host) fn resume_after_boot(host: std::sync::Weak<crate::host::stat
 pub(super) fn resume_once_per_boot(
     host: &std::sync::Weak<crate::host::state::HostLock>,
 ) -> AfterBoot {
-    let Some(boot) = host.upgrade().map(|host| {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .proof()
-            .boot_id
-            .clone()
-    }) else {
+    let Some(boot) = host.upgrade().map(|host| host.proof().boot_id.clone()) else {
         return AfterBoot::Ran(Pass {
             interrupted: true,
             ..Pass::default()

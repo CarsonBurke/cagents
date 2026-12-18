@@ -859,12 +859,7 @@ impl Publication {
         }
         self.sent = Some(comparable);
         self.revision += 1;
-        let proof = Arc::new(
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .proof()
-                .clone(),
-        );
+        let proof = host.proof_arc();
         let revision = self.revision;
         self.watchers.retain(|client, delivery| {
             if Some(*client) == except {
