@@ -2,7 +2,8 @@
 //! (parent → child lineages, pending approvals, rate limits, and prompt-cache
 //! warmth) alongside per-project, per-worktree, and per-channel context
 //! rollups derived from the daemon's session directory.
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 
 use cosmic::{
     Element, Theme,
@@ -20,8 +21,9 @@ use crate::{
             TopologyNode, WorktreeRollup, build_rollup_at, build_topology, member_needs_attention,
         },
     },
+    chat::pricing::CostEstimate,
     design::{self, Tone, space},
-    model::TerminalId,
+    model::{ChannelId, TerminalId},
     sidebar::AttentionState,
     ui_controls::{
         Icon, badge, control_style, icon_button, placeholder,
@@ -47,8 +49,89 @@ const FILTER: SearchIds = SearchIds {
 /// Horizontal indentation per lineage depth level in the topology tree.
 const DEPTH_INDENT: f32 = 22.0;
 
+/// Live token and spend figures observed by the window for one chat session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cost_microusd: Option<u64>,
+    pub cost_estimate: Option<CostEstimate>,
+}
+
+/// Rolled-up token and spend totals across a set of sessions (fleet, project,
+/// worktree, or channel), keeping provider-reported billing separate from
+/// API-equivalent estimates.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CostRollup {
+    pub reported_microusd: u64,
+    pub reported_sessions: usize,
+    pub estimated_microusd: u64,
+    pub estimated_sessions: usize,
+    pub estimated_partial: bool,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl CostRollup {
+    pub fn observe(&mut self, usage: &SessionUsage) {
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        if let Some(reported) = usage.cost_microusd {
+            self.reported_microusd = self.reported_microusd.saturating_add(reported);
+            self.reported_sessions += 1;
+        } else if let Some(estimate) = usage.cost_estimate {
+            self.estimated_microusd = self.estimated_microusd.saturating_add(estimate.microusd);
+            self.estimated_sessions += 1;
+            self.estimated_partial |= estimate.partial;
+        }
+    }
+
+    pub fn format_cost(&self) -> Option<String> {
+        let reported = (self.reported_sessions > 0).then(|| format_dollars(self.reported_microusd));
+        let estimated = (self.estimated_sessions > 0).then(|| {
+            format!(
+                "{} est.{}",
+                format_dollars(self.estimated_microusd),
+                if self.estimated_partial {
+                    " · observed"
+                } else {
+                    ""
+                }
+            )
+        });
+        match (reported, estimated) {
+            (Some(rep), Some(est)) => Some(format!("{rep} + {est}")),
+            (Some(rep), None) => Some(rep),
+            (None, Some(est)) => Some(est),
+            (None, None) => None,
+        }
+    }
+
+    pub fn format_io_tokens(&self) -> Option<String> {
+        if self.input_tokens == 0 && self.output_tokens == 0 {
+            return None;
+        }
+        Some(format!(
+            "{} in / {} out",
+            format_compact_count(self.input_tokens),
+            format_compact_count(self.output_tokens)
+        ))
+    }
+}
+
+/// Formats micro-USD concisely (`<$0.01`, `$0.18`, `$12.40`).
+pub fn format_dollars(microusd: u64) -> String {
+    if microusd > 0 && microusd < 10_000 {
+        "<$0.01".to_owned()
+    } else {
+        format!("${:.2}", microusd as f64 / 1_000_000.0)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
+    /// Open the Work pane on the Agents topology & rollups view.
+    Open,
     /// A daemon session-directory read completed for the given request ticket.
     Loaded {
         ticket: u64,
@@ -74,6 +157,7 @@ pub enum Action {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    Open,
     Focus(widget::Id),
     Layout(Layout),
     Fetch(u64),
@@ -83,6 +167,7 @@ pub enum Effect {
 #[derive(Debug, Default)]
 pub struct State {
     directory: Option<Sessions>,
+    session_usage: HashMap<TerminalId, SessionUsage>,
     now_ms: u64,
     loading: bool,
     error: Option<String>,
@@ -105,6 +190,11 @@ impl State {
 
     pub fn fold_filter(&mut self) {
         self.filter.fold();
+    }
+
+    /// Updates live token and spend figures observed for open chat panes.
+    pub fn set_session_usage(&mut self, usage: HashMap<TerminalId, SessionUsage>) {
+        self.session_usage = usage;
     }
 
     /// Starts a refresh if none is already in flight, returning its ticket.
@@ -152,6 +242,7 @@ impl State {
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
         match action {
+            Action::Open => Some(Effect::Open),
             Action::Loaded { ticket, result } => {
                 if self.in_flight != Some(ticket) {
                     return None;
@@ -457,13 +548,19 @@ impl State {
         }
 
         let rollup = build_rollup_at(&filtered, self.now_ms);
+        let costs = CostBreakdown::from_sessions(&filtered, &self.session_usage);
         let mut sections: Vec<Element<'a, Action>> = Vec::new();
 
         if let Some(error) = &self.error {
             sections.push(self.error_banner(error, modal_open));
         }
 
-        sections.push(self.summary_strip(&topology, &rollup.totals, rollup.channels.len()));
+        sections.push(self.summary_strip(
+            &topology,
+            &rollup.totals,
+            &costs.fleet,
+            rollup.channels.len(),
+        ));
 
         if !topology.approvals.is_empty() {
             sections.push(self.approvals_section(&topology.approvals, modal_open));
@@ -472,11 +569,11 @@ impl State {
         sections.push(self.lineage_section(&topology, modal_open));
 
         if !rollup.projects.is_empty() {
-            sections.push(self.rollups_section(&rollup.projects));
+            sections.push(self.rollups_section(&rollup.projects, &costs));
         }
 
         if !rollup.channels.is_empty() {
-            sections.push(self.channels_section(&rollup.channels));
+            sections.push(self.channels_section(&rollup.channels, &costs));
         }
 
         crate::interaction::overflow_fade_y(
@@ -527,6 +624,7 @@ impl State {
         &self,
         topology: &Topology,
         totals: &ScopeRollup,
+        fleet_cost: &CostRollup,
         channel_count: usize,
     ) -> Element<'a, Action> {
         let mut chips: Vec<Element<'a, Action>> = Vec::new();
@@ -634,6 +732,23 @@ impl State {
                 ),
                 Tone::Themed(design::warning_color),
             ));
+        }
+
+        if let Some(io_tokens) = fleet_cost.format_io_tokens() {
+            chips.push(
+                design::caption(io_tokens)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
+        }
+
+        if let Some(spend) = fleet_cost.format_cost() {
+            chips.push(
+                design::caption(spend)
+                    .wrapping(iced::widget::text::Wrapping::None)
+                    .into(),
+            );
         }
 
         if channel_count > 0 {
@@ -958,6 +1073,7 @@ impl State {
         row_items.push(glyph);
         row_items.push(text_col.into());
 
+        let mut right_parts = Vec::new();
         if let Some(context) = &member.context {
             let label = match context.used_fraction() {
                 Some(fraction) => format!(
@@ -967,8 +1083,18 @@ impl State {
                 ),
                 None => format_tokens(context.tokens),
             };
+            right_parts.push(label);
+        }
+        if let Some(usage) = self.session_usage.get(&member.session.id) {
+            let mut single = CostRollup::default();
+            single.observe(usage);
+            if let Some(cost) = single.format_cost() {
+                right_parts.push(cost);
+            }
+        }
+        if !right_parts.is_empty() {
             row_items.push(
-                design::caption(label)
+                design::caption(right_parts.join(" · "))
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
@@ -989,12 +1115,16 @@ impl State {
         .into()
     }
 
-    fn rollups_section<'a>(&self, projects: &[ProjectRollup]) -> Element<'a, Action> {
+    fn rollups_section<'a>(
+        &self,
+        projects: &[ProjectRollup],
+        costs: &CostBreakdown,
+    ) -> Element<'a, Action> {
         let mut items: Vec<Element<'a, Action>> =
             vec![design::section_heading("Rollups by project").into()];
 
         for project in projects {
-            items.push(self.project_rollup_card(project));
+            items.push(self.project_rollup_card(project, costs));
         }
 
         widget::column::with_children(items)
@@ -1003,7 +1133,12 @@ impl State {
             .into()
     }
 
-    fn project_rollup_card<'a>(&self, project: &ProjectRollup) -> Element<'a, Action> {
+    fn project_rollup_card<'a>(
+        &self,
+        project: &ProjectRollup,
+        costs: &CostBreakdown,
+    ) -> Element<'a, Action> {
+        let project_cost = costs.projects.get(&project.project);
         let mut lines: Vec<Element<'a, Action>> = vec![
             widget::row::with_children(vec![
                 widget::icon(Icon::Folder.handle())
@@ -1013,7 +1148,7 @@ impl State {
                     .wrapping(iced::widget::text::Wrapping::None)
                     .width(Length::Fill)
                     .into(),
-                design::caption(format_scope_summary(&project.rollup))
+                design::caption(format_scope_summary(&project.rollup, project_cost))
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
@@ -1024,7 +1159,10 @@ impl State {
         ];
 
         for worktree in &project.worktrees {
-            lines.push(self.worktree_rollup_row(worktree));
+            let wt_cost = costs
+                .worktrees
+                .get(&(project.project.clone(), worktree.path.clone()));
+            lines.push(self.worktree_rollup_row(worktree, wt_cost));
         }
 
         widget::container(
@@ -1038,7 +1176,11 @@ impl State {
         .into()
     }
 
-    fn worktree_rollup_row<'a>(&self, worktree: &WorktreeRollup) -> Element<'a, Action> {
+    fn worktree_rollup_row<'a>(
+        &self,
+        worktree: &WorktreeRollup,
+        cost: Option<&CostRollup>,
+    ) -> Element<'a, Action> {
         let label = worktree
             .path
             .file_name()
@@ -1056,7 +1198,7 @@ impl State {
                     .wrapping(iced::widget::text::Wrapping::None)
                     .width(Length::Fill)
                     .into(),
-                design::caption(format_scope_summary(&worktree.rollup))
+                design::caption(format_scope_summary(&worktree.rollup, cost))
                     .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(iced::widget::text::Wrapping::None)
                     .into(),
@@ -1069,7 +1211,11 @@ impl State {
         .into()
     }
 
-    fn channels_section<'a>(&self, channels: &[ChannelRollup]) -> Element<'a, Action> {
+    fn channels_section<'a>(
+        &self,
+        channels: &[ChannelRollup],
+        costs: &CostBreakdown,
+    ) -> Element<'a, Action> {
         let mut rows: Vec<Element<'a, Action>> = vec![design::section_heading("Channels").into()];
 
         for channel in channels {
@@ -1080,6 +1226,7 @@ impl State {
                 .and_then(repository_display_name)
                 .map(|name| format!("{name} · {short}"))
                 .unwrap_or(short);
+            let channel_cost = costs.channels.get(&channel.channel);
 
             rows.push(
                 widget::container(
@@ -1091,7 +1238,7 @@ impl State {
                             .wrapping(iced::widget::text::Wrapping::None)
                             .width(Length::Fill)
                             .into(),
-                        design::caption(format_scope_summary(&channel.rollup))
+                        design::caption(format_scope_summary(&channel.rollup, channel_cost))
                             .class(cosmic::theme::Text::Custom(design::muted_text))
                             .wrapping(iced::widget::text::Wrapping::None)
                             .into(),
@@ -1110,6 +1257,55 @@ impl State {
             .spacing(space::XS)
             .width(Length::Fill)
             .into()
+    }
+}
+
+#[derive(Default)]
+struct CostBreakdown {
+    fleet: CostRollup,
+    projects: BTreeMap<Option<PathBuf>, CostRollup>,
+    worktrees: BTreeMap<(Option<PathBuf>, PathBuf), CostRollup>,
+    channels: BTreeMap<ChannelId, CostRollup>,
+}
+
+impl CostBreakdown {
+    fn from_sessions(sessions: &Sessions, usage_map: &HashMap<TerminalId, SessionUsage>) -> Self {
+        let mut breakdown = Self::default();
+        let mut seen = BTreeSet::new();
+        for member in sessions.caller.iter().chain(&sessions.sessions) {
+            if !seen.insert(member.session.id) {
+                continue;
+            }
+            let Some(usage) = usage_map.get(&member.session.id) else {
+                continue;
+            };
+            breakdown.fleet.observe(usage);
+            breakdown
+                .projects
+                .entry(member.session.project.clone())
+                .or_default()
+                .observe(usage);
+            if let Some(worktree) = member
+                .session
+                .worktree
+                .clone()
+                .or_else(|| member.session.directory.clone())
+            {
+                breakdown
+                    .worktrees
+                    .entry((member.session.project.clone(), worktree))
+                    .or_default()
+                    .observe(usage);
+            }
+            if let Some(channel) = member.session.channel {
+                breakdown
+                    .channels
+                    .entry(channel)
+                    .or_default()
+                    .observe(usage);
+            }
+        }
+        breakdown
     }
 }
 
@@ -1215,18 +1411,22 @@ fn truncate_label(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// Formats a token count concisely (`950`, `42.5k`, `1.2M`).
-pub fn format_tokens(tokens: u64) -> String {
+fn format_compact_count(tokens: u64) -> String {
     if tokens >= 1_000_000 {
-        format!("{:.1}M tok", tokens as f64 / 1_000_000.0)
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
     } else if tokens >= 1_000 {
-        format!("{:.1}k tok", tokens as f64 / 1_000.0)
+        format!("{:.1}k", tokens as f64 / 1_000.0)
     } else {
-        format!("{tokens} tok")
+        tokens.to_string()
     }
 }
 
-fn format_scope_summary(rollup: &ScopeRollup) -> String {
+/// Formats a token count concisely (`950 tok`, `42.5k tok`, `1.2M tok`).
+pub fn format_tokens(tokens: u64) -> String {
+    format!("{} tok", format_compact_count(tokens))
+}
+
+fn format_scope_summary(rollup: &ScopeRollup, cost: Option<&CostRollup>) -> String {
     let mut parts = Vec::new();
     if rollup.active_sessions > 0 {
         parts.push(format!("{} active", rollup.active_sessions));
@@ -1257,6 +1457,9 @@ fn format_scope_summary(rollup: &ScopeRollup) -> String {
     }
     if rollup.cold_cache_sessions > 0 {
         parts.push(format!("{} cold", rollup.cold_cache_sessions));
+    }
+    if let Some(spend) = cost.and_then(CostRollup::format_cost) {
+        parts.push(spend);
     }
     parts.join(" · ")
 }
@@ -1429,6 +1632,126 @@ mod tests {
         assert_eq!(
             repository_display_name(std::path::Path::new("/home/user/demo")),
             Some("demo")
+        );
+    }
+
+    #[test]
+    fn cost_rollup_keeps_reported_and_estimated_separate() {
+        let mut reported = CostRollup::default();
+        reported.observe(&SessionUsage {
+            input_tokens: 12_400,
+            output_tokens: 3_100,
+            cost_microusd: Some(180_000),
+            cost_estimate: None,
+        });
+        assert_eq!(reported.format_cost().as_deref(), Some("$0.18"));
+        assert_eq!(
+            reported.format_io_tokens().as_deref(),
+            Some("12.4k in / 3.1k out")
+        );
+
+        let mut estimated = CostRollup::default();
+        estimated.observe(&SessionUsage {
+            input_tokens: 5_000,
+            output_tokens: 800,
+            cost_microusd: None,
+            cost_estimate: Some(CostEstimate {
+                microusd: 450_000,
+                partial: true,
+            }),
+        });
+        assert_eq!(
+            estimated.format_cost().as_deref(),
+            Some("$0.45 est. · observed")
+        );
+
+        let mut mixed = reported;
+        mixed.observe(&SessionUsage {
+            input_tokens: 2_000,
+            output_tokens: 400,
+            cost_microusd: None,
+            cost_estimate: Some(CostEstimate {
+                microusd: 5_000,
+                partial: false,
+            }),
+        });
+        assert_eq!(mixed.format_cost().as_deref(), Some("$0.18 + <$0.01 est."));
+    }
+
+    #[test]
+    fn cost_breakdown_aggregates_by_project_worktree_and_channel() {
+        let channel_a = ChannelId::new();
+        let mut first = sample_member("Lead", Provider::Claude, ActivityState::Working, None);
+        first.session.channel = Some(channel_a);
+        let mut second = sample_member(
+            "Worker",
+            Provider::Codex,
+            ActivityState::Idle,
+            Some(first.session.lineage),
+        );
+        second.session.worktree = Some(PathBuf::from("/repo/wt-2"));
+        second.session.channel = Some(channel_a);
+
+        let mut usage = HashMap::new();
+        usage.insert(
+            first.session.id,
+            SessionUsage {
+                input_tokens: 10_000,
+                output_tokens: 2_000,
+                cost_microusd: Some(250_000),
+                cost_estimate: None,
+            },
+        );
+        usage.insert(
+            second.session.id,
+            SessionUsage {
+                input_tokens: 4_000,
+                output_tokens: 1_000,
+                cost_microusd: None,
+                cost_estimate: Some(CostEstimate {
+                    microusd: 120_000,
+                    partial: false,
+                }),
+            },
+        );
+
+        let sessions = Sessions {
+            scope: Scope::All,
+            caller: None,
+            sessions: vec![first, second],
+        };
+        let breakdown = CostBreakdown::from_sessions(&sessions, &usage);
+        assert_eq!(
+            breakdown.fleet.format_cost().as_deref(),
+            Some("$0.25 + $0.12 est.")
+        );
+        assert_eq!(
+            breakdown.fleet.format_io_tokens().as_deref(),
+            Some("14.0k in / 3.0k out")
+        );
+        assert_eq!(
+            breakdown
+                .projects
+                .get(&Some(PathBuf::from("/repo")))
+                .and_then(CostRollup::format_cost)
+                .as_deref(),
+            Some("$0.25 + $0.12 est.")
+        );
+        assert_eq!(
+            breakdown
+                .worktrees
+                .get(&(Some(PathBuf::from("/repo")), PathBuf::from("/repo/wt-2")))
+                .and_then(CostRollup::format_cost)
+                .as_deref(),
+            Some("$0.12 est.")
+        );
+        assert_eq!(
+            breakdown
+                .channels
+                .get(&channel_a)
+                .and_then(CostRollup::format_cost)
+                .as_deref(),
+            Some("$0.25 + $0.12 est.")
         );
     }
 }

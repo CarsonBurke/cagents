@@ -252,6 +252,7 @@ enum EntryIdentity {
     Workspace(Activation),
     ResumeConversation,
     Workboard,
+    Agents,
     MovePane(CardId, crate::model::ChannelId),
     SlotPane(slots::Pick, CardId),
     Diagnostic(CardId, bool),
@@ -276,6 +277,7 @@ impl EntryIdentity {
             }
             Message::ResumeConversation(resume_ui::Action::Open) => Self::ResumeConversation,
             Message::Sidebar(SidebarAction::OpenWork) => Self::Workboard,
+            Message::AgentsUi(crate::agents_ui::Action::Open) => Self::Agents,
             Message::MovePaneToChannel { card, channel } => Self::MovePane(*card, *channel),
             Message::Slots(slots::Action::Choose { pick, card }) => Self::SlotPane(*pick, *card),
             Message::Repository(RepositoryAction::Language {
@@ -303,6 +305,7 @@ impl EntryIdentity {
                 expected == actual
             }
             (Self::Workboard, Message::Sidebar(SidebarAction::OpenWork)) => true,
+            (Self::Agents, Message::AgentsUi(crate::agents_ui::Action::Open)) => true,
             (Self::ResumeConversation, Message::ResumeConversation(resume_ui::Action::Open)) => {
                 true
             }
@@ -437,6 +440,7 @@ enum RecentKey {
     Folder(ProjectId),
     ResumeConversation,
     OpenWork,
+    OpenAgents,
     SavedCommand(uuid::Uuid),
     NewSavedCommand,
     ManageSavedCommands,
@@ -459,6 +463,7 @@ impl RecentKey {
             Self::Folder(id) => format!("folder:{id}"),
             Self::ResumeConversation => "command:resume_conversation".into(),
             Self::OpenWork => "command:open_work".into(),
+            Self::OpenAgents => "command:open_agents".into(),
             Self::SavedCommand(id) => format!("saved-command:{id}"),
             Self::NewSavedCommand => "command:new_saved_command".into(),
             Self::ManageSavedCommands => "command:manage_saved_commands".into(),
@@ -481,6 +486,7 @@ impl RecentKey {
             },
             Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
             Message::Sidebar(SidebarAction::OpenWork) => Some(Self::OpenWork),
+            Message::AgentsUi(crate::agents_ui::Action::Open) => Some(Self::OpenAgents),
             Message::Palette(Action::SavedCommand(command_run::Action::Choose(id))) => {
                 Some(Self::SavedCommand(*id))
             }
@@ -503,6 +509,7 @@ impl RecentKey {
             return match name {
                 "resume_conversation" => Some(Self::ResumeConversation),
                 "open_work" => Some(Self::OpenWork),
+                "open_agents" => Some(Self::OpenAgents),
                 "new_saved_command" => Some(Self::NewSavedCommand),
                 "manage_saved_commands" => Some(Self::ManageSavedCommands),
                 _ => KeyboardShortcuts::action_names()
@@ -2206,6 +2213,11 @@ impl Cagents {
             "Every worktree and branch in progress".into(),
             Message::Sidebar(SidebarAction::OpenWork),
         ));
+        entries.push((
+            "Open Agents".into(),
+            "Live multi-agent lineages, approvals, and usage rollups".into(),
+            Message::AgentsUi(crate::agents_ui::Action::Open),
+        ));
         let context = self.command_context();
         entries.extend(self.commands.rows.iter().map(|command| {
             (
@@ -2691,6 +2703,7 @@ impl Cagents {
             Message::Palette(Action::SavedCommand(_)) => Icon::Command,
             Message::ResumeConversation(_) => Icon::History,
             Message::Sidebar(SidebarAction::OpenWork) => Icon::Board,
+            Message::AgentsUi(crate::agents_ui::Action::Open) => Icon::Agent,
             Message::Repository(_) => Icon::Warning,
             Message::RunCommand(command) => command_icon(*command),
             _ => Icon::Jump,
