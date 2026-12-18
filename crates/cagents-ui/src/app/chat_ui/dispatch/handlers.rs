@@ -24,7 +24,7 @@ impl Cagents {
             runtime.show(true);
             runtime.refresh();
             // Its labels missed whatever changed while it was parked.
-            runtime.pull_request_labels_built_from = None;
+            runtime.relabel_pull_requests();
             let session = runtime.session.clone();
             if let Some(CardRuntime::Terminal(terminal)) =
                 self.cards.insert(card, CardRuntime::Chat(runtime))

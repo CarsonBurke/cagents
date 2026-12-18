@@ -603,7 +603,7 @@ impl Cagents {
         // and pending admission still match the committed workspace. Normal
         // shared admission owns the durable rebind after the writer returns.
         runtime.retarget(target);
-        runtime.session = replacement;
+        runtime.set_session(replacement);
         runtime.reopening = Some(ReopeningAttachment { scope, source });
         runtime.connection = Connection::Live(handle);
         runtime.set_disconnected(false);
@@ -1041,7 +1041,7 @@ impl Cagents {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
                 && (runtime.session == checkpoint.source || runtime.session == successor)
             {
-                runtime.session = successor.clone();
+                runtime.set_session(successor.clone());
                 runtime.connection = Connection::AwaitingAdmission;
             } else {
                 self.await_shared_chat_admission(card, successor.clone());

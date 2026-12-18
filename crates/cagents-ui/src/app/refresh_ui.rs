@@ -160,6 +160,12 @@ pub(super) struct State {
     /// in O(1) when neither projects, GitHub availability, poll times, nor
     /// hold expiry moved.
     pub(super) board_refresh_cache: Option<(u64, u64, u64, u64, Option<u64>)>,
+    /// Cached key and next lapse deadline for the per-chat label scan in
+    /// [`Cagents::sync_pull_request_labels`], skipping the full `self.cards`
+    /// scan in O(1) on steady-state updates.
+    pub(super) labels_cards_cache: Option<LabelsCardsCache>,
+    #[cfg(test)]
+    pub(super) labels_card_scans: u64,
     /// The pull request panes on screen when the window last could read,
     /// so one that comes into view catches up then rather than at the
     /// next tick.
@@ -192,6 +198,21 @@ impl State {
     }
 }
 
+/// Cached key and next lapse deadline for the per-chat label scan in
+/// [`Cagents::sync_pull_request_labels`].
+pub(super) struct LabelsCardsCache {
+    pub(super) board: u64,
+    pub(super) worktrees: u64,
+    pub(super) memory: (u64, usize),
+    pub(super) tooled: u64,
+    pub(super) inspected: u64,
+    pub(super) chat_runtime: u64,
+    pub(super) cards_len: usize,
+    pub(super) durable_ptr: usize,
+    pub(super) watched: pull_request_ui::ListedWatched,
+    pub(super) checked_at: u64,
+    pub(super) cards_lapse_at: Option<u64>,
+}
 /// When each project was last read, which ones something has made worth
 /// reading before their interval is up, and how many reads in a row failed.
 #[derive(Debug, Default)]

@@ -291,7 +291,7 @@ impl Cagents {
             "moved an untouched draft off a provider that isn't installed"
         );
         runtime.snapshot = Arc::new(snapshot);
-        runtime.session = session.clone();
+        runtime.set_session(session.clone());
         runtime.model_picker = None;
         runtime.close_account_picker();
         runtime.permission_picker = false;

@@ -463,7 +463,7 @@ impl Cagents {
         runtime.snapshot = Arc::new(snapshot);
         runtime.completion.restart(true);
         if let Some(session) = &moved {
-            runtime.session = session.clone();
+            runtime.set_session(session.clone());
             runtime.error = None;
         }
         // The choice is the draft's, so every window showing it shows it.
@@ -659,7 +659,7 @@ impl Cagents {
         {
             runtime.cancel_deferred_send();
         }
-        runtime.session = session.clone();
+        runtime.set_session(session.clone());
         runtime.release_start_block();
         runtime.drop_attempt_note();
         Arc::make_mut(&mut runtime.snapshot).skills.clear();

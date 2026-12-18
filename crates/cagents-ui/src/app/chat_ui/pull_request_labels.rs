@@ -73,6 +73,37 @@ impl Cagents {
         let watched_part = part(Phase::Projection, "labels watched conversations");
         let watched = self.listed_watched_conversations();
         drop(watched_part);
+        let memory_rev = self.pull_request_memory.global_revision();
+        let tooled_rev = pull_request_links::Tooled::global_revision();
+        let inspected_rev = pull_request_links::Inspected::global_revision();
+        let chat_runtime_rev = Runtime::global_label_revision();
+        let cards_len = self.cards.len();
+        let durable_ptr = Arc::as_ptr(&self.durable) as usize;
+        if let Some(cached) = &self.refresh_ui.labels_cards_cache
+            && cached.board == board
+            && cached.worktrees == worktrees
+            && cached.memory == memory_rev
+            && cached.tooled == tooled_rev
+            && cached.inspected == inspected_rev
+            && cached.chat_runtime == chat_runtime_rev
+            && cached.cards_len == cards_len
+            && cached.durable_ptr == durable_ptr
+            && cached.watched == watched
+            && now >= cached.checked_at
+            && cached.cards_lapse_at.is_none_or(|at| now < at)
+        {
+            self.refresh_ui.labels_lapse_at = cached
+                .cards_lapse_at
+                .into_iter()
+                .chain(self.pull_request_board.lapses_at())
+                .chain(pull_requests_lapse_at)
+                .min();
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.refresh_ui.labels_card_scans += 1;
+        }
         let stale_part = part(Phase::Projection, "labels stale chats");
         let memory = &self.pull_request_memory;
         let mut stale = Vec::new();
@@ -113,6 +144,19 @@ impl Cagents {
                 })
                 .min();
         }
+        self.refresh_ui.labels_cards_cache = Some(crate::app::refresh_ui::LabelsCardsCache {
+            board,
+            worktrees,
+            memory: self.pull_request_memory.global_revision(),
+            tooled: pull_request_links::Tooled::global_revision(),
+            inspected: pull_request_links::Inspected::global_revision(),
+            chat_runtime: Runtime::global_label_revision(),
+            cards_len: self.cards.len(),
+            durable_ptr: Arc::as_ptr(&self.durable) as usize,
+            watched,
+            checked_at: now,
+            cards_lapse_at,
+        });
         self.refresh_ui.labels_lapse_at = cards_lapse_at
             .into_iter()
             .chain(self.pull_request_board.lapses_at())
@@ -284,5 +328,6 @@ impl Cagents {
         for (card, built_from) in changed {
             self.relabel_chat(card, built_from, now);
         }
+        self.refresh_ui.labels_cards_cache = None;
     }
 }
