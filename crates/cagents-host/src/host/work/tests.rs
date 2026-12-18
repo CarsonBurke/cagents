@@ -425,6 +425,7 @@ fn non_utf8_branch_work_cards(previous_scan: bool) {
         others: BTreeMap::new(),
         read: None,
         others_read: BTreeMap::new(),
+        validator: None,
     };
     handle.shared().projects.get_mut(&repository).unwrap().hints = Arc::new(snapshot.hints());
     git(
@@ -1055,6 +1056,7 @@ fn pins_outlive_their_card_only_until_git_and_the_forge_disagree() {
         others: BTreeMap::new(),
         read: None,
         others_read: BTreeMap::new(),
+        validator: None,
     }));
     assert!(tracked.live_pin("branch:checked-out"));
     assert!(tracked.live_pin("branch:open"));

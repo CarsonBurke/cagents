@@ -58,6 +58,16 @@ const PROBE_PAGE: usize = 20;
 /// schedules the next one, so a lone project still probes every interval.
 const PROBE_FOR: Duration = WATCHED_INTERVAL;
 
+/// Conditional REST revalidation metadata persisted alongside a forge
+/// snapshot so a restarted daemon can confirm the snapshot via a free
+/// `304 Not Modified` probe instead of issuing a cold GraphQL listing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct ListingValidator {
+    pub viewer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Snapshot {
     pub repository: GitHubRepoKey,
@@ -75,9 +85,23 @@ pub(super) struct Snapshot {
     /// When and as whom each of `others` was.
     #[serde(default)]
     pub others_read: BTreeMap<String, Read>,
+    /// Viewer login and REST ETag validator for `pull_requests`, persisted so
+    /// restarts revalidate via conditional probe while the listing is fresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validator: Option<Box<ListingValidator>>,
 }
 
 impl Snapshot {
+    /// Whether two snapshots represent the same board-visible facts, ignoring
+    /// persisted REST probe validator metadata.
+    pub(super) fn same_content(&self, other: &Self) -> bool {
+        self.repository == other.repository
+            && self.remotes == other.remotes
+            && self.pull_requests == other.pull_requests
+            && self.others == other.others
+            && self.read == other.read
+            && self.others_read == other.others_read
+    }
     /// One of these pull requests, as a board or list shows it.
     pub fn to_work(
         &self,
@@ -246,6 +270,63 @@ impl Memory {
         }
         self.repository = Some((repository, remotes, Instant::now()));
     }
+
+    /// Seeds the shared in-memory listing cache from a persisted snapshot on
+    /// startup so the first poll after a daemon restart can revalidate via
+    /// conditional REST probe instead of issuing a cold GraphQL listing.
+    pub(super) fn seed_from_snapshot(&mut self, snapshot: &Snapshot) {
+        let (Some(read), Some(validator)) = (snapshot.read, snapshot.validator.as_deref()) else {
+            return;
+        };
+        if validator.viewer.is_empty() {
+            return;
+        }
+        let Ok(credential) = crate::github_status::credential_fingerprint() else {
+            return;
+        };
+        if Read::new(&credential, read.at_unix_ms).reader != read.reader {
+            return;
+        }
+        let Ok(at_ms) = i64::try_from(read.at_unix_ms) else {
+            return;
+        };
+        let Ok(read_at) = jiff::Timestamp::from_millisecond(at_ms) else {
+            return;
+        };
+        let now = jiff::Timestamp::now();
+        let Ok(age) = Duration::try_from(now.duration_since(read_at)) else {
+            return;
+        };
+        if age >= RELIST_UNWATCHED {
+            return;
+        }
+        let Some(at) = Instant::now().checked_sub(age) else {
+            return;
+        };
+        let key = ListingKey {
+            repository: snapshot.repository.clone(),
+            credential,
+        };
+        if self.listing.as_ref().is_none_or(|lease| lease.key != key) {
+            self.listing = Some(self.listings.lease(key.clone()));
+        }
+        if self.listings.get(&key).is_some() {
+            return;
+        }
+        self.listings.put(
+            &key,
+            CachedListing::Ready(Listing {
+                at,
+                read_at,
+                pull_requests: snapshot.pull_requests.clone(),
+                failed_check_pages: HashSet::new(),
+                viewer: validator.viewer.clone(),
+                probe: Probe::from_etag(validator.etag.clone()),
+                probed_at: None,
+                failed: None,
+            }),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -350,8 +431,9 @@ struct Listing {
     probe: Probe,
     /// The last REST revalidation. It is separate from `at`: several local
     /// projects can share a listing, and only the first should spend a probe
-    /// in this cadence.
-    probed_at: Instant,
+    /// in this cadence. `None` when restored from disk so the first poll
+    /// after restart revalidates immediately via conditional probe.
+    probed_at: Option<Instant>,
     /// Why that revalidation failed, which a project sharing the listing in
     /// the same cadence reports too rather than showing it as current.
     failed: Option<Failure>,
@@ -361,6 +443,13 @@ impl Listing {
     fn read(&self, key: &ListingKey) -> Read {
         let at = u64::try_from(self.read_at.as_millisecond()).unwrap_or(0);
         Read::new(&key.credential, at)
+    }
+
+    fn validator(&self) -> Option<ListingValidator> {
+        (!self.viewer.is_empty()).then(|| ListingValidator {
+            viewer: self.viewer.clone(),
+            etag: self.probe.etag().map(str::to_owned),
+        })
     }
 
     fn checks_settling(&self) -> bool {
@@ -556,7 +645,8 @@ fn read(
         keys.push(repository.clone());
     }
 
-    let (pull_requests, read) = listing(&gh, &repository, memory, freshness, cancellation)?;
+    let (pull_requests, read, validator) =
+        listing(&gh, &repository, memory, freshness, cancellation)?;
 
     let mut snapshot = Snapshot {
         repository: repository.clone(),
@@ -565,6 +655,7 @@ fn read(
         others: BTreeMap::new(),
         read,
         others_read: BTreeMap::new(),
+        validator: validator.map(Box::new),
     };
     look_up_others(
         &gh,
@@ -688,14 +779,14 @@ fn listing<E: crate::repository::ProcessExecutor>(
     memory: &mut Memory,
     freshness: Freshness,
     cancellation: &CancellationToken,
-) -> Result<(Vec<PullRequest>, Option<Read>), Failure> {
+) -> Result<(Vec<PullRequest>, Option<Read>, Option<ListingValidator>), Failure> {
     use crate::github_status::credential_fingerprint;
 
     let Ok(credential) = credential_fingerprint() else {
         memory.listing = None;
         // Without a credential identity the response cannot be shared.
         return read_listing(gh, repository, Probe::Unknown, cancellation)
-            .map(|listing| (listing.pull_requests, None));
+            .map(|listing| (listing.pull_requests, None, None));
     };
     let key = ListingKey {
         repository: repository.clone(),
@@ -728,12 +819,15 @@ fn listing<E: crate::repository::ProcessExecutor>(
             return result.map(|listing| {
                 let same = credential_fingerprint().is_ok_and(|current| current == key.credential);
                 let read = same.then(|| listing.read(&key));
-                (listing.pull_requests, read)
+                let validator = same.then(|| listing.validator()).flatten();
+                (listing.pull_requests, read, validator)
             });
         }
     };
     if freshness != Freshness::Fresh
-        && previous.probed_at.elapsed() < PROBE_FOR
+        && previous
+            .probed_at
+            .is_some_and(|probed_at| probed_at.elapsed() < PROBE_FOR)
         && previous
             .failed
             .as_ref()
@@ -743,7 +837,8 @@ fn listing<E: crate::repository::ProcessExecutor>(
             Some(error) => Err(error),
             None => {
                 let read = previous.read(&key);
-                Ok((previous.pull_requests, Some(read)))
+                let validator = previous.validator();
+                Ok((previous.pull_requests, Some(read), validator))
             }
         };
     }
@@ -752,7 +847,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     let answer = ask(gh, repository, &previous, cancellation);
     // Do not let another local checkout immediately repeat an unavailable or
     // failed revalidation. It can reuse this listing until the next cadence.
-    previous.probed_at = Instant::now();
+    previous.probed_at = Some(Instant::now());
     previous.failed = None;
     if let Answer::Current(probe) = &answer
         && freshness != Freshness::Fresh
@@ -762,8 +857,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
         previous.probe = probe.clone();
         let pull_requests = previous.pull_requests.clone();
         let read = previous.read(&key);
+        let validator = previous.validator();
         memory.listings.put(&key, CachedListing::Ready(previous));
-        return Ok((pull_requests, Some(read)));
+        return Ok((pull_requests, Some(read), validator));
     }
     let (probe, recent) = match answer {
         Answer::Current(probe) | Answer::Unknown(probe) => {
@@ -777,7 +873,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
     match read_listing(gh, repository, probe, cancellation) {
         // Read as another account than it would be kept for.
         Ok(read) if !credential_fingerprint().is_ok_and(|current| current == key.credential) => {
-            Ok((read.pull_requests, None))
+            Ok((read.pull_requests, None, None))
         }
         Ok(mut read) => {
             // A validator is for one viewer's pull requests, and one read
@@ -789,8 +885,9 @@ fn listing<E: crate::repository::ProcessExecutor>(
             }
             let pull_requests = read.pull_requests.clone();
             let dated = read.read(&key);
+            let validator = read.validator();
             memory.listings.put(&key, CachedListing::Ready(read));
-            Ok((pull_requests, Some(dated)))
+            Ok((pull_requests, Some(dated), validator))
         }
         Err(error) => {
             if !cancellation.is_cancelled()
@@ -798,7 +895,7 @@ fn listing<E: crate::repository::ProcessExecutor>(
             {
                 // Keep the validator and start the retry window when the
                 // relist returns, even if it ran longer than a poll interval.
-                previous.probed_at = Instant::now();
+                previous.probed_at = Some(Instant::now());
                 previous.failed = Some(error.clone());
                 memory.listings.put(&key, CachedListing::Ready(previous));
             }
@@ -865,7 +962,7 @@ fn read_listing<E: crate::repository::ProcessExecutor>(
         failed_check_pages: read.failed_check_pages,
         viewer: read.viewer,
         probe,
-        probed_at: Instant::now(),
+        probed_at: Some(Instant::now()),
         failed: None,
     })
 }
@@ -1063,6 +1160,7 @@ mod tests {
                 others: BTreeMap::new(),
                 read: None,
                 others_read: BTreeMap::new(),
+                validator: None,
             };
             look_up_others(
                 &gh,
@@ -1108,6 +1206,7 @@ mod tests {
             others: BTreeMap::new(),
             read: None,
             others_read: BTreeMap::new(),
+            validator: None,
         };
         assert_eq!(snapshot.for_branch("feature", Some("b")).unwrap().number, 2);
         assert_eq!(snapshot.for_branch("feature", Some("z")).unwrap().number, 3);
@@ -1363,9 +1462,9 @@ mod tests {
             let mut poll = |age, freshness| {
                 memory.listings.listing_mut(&key, |listing| {
                     listing.at -= age;
-                    listing.probed_at -= PROBE_FOR;
+                    listing.probed_at = None;
                 });
-                let (pull_requests, _) =
+                let (pull_requests, _, _) =
                     listing(&gh, &repository, &mut memory, freshness, &cancellation).unwrap();
                 assert_eq!(
                     pull_requests[0].status_check_state,
@@ -1417,7 +1516,7 @@ mod tests {
                 credential: crate::github_status::credential_fingerprint().unwrap(),
             };
             memory.listings.listing_mut(&key, |listing| {
-                listing.probed_at = Instant::now().checked_sub(PROBE_FOR).unwrap();
+                listing.probed_at = Some(Instant::now().checked_sub(PROBE_FOR).unwrap());
             });
             listing(&gh, &repository, &mut memory, freshness, &cancellation).unwrap();
             forge.take()
@@ -1461,7 +1560,7 @@ mod tests {
             };
             memory.listings.listing_mut(&key, |listing| {
                 listing.at = Instant::now().checked_sub(by).unwrap();
-                listing.probed_at = Instant::now().checked_sub(PROBE_FOR).unwrap();
+                listing.probed_at = Some(Instant::now().checked_sub(PROBE_FOR).unwrap());
             });
         };
         let poll = |memory: &mut Memory, freshness| {
@@ -1470,7 +1569,7 @@ mod tests {
                 credential: crate::github_status::credential_fingerprint().unwrap(),
             };
             memory.listings.listing_mut(&key, |listing| {
-                listing.probed_at = Instant::now().checked_sub(PROBE_FOR).unwrap();
+                listing.probed_at = Some(Instant::now().checked_sub(PROBE_FOR).unwrap());
             });
             let read = listing(&gh, &repository, memory, freshness, &cancellation);
             (read.is_ok(), forge.take())
@@ -1666,7 +1765,7 @@ mod tests {
         };
         let due = |listings: &Listings| {
             listings.listing_mut(&cache_key, |listing| {
-                listing.probed_at = Instant::now().checked_sub(PROBE_FOR).unwrap();
+                listing.probed_at = Some(Instant::now().checked_sub(PROBE_FOR).unwrap());
             });
         };
 
@@ -1714,7 +1813,7 @@ mod tests {
         let Some(CachedListing::Ready(cached)) = listings.get(&cache_key) else {
             panic!("the failure should retain the previous listing");
         };
-        assert!(cached.probed_at >= failed_at);
+        assert!(cached.probed_at.is_some_and(|at| at >= failed_at));
         assert!(poll(&mut second).is_err());
         assert!(forge.take().is_empty());
     }
@@ -1751,7 +1850,7 @@ mod tests {
             };
             let due = || {
                 listings.listing_mut(&cache_key, |listing| {
-                    listing.probed_at = Instant::now().checked_sub(PROBE_FOR).unwrap();
+                    listing.probed_at = Some(Instant::now().checked_sub(PROBE_FOR).unwrap());
                 })
             };
             due();
@@ -1863,7 +1962,7 @@ mod tests {
                 .collect(),
             failed_check_pages: HashSet::new(),
             viewer: "me".into(),
-            probed_at: Instant::now(),
+            probed_at: Some(Instant::now()),
             failed: None,
             probe: Probe::Unknown,
         };
@@ -1933,6 +2032,155 @@ mod tests {
             "a watched outage is retried within minutes"
         );
         assert_eq!(interval(false, 0), Duration::from_secs(10 * 60));
-        assert_eq!(interval(false, 40), Duration::from_secs(30 * 60));
+        assert_eq!(
+            interval(false, 40),
+            Duration::from_secs(30 * 60),
+            "unwatched outages cap at thirty minutes"
+        );
+    }
+
+    #[test]
+    fn persisted_snapshot_validator_revalidates_via_conditional_probe_after_restart() {
+        let forge = Forge::new();
+        let gh = GitHubService::new("gh", forge.clone());
+        let repository = key("me");
+        let cancellation = CancellationToken::new();
+        let mut first_run = Memory::default();
+        let cache_key = ListingKey {
+            repository: repository.clone(),
+            credential: crate::github_status::credential_fingerprint().unwrap(),
+        };
+
+        // First poll fetches GraphQL listing; second poll captures the REST ETag.
+        let (prs_initial, read_initial, validator_initial) = listing(
+            &gh,
+            &repository,
+            &mut first_run,
+            Freshness::Watched,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(forge.take(), ["listing"]);
+        assert_eq!(
+            validator_initial,
+            Some(ListingValidator {
+                viewer: "me".into(),
+                etag: None,
+            })
+        );
+        first_run.listings.listing_mut(&cache_key, |entry| {
+            entry.probed_at = None;
+        });
+        let (prs_probed, read_probed, validator_probed) = listing(
+            &gh,
+            &repository,
+            &mut first_run,
+            Freshness::Watched,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(forge.take(), ["probe"]);
+        assert_eq!(
+            validator_probed,
+            Some(ListingValidator {
+                viewer: "me".into(),
+                etag: Some("W/\"1\"".into()),
+            })
+        );
+
+        let before_etag = Snapshot {
+            repository: repository.clone(),
+            remotes: vec![repository.clone()],
+            pull_requests: prs_initial,
+            others: BTreeMap::new(),
+            read: read_initial,
+            others_read: BTreeMap::new(),
+            validator: validator_initial.map(Box::new),
+        };
+        let persisted = Snapshot {
+            repository: repository.clone(),
+            remotes: vec![repository.clone()],
+            pull_requests: prs_probed,
+            others: BTreeMap::new(),
+            read: read_probed,
+            others_read: BTreeMap::new(),
+            validator: validator_probed.clone().map(Box::new),
+        };
+        assert!(
+            before_etag.same_content(&persisted),
+            "learning an ETag does not alter board-visible snapshot content"
+        );
+        assert_ne!(
+            before_etag, persisted,
+            "learning an ETag marks the persisted snapshot dirty so SQLite saves it"
+        );
+
+        // Simulate daemon restart: deserialize from JSON into a brand new Listings cache.
+        let json = serde_json::to_string(&persisted).unwrap();
+        let restored: Snapshot = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.validator.as_deref(), validator_probed.as_ref());
+
+        let mut after_restart = Memory::default();
+        after_restart.seed_from_snapshot(&restored);
+        let (revalidated_prs, _, revalidated_validator) = listing(
+            &gh,
+            &repository,
+            &mut after_restart,
+            Freshness::Watched,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(
+            forge.take(),
+            ["probe"],
+            "restarted daemon revalidates with a free 304 probe and zero GraphQL calls"
+        );
+        assert_eq!(revalidated_prs.len(), 1);
+        assert_eq!(revalidated_validator, validator_probed);
+
+        // A snapshot read under a different GitHub account must not seed the new account.
+        let mut wrong_account = restored.clone();
+        wrong_account.read = Some(Read::new(
+            "other-account-credential",
+            read_probed.unwrap().at_unix_ms,
+        ));
+        let mut switched_memory = Memory::default();
+        switched_memory.seed_from_snapshot(&wrong_account);
+        listing(
+            &gh,
+            &repository,
+            &mut switched_memory,
+            Freshness::Watched,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(forge.take(), ["listing"]);
+
+        // A snapshot older than RELIST_UNWATCHED must not seed.
+        let mut stale = restored.clone();
+        stale.read = Some(Read::new(
+            &cache_key.credential,
+            read_probed
+                .unwrap()
+                .at_unix_ms
+                .saturating_sub(u64::try_from(RELIST_UNWATCHED.as_millis()).unwrap() + 1_000),
+        ));
+        let mut stale_memory = Memory::default();
+        stale_memory.seed_from_snapshot(&stale);
+        listing(
+            &gh,
+            &repository,
+            &mut stale_memory,
+            Freshness::Unwatched,
+            &cancellation,
+        )
+        .unwrap();
+        assert_eq!(forge.take(), ["listing"]);
+
+        // Legacy snapshots written by older daemons (no `validator` key) deserialize cleanly.
+        let mut legacy_value = serde_json::to_value(&restored).unwrap();
+        legacy_value.as_object_mut().unwrap().remove("validator");
+        let legacy: Snapshot = serde_json::from_value(legacy_value).unwrap();
+        assert_eq!(legacy.validator, None);
     }
 }
