@@ -812,26 +812,30 @@ impl Cagents {
     /// occurrence on its runtime until that exact recipe resolves; never guess
     /// a default account for a rejection.
     pub(in crate::app) fn refresh_chat_limit_accounts(&mut self) -> Task<Message> {
-        let requests = self
-            .workspace
-            .mounted_visibility()
-            .filter(|(_, visibility)| *visibility == VisibilityClass::Visible)
-            .filter_map(|(card, _)| {
-                let CardRuntime::Chat(runtime) = self.cards.get(&card)? else {
-                    return None;
-                };
-                (runtime.limit_refresh_pending
-                    && runtime.is_visible()
-                    && self
-                        .reporting_account(
-                            runtime.session.launch.provider,
-                            &runtime.session.launch.recipe,
-                        )
-                        .is_some())
-                .then(|| (card, runtime.session.launch.clone()))
-            })
-            .collect::<Vec<_>>();
-        let mut tasks = Vec::new();
+        let mut requests = Vec::new();
+        for (card, visibility) in self.workspace.mounted_visibility() {
+            if visibility != VisibilityClass::Visible {
+                continue;
+            }
+            let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+                continue;
+            };
+            if runtime.limit_refresh_pending
+                && runtime.is_visible()
+                && self
+                    .reporting_account(
+                        runtime.session.launch.provider,
+                        &runtime.session.launch.recipe,
+                    )
+                    .is_some()
+            {
+                requests.push((card, runtime.session.launch.clone()));
+            }
+        }
+        if requests.is_empty() {
+            return Task::none();
+        }
+        let mut tasks = Vec::with_capacity(requests.len());
         for (card, launch) in requests {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
                 runtime.limit_refresh_pending = false;

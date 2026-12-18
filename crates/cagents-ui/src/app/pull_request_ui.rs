@@ -24,6 +24,54 @@ pub(super) use copy::{CopyAs, Copying};
 /// How long the Work header's copy button says it copied.
 const COPIED_SHOWN: Duration = Duration::from_millis(1500);
 
+/// Conversations with a current pull-request list in a mounted inspector.
+/// Keeps up to 8 entries inline on the stack so routine postlude updates
+/// perform zero heap allocations, spilling to a `HashSet` only when a window
+/// simultaneously mounts more than 8 distinct listed inspectors.
+pub(super) enum ListedWatched {
+    Inline { ids: [TerminalId; 8], len: usize },
+    Heap(HashSet<TerminalId>),
+}
+
+impl Default for ListedWatched {
+    fn default() -> Self {
+        Self::Inline {
+            ids: [TerminalId::from_uuid(uuid::Uuid::nil()); 8],
+            len: 0,
+        }
+    }
+}
+
+impl ListedWatched {
+    pub(super) fn contains(&self, id: &TerminalId) -> bool {
+        match self {
+            Self::Inline { ids, len } => ids[..*len].contains(id),
+            Self::Heap(set) => set.contains(id),
+        }
+    }
+
+    fn insert(&mut self, id: TerminalId) {
+        match self {
+            Self::Inline { ids, len } => {
+                if ids[..*len].contains(&id) {
+                    return;
+                }
+                if *len < ids.len() {
+                    ids[*len] = id;
+                    *len += 1;
+                } else {
+                    let mut set: HashSet<TerminalId> = ids.iter().copied().collect();
+                    set.insert(id);
+                    *self = Self::Heap(set);
+                }
+            }
+            Self::Heap(set) => {
+                set.insert(id);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     /// A shown inspector's conversation's pull requests changed.
@@ -848,25 +896,30 @@ impl Cagents {
 
     /// Conversations with a current list in a mounted inspector. Compute this
     /// once per label sync, rather than scanning every inspector for each chat.
-    pub(super) fn listed_watched_conversations(&self) -> HashSet<TerminalId> {
+    /// Keeps up to 8 entries inline on the stack so routine updates perform
+    /// zero heap allocations.
+    pub(super) fn listed_watched_conversations(&self) -> ListedWatched {
         if !self
             .pull_request_inspector
             .conversations
             .values()
             .any(|state| state.latest_list().is_some())
         {
-            return HashSet::new();
+            return ListedWatched::default();
         }
-        let listed: HashSet<_> = self
-            .pull_request_inspector
-            .conversations
-            .values()
-            .filter_map(conversation::State::latest_list)
-            .map(|(conversation, _, _)| conversation)
-            .collect();
-        self.watched_conversations()
-            .filter(|conversation| listed.contains(conversation))
-            .collect()
+        let mut watched = ListedWatched::default();
+        for conversation in self.watched_conversations() {
+            let is_listed = self
+                .pull_request_inspector
+                .conversations
+                .values()
+                .filter_map(conversation::State::latest_list)
+                .any(|(listed, _, _)| listed == conversation);
+            if is_listed {
+                watched.insert(conversation);
+            }
+        }
+        watched
     }
 
     /// Follows each mounted inspector's conversation, and forgets the panes
@@ -2430,5 +2483,67 @@ mod workload {
                 app.pane_inspector_toggle(chat, true),
             )))
         });
+    }
+
+    #[test]
+    fn listed_watched_stays_inline_up_to_eight_and_spills_cleanly() {
+        let mut set = ListedWatched::default();
+        let ids: Vec<TerminalId> = (0..12).map(|_| TerminalId::new()).collect();
+        for &id in &ids[..8] {
+            set.insert(id);
+            set.insert(id); // duplicates do not force heap spill
+        }
+        assert!(matches!(set, ListedWatched::Inline { len: 8, .. }));
+        for &id in &ids[..8] {
+            assert!(set.contains(&id));
+        }
+        assert!(!set.contains(&ids[8]));
+
+        for &id in &ids[8..] {
+            set.insert(id);
+        }
+        assert!(matches!(set, ListedWatched::Heap(_)));
+        for &id in &ids {
+            assert!(set.contains(&id));
+        }
+        assert!(!set.contains(&TerminalId::new()));
+    }
+
+    #[test]
+    fn hold_pull_requests_caches_project_scan_until_revision_or_lapse_changes() {
+        let (mut app, _) = super::tests::conversation_app();
+        let project = ProjectId::new();
+        let sidebar_project = crate::sidebar::SidebarProject::new(
+            project,
+            crate::repository::RepositoryId::new(),
+            "demo".into(),
+            PathBuf::from("/tmp/demo"),
+            Vec::new(),
+            Vec::new(),
+        );
+        app.sidebar_model.projects.push(sidebar_project);
+        let listed_at = 1_000_000u64;
+        app.refresh_ui.set_listed(project, listed_at);
+
+        let first_lapse = app.hold_pull_requests(listed_at + 100);
+        assert!(first_lapse.is_some());
+        let first_cache = app.refresh_ui.projects_hold_cache;
+        assert!(first_cache.is_some());
+
+        // Advancing within the hold window reuses the cached stamp verbatim.
+        let second_lapse = app.hold_pull_requests(listed_at + 200);
+        assert_eq!(second_lapse, first_lapse);
+        assert_eq!(app.refresh_ui.projects_hold_cache, first_cache);
+
+        // Updating `listed_at` bumps `listed_revision` and invalidates the cache.
+        app.refresh_ui.set_listed(project, listed_at + 500);
+        let after_list = app.hold_pull_requests(listed_at + 600);
+        assert_ne!(after_list, first_lapse);
+        assert_ne!(app.refresh_ui.projects_hold_cache, first_cache);
+
+        // Crossing the lapse deadline invalidates the cache and updates the hold.
+        let lapse = after_list.unwrap();
+        let after_lapse = app.hold_pull_requests(lapse);
+        assert_ne!(after_lapse, Some(lapse));
     }
 }
