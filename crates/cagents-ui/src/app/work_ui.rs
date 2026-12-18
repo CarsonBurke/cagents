@@ -18,7 +18,7 @@ impl Cagents {
         });
         // The checkouts come from the window's own project model, and the
         // candidates from reads of their own.
-        if !self.refresh_ui.focused || !visible || self.work_ui.shows_other() {
+        if !self.refresh_ui.watching() || !visible || self.work_ui.shows_other() {
             return Subscription::none();
         }
         let watch = Subscription::run_with(self.work_ui.pane(), watch_board).map(Message::WorkUi);
@@ -348,5 +348,57 @@ mod tests {
             Some(VisibilityClass::Visible)
         );
         assert_eq!(subscriptions(&app), 0);
+    }
+
+    #[test]
+    fn work_polling_tracks_occlusion_when_reported_and_falls_back_to_focus_otherwise() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        let work = CardState {
+            id: CardId::new(),
+            generation: 0,
+            title: "Work".into(),
+            width_fraction: 1.0,
+            existence: Existence::Open,
+            kind: CardKind::Work,
+        };
+        Arc::make_mut(&mut app.durable).cards.push(work);
+        app.workspace = Cagents::rebuild_workspace(&app.durable);
+        app.workspace.resize_viewport(1200.0);
+        app.workspace.native_scroll(0.0, 1200.0);
+
+        // No occlusion signal yet: falls back to focus.
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))));
+        assert_eq!(subscriptions(&app), 2);
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
+        assert_eq!(subscriptions(&app), 0);
+
+        // Platform reports unoccluded: stays watching even while unfocused.
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+            main, false,
+        ))));
+        assert!(!app.refresh_ui.focused);
+        assert_eq!(
+            subscriptions(&app),
+            2,
+            "visible unfocused window keeps watching Work"
+        );
+
+        // Occluding stops watching even if focus is still true.
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, true))));
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(main, true))));
+        assert_eq!(subscriptions(&app), 0, "occluded window detaches Work");
+
+        // Unoccluding resumes watching without requiring focus.
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
+        drop(app.update(Message::RefreshUi(refresh_ui::Action::Occluded(
+            main, false,
+        ))));
+        assert_eq!(
+            subscriptions(&app),
+            2,
+            "uncovered window resumes watching Work"
+        );
     }
 }

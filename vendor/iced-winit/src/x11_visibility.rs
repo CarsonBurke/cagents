@@ -156,7 +156,7 @@ mod imp {
     struct WatchedWindow {
         id: window::Id,
         state: X11HiddenState,
-        reported_hidden: bool,
+        reported_hidden: Option<bool>,
     }
 
     impl WatchedWindow {
@@ -166,8 +166,8 @@ mod imp {
             proxy: &winit::event_loop::EventLoopProxy,
         ) {
             let hidden = self.state.is_hidden();
-            if hidden != self.reported_hidden {
-                self.reported_hidden = hidden;
+            if self.reported_hidden != Some(hidden) {
+                self.reported_hidden = Some(hidden);
                 let _ = control_sender.unbounded_send(Control::WindowHidden {
                     id: self.id,
                     hidden,
@@ -273,7 +273,7 @@ mod imp {
                         let mut watched = WatchedWindow {
                             id,
                             state,
-                            reported_hidden: false,
+                            reported_hidden: None,
                         };
                         watched.sync_report(&control_sender, &proxy);
                         let _ = windows.insert(xwindow, watched);

@@ -48,6 +48,12 @@ pub enum Event {
     /// A window was unfocused.
     Unfocused,
 
+    /// The platform reported whether the window is occluded or hidden from view.
+    ///
+    /// Emitted only on platforms and compositors that report occlusion or
+    /// hidden state (macOS, X11, and Wayland `xdg_toplevel` v6+ `SUSPENDED`).
+    Occluded(bool),
+
     /// A file is being hovered over the window.
     ///
     /// When the user hovers multiple files at once, this event will be emitted

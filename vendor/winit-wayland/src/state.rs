@@ -317,6 +317,21 @@ impl WindowHandler for WinitState {
             self.window_compositor_updates[pos].xdg_window_state = Some(configure.state);
         }
 
+        // `xdg_toplevel` `SUSPENDED` (protocol version 6+) tells the client
+        // whether the compositor considers the window hidden or occluded.
+        // Older compositors never set `SUSPENDED`; leave occlusion unreported
+        // so applications can keep their focus-based fallback.
+        if window.xdg_toplevel().version() >= 6 {
+            let suspended =
+                configure.state.contains(sctk::reexports::csd_frame::WindowState::SUSPENDED);
+            let was_suspended = winit_window.last_configure.as_ref().map(|last| {
+                last.state.contains(sctk::reexports::csd_frame::WindowState::SUSPENDED)
+            });
+            if was_suspended != Some(suspended) {
+                self.window_compositor_updates[pos].occluded = Some(suspended);
+            }
+        }
+
         self.window_compositor_updates[pos].resized |= winit_window.configure(configure);
 
         // NOTE: configure demands wl_surface::commit, however winit doesn't commit on behalf of the
@@ -451,6 +466,9 @@ pub struct WindowCompositorUpdate {
 
     /// New xdg window state.
     pub xdg_window_state: Option<sctk::reexports::csd_frame::WindowState>,
+
+    /// Occlusion update derived from `xdg_toplevel` `SUSPENDED` (v6+).
+    pub occluded: Option<bool>,
 }
 
 impl WindowCompositorUpdate {
@@ -462,6 +480,7 @@ impl WindowCompositorUpdate {
             close_window: false,
             suggested_bounds: false,
             xdg_window_state: None,
+            occluded: None,
         }
     }
 }

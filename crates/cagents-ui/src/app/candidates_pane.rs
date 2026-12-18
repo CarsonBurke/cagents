@@ -243,7 +243,7 @@ impl Cagents {
     pub(super) fn candidates_subscription(&self) -> Subscription<Message> {
         // The Worktrees view links each checkout to its candidate, so it
         // keeps the list fresh too.
-        if !self.refresh_ui.focused || !self.candidates_on_screen() {
+        if !self.refresh_ui.watching() || !self.candidates_on_screen() {
             return Subscription::none();
         }
         let list =

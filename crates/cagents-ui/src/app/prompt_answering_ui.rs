@@ -42,7 +42,7 @@ impl Cagents {
     /// conversation waits on a prompt one may answer, so the prompt says when
     /// it was left for the person, and stays current while it decides.
     pub(super) fn prompt_answering_subscription(&self) -> Subscription<Message> {
-        if !self.refresh_ui.focused {
+        if !self.refresh_ui.watching() {
             return Subscription::none();
         }
         let waiting = self.cards.values().filter_map(|runtime| match runtime {

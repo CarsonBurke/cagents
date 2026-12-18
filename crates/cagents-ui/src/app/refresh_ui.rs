@@ -134,6 +134,10 @@ pub(super) struct State {
     pub(super) git: git_ui::State,
     pub(super) review_requests: review_request_ui::State,
     pub(super) focused: bool,
+    /// Platform-reported occlusion/hidden state for the main window.
+    /// `None` when the compositor gives no occlusion signal (older Wayland
+    /// compositors), in which case live panes fall back to `focused`.
+    pub(super) occluded: Option<bool>,
     pub(super) source_generation: u64,
     pub(super) source_cancel: Option<CancellationToken>,
     pub(super) source_reload: SourceReload,
@@ -164,6 +168,28 @@ pub(super) struct State {
     shown_candidates: bool,
     /// Whether the Accounts pane was on screen then.
     pub(super) shown_accounts: bool,
+}
+
+impl State {
+    /// Whether the main window is watching live panes and background feeds.
+    ///
+    /// When the platform reports occlusion or hidden state (macOS, X11, and
+    /// Wayland `xdg_toplevel` v6+ `SUSPENDED`), an unoccluded window keeps
+    /// watching even while unfocused, and an occluded window stops even if
+    /// focus is stale. When the compositor supplies no occlusion signal, this
+    /// falls back to window focus.
+    pub(super) fn watching(&self) -> bool {
+        match self.occluded {
+            Some(occluded) => !occluded,
+            None => self.focused,
+        }
+    }
+
+    /// Whether the platform has explicitly reported the main window as
+    /// occluded or hidden.
+    pub(super) fn is_occluded(&self) -> bool {
+        self.occluded == Some(true)
+    }
 }
 
 /// When each project was last read, which ones something has made worth
@@ -422,6 +448,7 @@ impl Drop for State {
 pub enum Action {
     Tick,
     Focused(window::Id, bool),
+    Occluded(window::Id, bool),
     /// This Changes read's deadline arrived.
     SourceReload(Instant),
     /// A device project that lost the connection is due to be read again.
@@ -559,7 +586,7 @@ impl Cagents {
             .map_or_else(Subscription::none, |at| {
                 Subscription::run_with(LabelsLapse(at), labels_lapse_stream)
             });
-        if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.update_prepared {
             return Subscription::batch([source, probe, lapse]);
         }
         let refresh = self
@@ -852,6 +879,10 @@ impl Cagents {
             },
             #[cfg(not(target_os = "linux"))]
             Action::Focused(..) => Task::none(),
+            Action::Occluded(window, occluded) if self.core.main_window_id() == Some(window) => {
+                self.main_window_occlusion_changed(occluded)
+            }
+            Action::Occluded(..) => Task::none(),
             Action::SourceReload(deadline) => self.source_reload_fired(deadline),
             Action::ProbeLost => self
                 .probe_lost_projects(Instant::now())
@@ -860,10 +891,13 @@ impl Cagents {
         }
     }
 
-    /// Everything that follows the main window's focus. Regaining it catches
-    /// up on whatever only polls, or polls quickly, while it is focused.
+    /// Everything that follows the main window's focus. Keyboard-bound state
+    /// always tracks focus; live-pane catch-up runs when [`State::watching`]
+    /// transitions from inactive to active (which is focus regain on
+    /// compositors that supply no occlusion signal).
     fn main_window_focus_changed(&mut self, focused: bool) -> Task<Message> {
-        let regained = focused && !self.refresh_ui.focused;
+        let regained_focus = focused && !self.refresh_ui.focused;
+        let was_watching = self.refresh_ui.watching();
         let mut dictation = Task::none();
         let mut palette = Task::none();
         if !focused {
@@ -882,45 +916,73 @@ impl Cagents {
             dictation = self.dictation_unfocused();
         }
         self.refresh_ui.focused = focused;
-        crate::ui_controls::animate_activity(focused);
-        if !regained {
-            return Task::batch([
-                palette,
-                dictation,
-                self.accounts_focus_changed(focused, false),
-            ]);
+        let now_watching = self.refresh_ui.watching();
+        let regained_watching = now_watching && !was_watching;
+        crate::ui_controls::animate_activity(now_watching);
+        let mut tasks = Vec::new();
+        if !focused {
+            tasks.push(palette);
+            tasks.push(dictation);
+            tasks.push(self.accounts_focus_changed(false, false));
         }
-        self.pane_follow_focus_regained();
+        if regained_focus {
+            self.pane_follow_focus_regained();
+            // Coming back to the window is coming back to the pane in use.
+            tasks.push(self.focus_pane_keyboard_on_activation());
+            // Settings files edited while away show in an open permissions
+            // picker.
+            tasks.push(self.reread_open_permission_settings());
+        }
+        if regained_watching {
+            tasks.push(self.catch_up_watching());
+        }
+        Task::batch(tasks)
+    }
+
+    /// Everything that follows the main window's occlusion or hidden state.
+    /// Keeps live panes watching while visible on screen even if unfocused,
+    /// stops watching when covered/minimized/suspended, and catches up when
+    /// the window becomes visible again.
+    fn main_window_occlusion_changed(&mut self, occluded: bool) -> Task<Message> {
+        let was_watching = self.refresh_ui.watching();
+        self.refresh_ui.occluded = Some(occluded);
+        let now_watching = self.refresh_ui.watching();
+        crate::ui_controls::animate_activity(now_watching);
+        if now_watching && !was_watching {
+            self.catch_up_watching()
+        } else {
+            Task::none()
+        }
+    }
+
+    /// Catches up panes and feeds that watch or poll only while the window
+    /// can be seen.
+    fn catch_up_watching(&mut self) -> Task<Message> {
         self.device_source_activity(true);
         // Someone is back to look: a project the device lost is read now.
         self.device_ui.probe.wake(Instant::now());
         Task::batch([
             // A request that arrived while away is offered on return.
             self.read_owed_automation_requests(),
-            // Coming back to the window is coming back to the pane in use.
-            self.focus_pane_keyboard_on_activation(),
             self.refresh(true),
-            self.accounts_focus_changed(focused, true),
+            self.accounts_watching_regained(),
             self.installation_focus_regained(),
             self.review_requests_focus_regained(),
             self.candidates_caught_up(),
             // What automations did about prompts while away shows on the
             // prompts they left at once, not at the next poll.
             self.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
-            // Settings files edited while away show in an open permissions
-            // picker.
-            self.reread_open_permission_settings(),
         ])
     }
 
-    /// Panes that read themselves again only while on screen in the focused
+    /// Panes that read themselves again only while on screen in a visible
     /// window catch up as soon as one comes into view, by scrolling, a
     /// change of channel or workspace, or a dialog closing, rather than at
     /// their next tick. They read only what is due, so this adds no reads
-    /// the tick would not have made. Regaining focus catches every pane up
-    /// through [`Self::refresh`] instead.
+    /// the tick would not have made. Becoming visible again catches every pane
+    /// up through [`Self::refresh`] instead.
     pub(super) fn catch_up_panes_shown_again(&mut self) -> Option<Task<Message>> {
-        if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.update_prepared {
             // Nothing is read meanwhile, so every pane on screen counts as
             // shown again once reading resumes, and reads what fell due.
             self.refresh_ui.shown_reviews.clear();
@@ -1007,7 +1069,7 @@ impl Cagents {
     fn refresh(&mut self, regained_focus: bool) -> Task<Message> {
         // Device windows refresh their navigation catalog through the daemon.
         // Git, editor and filesystem refreshes below remain local-only.
-        if !self.refresh_ui.focused || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.update_prepared {
             return Task::none();
         }
         // Focus return may race a deadline which became due while unfocused.
@@ -2262,5 +2324,82 @@ mod tests {
         assert_eq!(app.next_github_project(None, false, now), Some(ready));
         app.refresh_ui.schedule.started(ready, now);
         assert_eq!(app.next_github_project(Some(paused), false, now), None);
+    }
+
+    #[test]
+    fn occlusion_keeps_unfocused_visible_refresh_active_and_pauses_when_occluded() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let main = window::Id::RESERVED;
+        app.core.set_main_window_id(Some(main));
+        let other = window::Id::unique();
+        let project = ProjectId::new();
+        app.sidebar_model.projects.push(SidebarProject::new(
+            project,
+            RepositoryId::new(),
+            "project".into(),
+            PathBuf::from("/project"),
+            Vec::new(),
+            Vec::new(),
+        ));
+        app.sidebar_state
+            .apply(&sidebar::SidebarAction::OpenRepository {
+                project_id: project,
+                repository: PathBuf::from("/project"),
+            });
+        // Mark the project freshly read so regaining visibility arms its next
+        // periodic refresh deadline rather than leaving an immediate read in flight.
+        app.refresh_ui.schedule.started(project, Instant::now());
+
+        // Without an occlusion report, watching tracks focus and non-main windows are ignored.
+        drop(app.update(Message::RefreshUi(Action::Occluded(other, false))));
+        assert_eq!(app.refresh_ui.occluded, None);
+        assert!(!app.refresh_ui.watching());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            0
+        );
+
+        drop(app.update(Message::RefreshUi(Action::Focused(main, true))));
+        assert!(app.refresh_ui.watching());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            1
+        );
+
+        // Once the platform reports the main window visible (not occluded),
+        // losing focus keeps periodic refresh and activity animations running,
+        // while `focused` itself still drops so notification unread state stays
+        // focus-driven.
+        drop(app.update(Message::RefreshUi(Action::Occluded(main, false))));
+        drop(app.update(Message::RefreshUi(Action::Focused(main, false))));
+        assert!(!app.refresh_ui.focused);
+        assert!(app.refresh_ui.watching());
+        assert!(crate::ui_controls::activity_animates());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            1
+        );
+
+        // Occluding stops periodic refresh and animations even if focused.
+        drop(app.update(Message::RefreshUi(Action::Focused(main, true))));
+        drop(app.update(Message::RefreshUi(Action::Occluded(main, true))));
+        assert!(app.refresh_ui.focused);
+        assert!(!app.refresh_ui.watching());
+        assert!(!crate::ui_controls::activity_animates());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            0
+        );
+
+        // Unoccluding resumes watching even while unfocused.
+        drop(app.update(Message::RefreshUi(Action::Focused(main, false))));
+        drop(app.update(Message::RefreshUi(Action::Occluded(main, false))));
+        assert!(!app.refresh_ui.focused);
+        assert!(app.refresh_ui.watching());
+        assert!(crate::ui_controls::activity_animates());
+        assert_eq!(
+            cosmic::iced::advanced::subscription::into_recipes(app.refresh_subscription()).len(),
+            1
+        );
     }
 }

@@ -285,7 +285,7 @@ impl Cagents {
         } else {
             self.refresh_ui
                 .device_source_poll
-                .delay(self.refresh_ui.focused)
+                .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.poll(Instant::now() + wait);
     }
@@ -339,7 +339,7 @@ impl Cagents {
         } else {
             self.refresh_ui
                 .device_source_poll
-                .delay(self.refresh_ui.focused)
+                .delay(self.refresh_ui.watching())
         };
         self.refresh_ui.source_reload.expedite(now + delay);
     }

@@ -65,7 +65,11 @@ impl Cagents {
     /// the read back, rather than every few seconds. A pane out of sight
     /// reads what changed when it comes back into view.
     pub(super) fn automation_subscription(&self) -> Subscription<Message> {
-        if self.modal_is_open() || !self.automations_visible() || !self.automation_ui.read_owed() {
+        if self.refresh_ui.is_occluded()
+            || self.modal_is_open()
+            || !self.automations_visible()
+            || !self.automation_ui.read_owed()
+        {
             return Subscription::none();
         }
         match self.automation_ui.read_failures() {

@@ -105,7 +105,7 @@ impl Cagents {
             return Task::none();
         }
         let now = now_ms();
-        let focused = self.refresh_ui.focused;
+        let focused = self.refresh_ui.watching();
         let antigravity = self.antigravity_probes_needed();
         // Omp's accounts are read together, from its record.
         let omp_due =
@@ -512,6 +512,13 @@ impl Cagents {
         if !regained {
             return Task::none();
         }
+        self.accounts_watching_regained()
+    }
+
+    /// Refreshes account discovery and registry when the main window begins
+    /// watching again (regaining focus on compositors without occlusion, or
+    /// becoming unoccluded).
+    pub(in crate::app) fn accounts_watching_regained(&mut self) -> Task<Message> {
         self.account_ui.focus_discovery_pending = true;
         let discovery = if crate::device::is_remote() {
             Task::none() // reload_registry already refreshes remote CLI presence.
@@ -846,7 +853,8 @@ impl Cagents {
     }
 
     pub(super) fn arm_limit_wake(&mut self, id: &AccountId, now: Millis) -> Option<Task<Message>> {
-        if !self.refresh_ui.focused || !self.account_ui.probe_policy_ready(id, Trigger::Limit, now)
+        if !self.refresh_ui.watching()
+            || !self.account_ui.probe_policy_ready(id, Trigger::Limit, now)
         {
             return None;
         }
@@ -948,7 +956,7 @@ impl Cagents {
             return None;
         }
         self.refresh_login_watch(id, now);
-        let focused = self.refresh_ui.focused;
+        let focused = self.refresh_ui.watching();
         let cache = self.account_ui.cache.clone();
         let account = &self.account_ui.account(id)?.account;
         // Omp's accounts are asked about together, by reading its record.
@@ -1109,7 +1117,7 @@ impl Cagents {
     /// debounced. The reads a tick makes are too quick and too frequent to
     /// show.
     pub(super) fn read_omp(&mut self, trigger: Trigger, now: Millis) -> Option<Task<Message>> {
-        let focused = self.refresh_ui.focused;
+        let focused = self.refresh_ui.watching();
         let omp = &mut self.account_ui.omp;
         if !omp.due(trigger, now, focused) {
             return None;

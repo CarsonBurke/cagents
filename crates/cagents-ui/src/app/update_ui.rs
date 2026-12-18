@@ -1310,7 +1310,7 @@ impl Cagents {
         // own timescale rather than on the release check's. This needs no
         // instance gate: only an executable inside an installation tree, which
         // a source build never is, watches at all.
-        let installation = if self.update_ui.watch_installation && self.refresh_ui.focused {
+        let installation = if self.update_ui.watch_installation && self.refresh_ui.watching() {
             iced::time::every(INSTALLATION_INTERVAL)
                 .map(|_| Message::UpdateUi(Action::InspectInstallation))
         } else {
@@ -1367,7 +1367,7 @@ impl Cagents {
             };
             let about = if installed
                 && self.settings.check_for_updates
-                && self.refresh_ui.focused
+                && self.refresh_ui.watching()
                 && self.about_visible()
             {
                 // Restarts, and so asks again, each time About comes into
