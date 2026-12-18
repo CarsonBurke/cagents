@@ -2,9 +2,11 @@ use super::coordination::Coordinated;
 use super::*;
 use iced_accessibility::accesskit::Live;
 
+mod composer_view;
 mod runtime_view;
 mod schedule;
 mod transcript_memo;
+mod turn_view;
 pub(super) use schedule::{ScheduleStop, stop_prompt};
 pub(in crate::app) use schedule::{
     changes_at as schedule_changes_at, row_headline as schedule_row_headline,
