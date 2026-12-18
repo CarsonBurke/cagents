@@ -88,6 +88,12 @@ pub enum Action {
         card: CardId,
         key: WorkKey,
     },
+    /// Fold or unfold an open pull request's checks beneath its Work row
+    /// without opening or closing the review pane.
+    ToggleChecks {
+        card: CardId,
+        key: WorkKey,
+    },
     /// Open one check's details page.
     OpenCheck(Url),
     /// Open a listed pull request in the browser.
@@ -462,13 +468,14 @@ impl Cagents {
             Action::SaveMemory => self.pull_request_memory.save(),
             Action::MemorySaved(saved) => self.pull_request_memory.saved(saved),
             Action::Choose { card, key } => {
-                let (show, unfolded) = self.show_work(card, key.clone(), true);
-                // Pressing shown work again only folds its details; it
-                // opened where it is reviewed when they unfolded.
-                if !unfolded {
-                    return show;
-                }
+                let (show, _) = self.show_work(card, key.clone(), false);
                 Task::batch([show, self.review_work(card, &key)])
+            }
+            Action::ToggleChecks { card, key } => {
+                if let Some(state) = self.pull_request_inspector.conversations.get(&card) {
+                    state.toggle_details(&mut self.pull_request_inspector.choices, key);
+                }
+                Task::none()
             }
             Action::ToggleMerged(_) => {
                 self.context_sections.merged_shown = !self.context_sections.merged_shown;
@@ -1731,6 +1738,78 @@ mod tests {
         app.workspace = Cagents::rebuild_workspace(&app.durable);
         app.sync_pull_request_inspector();
         assert_eq!(app.pull_request_inspector.unread_review, None);
+    }
+
+    /// Pressing a shown pull request with checks reviews it on every press
+    /// (one press, not two), while `ToggleChecks` folds or unfolds its checks
+    /// without opening or disturbing review.
+    #[test]
+    fn every_press_of_a_shown_pull_request_with_checks_reviews_it_while_toggle_folds_checks() {
+        let (
+            mut app,
+            Panes {
+                conversation, chat, ..
+            },
+        ) = conversation_app();
+        app.sync_pull_request_inspector();
+        let repository = GitHubRepoKey::new("listed-inspector.invalid", None, "o", "r").unwrap();
+        let mut action = listed(conversation, 1, &[(7, Relation::Created)], true);
+        let Action::Conversation(conversation::Watch::Listed { list, .. }) = &mut action else {
+            unreachable!("listed lists");
+        };
+        let row = &mut Arc::get_mut(list).unwrap().pull_requests[0];
+        row.pull_request = Some(crate::work::PullRequest {
+            number: 7,
+            title: "Add checks toggle".into(),
+            url: row.url(),
+            state: crate::work::PullRequestState::Open,
+            draft: false,
+            head_oid: String::new(),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: String::new(),
+            read: None,
+        });
+        row.checks = vec![crate::work::Check {
+            name: "ci".into(),
+            workflow: String::new(),
+            state: crate::work::CheckState::Passed,
+            url: String::new(),
+        }];
+        drop(app.handle_pull_request_ui(action));
+        let key = WorkKey::PullRequest {
+            repository,
+            number: 7,
+        };
+        let waiting = sidebar::ActiveWorktreeKey {
+            project_id: ProjectId::new(),
+            worktree_id: crate::model::WorktreeId::new(),
+            canonical_path: PathBuf::from("/repo/other"),
+        };
+        // First and second presses both review (one press to reopen after closing).
+        for _ in 0..2 {
+            app.pull_request_inspector.unread_review = Some((chat, waiting.clone()));
+            drop(app.handle_pull_request_ui(Action::Choose {
+                card: chat,
+                key: key.clone(),
+            }));
+            assert_eq!(
+                app.pull_request_inspector.unread_review, None,
+                "every Choose press reviews the pull request"
+            );
+        }
+        // ToggleChecks folds checks without disturbing pending review state.
+        app.pull_request_inspector.unread_review = Some((chat, waiting.clone()));
+        drop(app.handle_pull_request_ui(Action::ToggleChecks {
+            card: chat,
+            key: key.clone(),
+        }));
+        assert_eq!(
+            app.pull_request_inspector.unread_review,
+            Some((chat, waiting)),
+            "ToggleChecks only folds checks without opening review"
+        );
     }
 
     /// The chosen work's changes sit beneath its row, rather than in a

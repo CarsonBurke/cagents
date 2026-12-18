@@ -533,18 +533,42 @@ impl State {
         choices.0.get(&self.conversation?)
     }
 
-    /// Chooses `key` to show, unfolding its details. Choosing it again while
-    /// it is `shown_open` folds or unfolds them instead, when it has any.
-    /// Returns whether its details are unfolded now, so a press that folds
-    /// them asks for nothing more; a press on work with none to fold always
-    /// unfolds.
-    pub(super) fn choose(&self, choices: &mut Choices, key: WorkKey, shown_open: bool) -> bool {
+    /// Chooses `key` to show, unfolding its details when it was not already
+    /// chosen. When `toggle` is set and `key` is already chosen and shown,
+    /// folds or unfolds its details instead; otherwise preserves the row's
+    /// current details state so reopening a review never unexpectedly flips
+    /// hidden checks back open.
+    pub(super) fn choose(&self, choices: &mut Choices, key: WorkKey, toggle: bool) -> bool {
         let Some(conversation) = self.conversation else {
             return false;
         };
-        let folds = shown_open && self.has_details(&key);
+        let folds = toggle && self.has_details(&key);
         match choices.0.get_mut(&conversation) {
             Some(chosen) if chosen.key == key && folds => {
+                chosen.details = !chosen.details;
+                chosen.details
+            }
+            Some(chosen) if chosen.key == key => chosen.details,
+            _ => {
+                choices
+                    .0
+                    .insert(conversation, Chosen { key, details: true });
+                true
+            }
+        }
+    }
+
+    /// Folds or unfolds `key`'s checks beneath its Work row independently of
+    /// opening the review pane.
+    pub(super) fn toggle_details(&self, choices: &mut Choices, key: WorkKey) -> bool {
+        let Some(conversation) = self.conversation else {
+            return false;
+        };
+        if !self.has_details(&key) {
+            return false;
+        }
+        match choices.0.get_mut(&conversation) {
+            Some(chosen) if chosen.key == key => {
                 chosen.details = !chosen.details;
                 chosen.details
             }
@@ -1234,22 +1258,14 @@ struct RowParts<'a> {
 
 impl RowParts<'_> {
     /// The row's accessible name, which says what the row draws and what it
-    /// shows on hover. Pressing a shown pull request again folds or unfolds
-    /// its details, which nothing on the row draws, so it says which; only
-    /// the press that unfolds them opens it for review again.
-    fn described(&self, work: Work<'_>, marked: bool, details: bool) -> String {
+    /// shows on hover. Checks have their own toggle button on the row, so
+    /// every press of the row itself reviews the work.
+    fn described(&self, _work: Work<'_>, marked: bool, _details: bool) -> String {
         let spoken = &self.spoken;
-        let shown = match work.pull_request() {
-            Some(row) if marked && lists_checks(row) => {
-                let press = if details {
-                    "hide its checks"
-                } else {
-                    "review it and list its checks"
-                };
-                format!("{spoken}, shown below, press to {press}")
-            }
-            _ if marked => format!("{spoken}, shown below"),
-            _ => format!("Show {spoken}"),
+        let shown = if marked {
+            format!("{spoken}, shown below")
+        } else {
+            format!("Show {spoken}")
         };
         std::iter::once(shown)
             .chain(
@@ -1509,7 +1525,23 @@ fn work_row<'a>(
         Some((row.number, review.then(|| open(row)).flatten(), browser))
     });
     let region = crate::ui_controls::hover_reveal::Region::new();
-    let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(3);
+    let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(4);
+    if let Some(pr) = work.pull_request().filter(|row| lists_checks(row)) {
+        let (icon, label) = if marked && details {
+            (Icon::ChevronUp, format!("Hide checks for #{}", pr.number))
+        } else {
+            (Icon::ChevronDown, format!("Show checks for #{}", pr.number))
+        };
+        actions.push(
+            crate::ui_controls::icon_button(icon, label)
+                .dense()
+                .on_press(Action::ToggleChecks {
+                    card,
+                    key: work.key(),
+                })
+                .into(),
+        );
+    }
     if let Some(candidate) = &candidate {
         actions.push(
             crate::ui_controls::icon_button(
@@ -3015,16 +3047,22 @@ mod tests {
             state.details_open(choices, work[0])
         };
         assert!(!open(&state, &choices), "shown by default, folded");
-        assert!(state.choose(&mut choices, key.clone(), true), "unfolded");
+        assert!(state.choose(&mut choices, key.clone(), false), "unfolded");
         assert!(open(&state, &choices));
+        // Choosing it again leaves its checks open so every row press reviews.
         assert!(
-            !state.choose(&mut choices, key.clone(), true),
-            "a press that folds asks for nothing more"
+            state.choose(&mut choices, key.clone(), false),
+            "every row press keeps checks as-is and reviews"
         );
-        assert!(!open(&state, &choices), "chosen again while shown folds");
-        // Choosing it while its changes are closed is asking to see it all.
-        assert!(state.choose(&mut choices, key.clone(), false));
         assert!(open(&state, &choices));
+        // The dedicated checks toggle folds and unfolds checks independently.
+        assert!(!state.toggle_details(&mut choices, key.clone()));
+        assert!(!open(&state, &choices), "toggle hides checks");
+        // Choosing while hidden preserves hidden checks instead of popping them back open.
+        assert!(!state.choose(&mut choices, key.clone(), false));
+        assert!(!open(&state, &choices));
+        assert!(state.toggle_details(&mut choices, key.clone()));
+        assert!(open(&state, &choices), "toggle shows checks again");
     }
 
     /// The conversation's own worktree stays listed while none of its work
@@ -3318,12 +3356,12 @@ mod tests {
         );
         assert_eq!(
             parts.described(work, true, false),
-            "Change 9, draft, #9, shown below, press to review it and list its checks, \
+            "Change 9, draft, #9, shown below, \
              4 files changed, Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
         assert_eq!(
             parts.described(work, true, true),
-            "Change 9, draft, #9, shown below, press to hide its checks, \
+            "Change 9, draft, #9, shown below, \
              4 files changed, Checks: 1 running, Review required, 2 uncommitted changes, +8 −17, +120 −30 lines in the pull request"
         );
 
