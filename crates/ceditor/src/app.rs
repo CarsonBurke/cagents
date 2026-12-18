@@ -15,7 +15,9 @@ use cagents_ui_kit::settings_widgets::{Setting, field as settings_field, group a
 use cagents_ui_kit::{
     design,
     editor::language::DocumentLanguage,
-    editor_assistance::{self, AttachmentState, DocumentUpdate, OpenDocument, RoutedEvent},
+    editor_assistance::{
+        self, AttachmentState, OpenDocument, RoutedEvent, RuntimeEventOutcome, RuntimeEventPolicy,
+    },
     lsp::{LspDocumentId, LspEvent, LspManager, LspPosition},
     pull_request_review::{self, ReviewSource},
     repository_widget::{

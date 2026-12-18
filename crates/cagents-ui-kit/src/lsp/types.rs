@@ -454,6 +454,14 @@ impl PartialEq for LspDelivery {
 }
 
 impl LspDelivery {
+    #[cfg(test)]
+    pub(crate) fn active_for_test() -> Self {
+        Self(Arc::new(DeliveryState {
+            active: AtomicBool::new(true),
+            session: None,
+        }))
+    }
+
     pub(super) fn active(&self) -> bool {
         self.0.active.load(Ordering::Acquire)
             && self

@@ -57,7 +57,9 @@ mod ingress;
 mod inspector_place;
 mod inspector_toolbar;
 mod phone_ui;
-use crate::editor_assistance::{self, DocumentUpdate, OpenDocument, RoutedEvent};
+use crate::editor_assistance::{
+    self, OpenDocument, RoutedEvent, RuntimeEventOutcome, RuntimeEventPolicy,
+};
 use crate::file_manager;
 #[cfg(test)]
 use crate::file_manager::open_system_url_with_opener;
@@ -252,7 +254,7 @@ use crate::{
     instance,
     lifecycle::{LifecycleAction, LifecycleBudget, LifecycleManager},
     location::SanitizedLocation,
-    lsp::{LspCoordinates, LspDocumentId, LspError, LspEvent, LspManager, LspPosition, LspStatus},
+    lsp::{LspCoordinates, LspDocumentId, LspEvent, LspManager, LspPosition, LspStatus},
     model::{
         CardId, CardKind, CardState, Existence, Exposure, HostSessionProof, LaunchRecipe,
         ProjectId, ProjectKind, ProjectState, RepositoryView, Residency, RuntimeError,

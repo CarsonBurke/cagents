@@ -8,8 +8,8 @@ use std::path::Path;
 
 use crate::{
     lsp::{
-        LocationKind, LspCompletionItem, LspDiagnostic, LspDocumentId, LspEvent, LspLanguage,
-        LspLocation, LspManager, LspPosition, LspRequestId, LspStatus, LspTextEdit,
+        LocationKind, LspCompletionItem, LspDiagnostic, LspDocumentId, LspError, LspEvent,
+        LspLanguage, LspLocation, LspManager, LspPosition, LspRequestId, LspStatus, LspTextEdit,
         shift_diagnostics,
     },
     model::CardId,
@@ -79,6 +79,49 @@ pub enum DocumentUpdate {
     Diagnostics,
     Completions(Vec<LspCompletionItem>),
     Other(LspEvent),
+}
+
+/// Shell-specific presentation policy passed into
+/// [`AttachmentState::apply_runtime_event`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RuntimeEventPolicy {
+    /// Whether received completions open an inline popup (`cagents-ui`) or
+    /// populate the standalone completion list (`ceditor`).
+    pub inline_completion_popup: bool,
+    /// Whether hover requires the editor caret to still match the request
+    /// position when the response arrives.
+    pub hover_requires_caret_match: bool,
+}
+
+/// Outcome of routing one document-scoped [`LspEvent`] through
+/// [`AttachmentState::apply_runtime_event`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuntimeEventOutcome {
+    /// Diagnostics were accepted and applied to `runtime` (when supplied).
+    DiagnosticsUpdated { has_diagnostics: bool },
+    /// Completions were accepted and published to `runtime` (when supplied).
+    CompletionsApplied,
+    /// Hover arrived and was evaluated against `runtime` (when supplied).
+    HoverApplied,
+    /// Locations arrived and were stored in [`Results::locations`].
+    /// `definition_jump` is `Some` when an active go-to-definition navigation
+    /// request matched.
+    Locations {
+        kind: LocationKind,
+        definition_jump: Option<Vec<LspLocation>>,
+    },
+    /// Server status changed for this document.
+    Status(LspStatus),
+    /// Server progress changed (`Some(label)` while active, `None` when done).
+    Progress(Option<String>),
+    /// A non-cancelled request failed.
+    RequestFailed(LspError),
+    /// The buffer desynchronized; standing answers, diagnostics, and runtime
+    /// overlays have already been cleared.
+    Desynced(LspError),
+    /// No shell action needed (unmatched document, stale response, cancelled
+    /// request, or resource telemetry).
+    Ignored,
 }
 
 /// One buffer's language-server results, with the buffer version each describes.
@@ -477,6 +520,116 @@ impl AttachmentState {
         runtime.set_editor_diagnostics(Vec::new());
         runtime.set_editor_hover(None, None);
         runtime.dismiss_editor_results();
+    }
+
+    /// Routes one document-scoped [`LspEvent`] through completion-intent
+    /// reconciliation, version/request guards, and runtime presentation updates,
+    /// returning the remaining shell-level outcome.
+    pub fn apply_runtime_event(
+        &mut self,
+        card: CardId,
+        manager: &mut LspManager,
+        event: LspEvent,
+        policy: RuntimeEventPolicy,
+        runtime: Option<&mut RepositoryRuntime>,
+    ) -> RuntimeEventOutcome {
+        if self.document != Some(event.document()) {
+            return RuntimeEventOutcome::Ignored;
+        }
+        if let Some(rt) = runtime.as_deref() {
+            self.reconcile_runtime_completion(manager, rt);
+        }
+        let update = self.apply_event(manager, event, || {
+            runtime
+                .as_deref()
+                .and_then(RepositoryRuntime::cursor_position)
+        });
+        match update {
+            None => RuntimeEventOutcome::Ignored,
+            Some(DocumentUpdate::Diagnostics) => {
+                if let Some(rt) = runtime {
+                    rt.set_editor_diagnostics(self.results.diagnostics.clone());
+                }
+                RuntimeEventOutcome::DiagnosticsUpdated {
+                    has_diagnostics: !self.results.diagnostics.is_empty(),
+                }
+            }
+            Some(DocumentUpdate::Completions(items)) => {
+                if let Some(rt) = runtime {
+                    self.apply_completions_for_runtime(
+                        card,
+                        items,
+                        policy.inline_completion_popup,
+                        rt,
+                    );
+                }
+                RuntimeEventOutcome::CompletionsApplied
+            }
+            Some(DocumentUpdate::Other(event)) => match event {
+                LspEvent::RootDiscovered { .. }
+                | LspEvent::Diagnostics { .. }
+                | LspEvent::Completion { .. }
+                | LspEvent::Resources { .. } => RuntimeEventOutcome::Ignored,
+                LspEvent::Hover {
+                    request, markdown, ..
+                } => {
+                    if let Some(rt) = runtime {
+                        self.apply_hover_for_runtime(
+                            request,
+                            markdown.as_deref(),
+                            policy.hover_requires_caret_match,
+                            rt,
+                        );
+                    }
+                    RuntimeEventOutcome::HoverApplied
+                }
+                LspEvent::Locations {
+                    kind,
+                    items,
+                    request,
+                    ..
+                } => {
+                    let definition_jump = (kind == LocationKind::Definition
+                        && self.accept_navigation(request))
+                    .then(|| items.clone());
+                    self.results.locations = Some((kind, items));
+                    RuntimeEventOutcome::Locations {
+                        kind,
+                        definition_jump,
+                    }
+                }
+                LspEvent::Status { status, .. } => RuntimeEventOutcome::Status(status),
+                LspEvent::Progress { progress, .. } => {
+                    let label = (!progress.done).then(|| {
+                        let detail = progress
+                            .title
+                            .or(progress.message)
+                            .unwrap_or_else(|| progress.token.clone());
+                        match progress.percentage {
+                            Some(percent) => format!("{detail} ({percent}%)"),
+                            None => detail,
+                        }
+                    });
+                    RuntimeEventOutcome::Progress(label)
+                }
+                LspEvent::RequestFailed { error, .. } => {
+                    if matches!(error, LspError::Cancelled) {
+                        RuntimeEventOutcome::Ignored
+                    } else {
+                        RuntimeEventOutcome::RequestFailed(error)
+                    }
+                }
+                LspEvent::DocumentDesynced { error, .. } => {
+                    if let Some(rt) = runtime {
+                        self.apply_desync_for_runtime(rt);
+                    } else {
+                        self.invalidate_answers();
+                        self.clear_diagnostics();
+                    }
+                    RuntimeEventOutcome::Desynced(error)
+                }
+            },
+        }
     }
 
     /// A definition response can trigger navigation only once, for its request.
