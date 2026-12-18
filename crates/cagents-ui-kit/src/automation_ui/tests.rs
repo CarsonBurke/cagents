@@ -3247,7 +3247,20 @@ fn the_system_pause_is_the_last_since_it_was_enabled() {
             None,
             "{user:?}"
         );
+        assert_eq!(
+            system_pause(&events(&[(Cause::Moved, false), (user, false)])),
+            None,
+            "moving while off never implies a system pause after {user:?}"
+        );
     }
+    assert_eq!(
+        system_pause(&events(&[
+            (Cause::Moved, false),
+            (Cause::ProjectClosed, false),
+        ])),
+        Some(Cause::ProjectClosed),
+        "moving while off preserves an earlier system pause cause"
+    );
     assert_eq!(
         system_pause(&events(&[
             (Cause::Edited, false),

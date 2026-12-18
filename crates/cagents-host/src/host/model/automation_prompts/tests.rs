@@ -473,7 +473,7 @@ fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_t
     assert_eq!(after.revision, stranded.revision + 1);
     assert_eq!(after.execution_revision, after.revision);
     assert_eq!(after.definition.agent.target.repository, other);
-    // The move, at its revision, is what the close did to it.
+    // The move records a receipt at its revision without implying a pause.
     let receipt = registry
         .automation_audit(everywhere.id, None, 1)
         .unwrap()
@@ -482,8 +482,9 @@ fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_t
     assert_ne!(Some(&receipt), before_move.first());
     assert_eq!(
         (receipt.cause, receipt.enabled, receipt.revision),
-        (LifecycleCause::ProjectClosed, true, after.revision)
+        (LifecycleCause::Moved, true, after.revision)
     );
+    assert_eq!(receipt.cause.pause_reason(), None);
     assert!(registry.stranded_automations().unwrap().is_empty());
     assert!(
         registry
@@ -503,6 +504,66 @@ fn one_answering_in_every_project_moves_when_its_project_closes_and_stops_with_t
             .unwrap()
             .created
     );
+}
+
+#[test]
+fn moving_an_every_project_automation_while_off_records_a_lifecycle_receipt() {
+    use crate::automations::LifecycleCause;
+    let (mut registry, directory, target) = fixture();
+    let other = directory.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    registry
+        .apply(&ModelEdit::OpenProject {
+            repository: other.clone(),
+            name: "Other".into(),
+            kind: ProjectKind::Folder,
+        })
+        .unwrap();
+
+    let everywhere = registry
+        .add_builtin(
+            PERMISSION_REVIEWER_ID,
+            builtin::default(PERMISSION_REVIEWER, target.clone()).unwrap(),
+            identity(),
+            Legacy {
+                enabled: false,
+                ..Legacy::default()
+            },
+            100,
+        )
+        .unwrap();
+    assert!(!everywhere.enabled);
+
+    registry
+        .apply(&ModelEdit::CloseProject {
+            repository: target.repository.clone(),
+        })
+        .unwrap();
+    let stranded = registry.automation(everywhere.id).unwrap();
+    assert!(!stranded.enabled);
+
+    let mut moved = stranded.definition.clone();
+    moved.agent.target = Target {
+        repository: other.clone(),
+        directory: other.clone(),
+        placement: None,
+    };
+    let after = registry
+        .move_automation(everywhere.id, stranded.revision, moved, 120, identity())
+        .unwrap();
+    assert!(!after.enabled);
+    assert_eq!(after.revision, stranded.revision + 1);
+
+    let receipt = registry
+        .automation_audit(everywhere.id, None, 1)
+        .unwrap()
+        .events[0]
+        .clone();
+    assert_eq!(
+        (receipt.cause, receipt.enabled, receipt.revision),
+        (LifecycleCause::Moved, false, after.revision)
+    );
+    assert_eq!(receipt.cause.pause_reason(), None);
 }
 
 #[test]
