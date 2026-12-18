@@ -477,6 +477,8 @@ mod tests {
             assert!(worker_host.control_gate().try_shared().is_some());
             drop(worker_host.account_reservations().lock().unwrap());
             worker_host.agent_activity_wake().notify();
+            let _ = worker_host.agent_observer();
+            assert!(worker_host.agent_probes().running().is_empty());
             worker_host
                 .services()
                 .set_schedules_failed(Some("db unavailable".into()));

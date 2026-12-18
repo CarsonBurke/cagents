@@ -506,14 +506,9 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
     let Some(host) = host.upgrade() else {
         return Outcome::Failed;
     };
-    let (gate, observer, probes) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        (
-            Arc::clone(&state.control_gate),
-            Arc::clone(&state.agent_observer),
-            Arc::clone(&state.agent_probes),
-        )
-    };
+    let gate = Arc::clone(host.control_gate());
+    let observer = Arc::clone(host.agent_observer());
+    let probes = Arc::clone(host.agent_probes());
     let current = || {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         !state.shutting_down
@@ -883,7 +878,7 @@ mod tests {
             ("CLAUDE_CONFIG_DIR".into(), home.to_str().unwrap().into()),
         ]);
         let host = super::super::account_lifecycle::tests::host();
-        let probes = Arc::clone(&host.lock().unwrap().agent_probes);
+        let probes = Arc::clone(host.agent_probes());
 
         let lease = admit(&host, &probes, &process).expect("no reservation");
         assert_eq!(probes.running().len(), 1);

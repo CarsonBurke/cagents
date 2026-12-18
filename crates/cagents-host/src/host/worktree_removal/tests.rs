@@ -273,7 +273,7 @@ fn an_agent_observation_in_the_worktree_is_waited_for_and_refuses_its_removal_if
         .set_execution_registry(Some(Arc::new(Mutex::new(
             super::super::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap(),
         ))));
-    let probes = Arc::clone(&host.lock().unwrap().agent_probes);
+    let probes = Arc::clone(host.agent_probes());
     let probe = |directory: PathBuf| super::super::activity::Probe {
         working_directory: directory,
         environment: BTreeMap::new(),

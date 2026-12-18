@@ -159,7 +159,7 @@ impl Reservation {
     pub(super) fn ensure_unoccupied(&self, host: &SharedHost) -> Result<(), String> {
         // An agent observation running in the worktree was admitted before
         // this reservation, since later ones are refused. Wait for it to end.
-        let probes = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).agent_probes);
+        let probes = Arc::clone(host.agent_probes());
         let inside = probes
             .running()
             .into_iter()
