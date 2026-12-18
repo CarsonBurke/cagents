@@ -16,7 +16,7 @@ use std::{
 use cagents_browser::{
     agent::Profile,
     protocol::{self as wire, Event, PaneId, PdfFetchState, Request, Size},
-    transport::Channel,
+    transport::{self, Channel},
 };
 
 const PDF: &[u8] = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n%%EOF\n";
@@ -131,7 +131,7 @@ impl Host {
         ));
         let _ = std::fs::remove_dir_all(&profile);
         let (ours, theirs) = Channel::pair().unwrap();
-        let theirs: std::os::fd::OwnedFd = theirs.into();
+        let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cagents-browser"));
         command

@@ -71,7 +71,7 @@ impl Host {
     ) -> Self {
         let profile = profile.to_path_buf();
         let (ours, theirs) = Channel::pair().unwrap();
-        let theirs: std::os::fd::OwnedFd = theirs.into();
+        let theirs = transport::above_stdio(theirs.into()).unwrap();
         let number = theirs.as_raw_fd();
         let mut command = Command::new(env!("CARGO_BIN_EXE_cagents-browser"));
         command
