@@ -1389,6 +1389,11 @@ impl Cagents {
         if self.refuse_workspace_write() {
             return Task::none();
         }
+        let scope = self
+            .active_workspace
+            .clone()
+            .and_then(|active| self.open_checkout_channel_for_new_pane(&active))
+            .unwrap_or_else(Task::none);
         let card_id = CardId::new();
         let browser_id = BrowserId::new();
         let session = BrowserSession {
@@ -1478,7 +1483,10 @@ impl Cagents {
                 ViewportUpdate::unchanged()
             });
         self.persist();
-        self.apply_viewport(update, true, DurableChange::None)
+        Task::batch([
+            scope,
+            self.apply_viewport(update, true, DurableChange::None),
+        ])
     }
 
     #[cfg(not(target_os = "linux"))]
