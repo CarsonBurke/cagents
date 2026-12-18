@@ -15,6 +15,7 @@ Inspect, trust, and prepare a worktree's setup from the command line (add
 ```sh
 cagents work setup show                           # inspect plan, SHA-256 fingerprint, and trust
 cagents work setup trust --fingerprint SHA256     # approve exact setup commands for this clone
+cagents work setup untrust                        # revoke recorded setup trust for this clone
 cagents work setup prepare .worktrees/my-feature  # copy approved files and print the setup command
 cagents work setup run .worktrees/my-feature      # copy approved files and run trusted setup commands
 cagents work setup prepare .worktrees/my-feature --skip
@@ -26,6 +27,9 @@ cagents work setup prepare .worktrees/my-feature --skip
   Git config (`cagents.worktreeSetupTrust`). Pass `--fingerprint` from `show` to
   guard against edits between review and approval. Hosted agent sessions are
   refused so an agent cannot grant trust on your behalf.
+- `cagents work setup untrust` removes `cagents.worktreeSetupTrust` from local
+  Git config so future setup runs require explicit re-approval. Hosted agent
+  sessions are refused.
 - `cagents work setup prepare <WORKTREE>` copies approved untracked files safely
   with permission and ACL preservation and outputs the prepared shell recipe
   without running repository commands implicitly.
