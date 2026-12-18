@@ -324,15 +324,25 @@ mod tests {
         assert!(!notices(&app).contains("keyring isn't available"));
         drop(app.update(Message::BrowserImport(Action::Cancel)));
 
-        // A profile that asks while a dialog is open is offered when the
-        // page next shows.
-        drop(app.update(Message::BrowserImport(Action::Open)));
+        // A profile that asks while an unrelated modal is open is offered when
+        // the page next shows.
+        app.transient_work_close = Some(window::Id::unique());
         drop(app.handle_browser_event(card, BrowserEvent::OfferImport(ImportOffer::KeyringLost)));
-        assert!(!notices(&app).contains("keyring isn't available"));
-        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        assert!(!app.browser_import.open());
+        app.transient_work_close = None;
         drop(app.handle_browser_event(card, visible()));
         assert!(notices(&app).contains("keyring isn't available"));
         drop(app.update(Message::BrowserImport(Action::Cancel)));
+
+        // A profile that asks while the import dialog is already open (e.g.
+        // opened from Settings) answers and clears the pending offer so it
+        // does not reopen the next time a page shows (#8094).
+        drop(app.update(Message::BrowserImport(Action::Open)));
+        drop(app.handle_browser_event(card, BrowserEvent::OfferImport(ImportOffer::KeyringLost)));
+        assert_eq!(app.browser_import.offer, None);
+        drop(app.update(Message::BrowserImport(Action::Cancel)));
+        drop(app.handle_browser_event(card, visible()));
+        assert!(!app.browser_import.open());
     }
 }
 
@@ -520,6 +530,7 @@ impl Cagents {
         match action {
             Action::Open => {
                 if self.browser_import.busy() {
+                    self.acknowledge_browser_import_offer();
                     return Task::none();
                 }
                 if let Some(reason) = self.browser_unavailable_reason() {
@@ -529,16 +540,10 @@ impl Cagents {
                     );
                     return Task::none();
                 }
+                let had_offer = self.browser_import.offer.is_some();
                 self.browser_import.reason = self.browser_import.offer.take();
-                if self.browser_import.reason.is_some()
-                    && let Some(CardRuntime::Browser(browser)) = self
-                        .cards
-                        .values()
-                        .find(|card| matches!(card, CardRuntime::Browser(_)))
-                {
-                    // The profile asks again at the next launch if this
-                    // doesn't reach it.
-                    let _ = browser.handle.import_offered();
+                if had_offer {
+                    self.notify_browser_import_offered();
                 }
                 self.browser_import.phase = Phase::Intro;
                 self.browser_import.confirm_cancel = false;
@@ -802,6 +807,7 @@ impl Cagents {
             Action::Finished(generation, result)
                 if generation == self.browser_import.generation =>
             {
+                self.acknowledge_browser_import_offer();
                 self.browser_import.confirm_cancel = false;
                 self.browser_import.phase = Phase::Finished(match result {
                     Ok(report) => summary(Summary {
@@ -848,6 +854,24 @@ impl Cagents {
             && !self.device_ui.open
             && self.chat_ui.image_dialog.is_none()
             && self.terminal_paste.is_none()
+    }
+
+    fn notify_browser_import_offered(&self) {
+        if let Some(CardRuntime::Browser(browser)) = self
+            .cards
+            .values()
+            .find(|card| matches!(card, CardRuntime::Browser(_)))
+        {
+            // The profile asks again at the next launch if this
+            // doesn't reach it.
+            let _ = browser.handle.import_offered();
+        }
+    }
+
+    fn acknowledge_browser_import_offer(&mut self) {
+        if self.browser_import.offer.take().is_some() {
+            self.notify_browser_import_offered();
+        }
     }
 
     pub(super) fn browser_import_dialog(&self) -> Option<Element<'_, Message>> {
