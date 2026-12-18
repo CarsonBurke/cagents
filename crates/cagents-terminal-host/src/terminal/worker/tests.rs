@@ -463,12 +463,15 @@ fn completed_retirement_waits_for_exact_holder_exit_and_authenticated_receipt() 
     let exact_bytes = fs::read(&receipt).unwrap();
     let saved = receipt.with_extension("closed.saved");
     fs::rename(&receipt, &saved).unwrap();
+    // Once the exact pinned holder has exited, its discovery record is absent,
+    // and no receipt exists on disk, the dead holder can never publish one, so
+    // retirement settles instead of blocking shutdown/upgrade forever (#8135).
     assert!(
         matches!(
             handle.completed_retirement(&source, &proof),
-            TerminalRetirement::Retained(_)
+            TerminalRetirement::Released
         ),
-        "exit alone is not the registered receipt"
+        "dead pinned holder with absent discovery and missing receipt must settle"
     );
     assert_eq!(
         handle.close_with_receipt(&source, &proof),

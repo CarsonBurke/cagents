@@ -871,23 +871,23 @@ impl TerminalHandle {
             }
             Ok(true) => {
                 if let Some(record) = self.holder_identity() {
+                    let proof_matches = source.id == record.terminal
+                        && source.continuity.live_proof().is_some_and(|issued| {
+                            issued.is_complete() && issued.boot_id == record.boot
+                        })
+                        && record.boot == proof.boot_id
+                        && (record.application == crate::instance::APPLICATION_ID
+                            || self
+                                .inner
+                                .published
+                                .original_holder_role
+                                .get()
+                                .is_some_and(|role| role.matches(record, proof)));
                     if self.completed_without_status().is_some() {
                         // This exact worker observed both process pins and
                         // confirmed terminal cleanup. The dead holder cannot
                         // write a receipt. This proof lives only on the handle.
-                        if source.id != record.terminal
-                            || source.continuity.live_proof().is_none_or(|issued| {
-                                !issued.is_complete() || issued.boot_id != record.boot
-                            })
-                            || record.boot != proof.boot_id
-                            || (record.application != crate::instance::APPLICATION_ID
-                                && self
-                                    .inner
-                                    .published
-                                    .original_holder_role
-                                    .get()
-                                    .is_none_or(|role| !role.matches(record, proof)))
-                        {
+                        if !proof_matches {
                             return TerminalRetirement::Retained(
                                 "The terminal cleanup proof does not match this source".into(),
                             );
@@ -906,9 +906,23 @@ impl TerminalHandle {
                         self.inner.published.original_holder_role.get(),
                     ) {
                         Ok(true) => TerminalRetirement::Released,
-                        Ok(false) => TerminalRetirement::Retained(
-                            "The exact original holder cleanup receipt is unavailable".into(),
-                        ),
+                        Ok(false) => {
+                            // Once the exact pinned holder has exited, its
+                            // discovery record is absent, and no receipt file
+                            // exists, the dead holder can never publish one.
+                            if proof_matches {
+                                match super::super::holder::cleanup::dead_holder_missing_receipt_settled(
+                                    record, proof,
+                                ) {
+                                    Ok(true) => return TerminalRetirement::Released,
+                                    Ok(false) => {}
+                                    Err(error) => return TerminalRetirement::Retained(error),
+                                }
+                            }
+                            TerminalRetirement::Retained(
+                                "The exact original holder cleanup receipt is unavailable".into(),
+                            )
+                        }
                         Err(error) => TerminalRetirement::Retained(error),
                     }
                 } else {
