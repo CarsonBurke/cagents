@@ -970,6 +970,9 @@ pub(super) fn reopen_parked(
         return Ok(None);
     }
     let successor = resume(host, &registry, &agent, source)?;
+    if successor.id != id {
+        super::state::forget_deliberate_close(host, id);
+    }
     let handle = live_chat(host, &successor)
         .ok_or("The reopened conversation's provider is no longer running")?;
     Ok(Some((successor.id, handle)))

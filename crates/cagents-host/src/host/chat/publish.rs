@@ -1716,6 +1716,20 @@ pub(super) fn start_publishing(
         drop(state);
         drop(retired);
         drop(publication_store);
+        // Reopening a previously stopped/parked conversation withdraws any
+        // deliberate-close record so a later unexpected loss is still caught (#8051).
+        let mut extra = Vec::new();
+        if let Some((original, _, _)) = direct_resume
+            && original.source.id != id
+        {
+            extra.push(original.source.id);
+        }
+        if let Some(reconnect) = reconnect
+            && reconnect.previous_id() != id
+        {
+            extra.push(reconnect.previous_id());
+        }
+        super::super::state::forget_deliberate_close_for_reopened(host, id, extra);
         let previous_park = if parked_codex_direct {
             direct_resume.map(|(original, _, _)| &original.source)
         } else {

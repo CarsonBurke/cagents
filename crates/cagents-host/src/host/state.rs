@@ -25,8 +25,9 @@ pub(in crate::host) use upgrade::restore_upgrade_with_process_fixture;
 use upgrade::*;
 pub(super) use upgrade::{
     DeliberateClose, PairedCodex, RestoredUpgrade, confirmed_preparation_refusal, finish_upgrade,
-    prepare_preserving_upgrade, prepare_upgrade, preservation_directory_refusal,
-    restore_orphaned_holders, restore_orphaned_holders_preserving, restore_upgrade_with_digest,
+    forget_deliberate_close, forget_deliberate_close_for_reopened, prepare_preserving_upgrade,
+    prepare_upgrade, preservation_directory_refusal, restore_orphaned_holders,
+    restore_orphaned_holders_preserving, restore_upgrade_with_digest,
     retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
     stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
 };
@@ -953,6 +954,8 @@ pub(crate) struct HostState {
     pub(super) account_lifecycle: super::account_lifecycle::Reservations,
     pub(super) worktree_removals: super::worktree_removal::Reservations,
     upgrade: Option<PreparedUpgrade>,
+    /// Explicit conversation closure ends the need to retain its issued pane aliases.
+    pub(super) unconfirmed_deliberate_closes: BTreeMap<TerminalId, (uuid::Uuid, u64)>,
     pub(super) upgrade_chats: BTreeMap<TerminalId, Vec<crate::upgrade::handoff::ChatSource>>,
     pub(super) chat_resolutions: BTreeMap<ClientId, super::chat::upgrade_resolution::Attempt>,
     pub(super) history_retirement: Option<std::sync::mpsc::SyncSender<()>>,
@@ -1232,6 +1235,7 @@ impl HostState {
             agent_probes: Arc::default(),
             control_gate: Arc::default(),
             upgrade: None,
+            unconfirmed_deliberate_closes: BTreeMap::new(),
             upgrade_chats: BTreeMap::new(),
             chat_resolutions: BTreeMap::new(),
             history_retirement: None,
@@ -1603,6 +1607,7 @@ impl HostState {
         self.chat_work_instances.remove(&id);
         self.execution.remove_console_run_read(id);
         self.stopped_automation_chats.remove(&id);
+        self.unconfirmed_deliberate_closes.remove(&id);
         self.direct_chat_resumes.remove(&id);
         self.exited_queue_archive
             .get()

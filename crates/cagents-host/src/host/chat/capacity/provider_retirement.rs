@@ -399,7 +399,11 @@ impl Retirement {
                 .handle
                 .try_stop_if_idle(self.candidate.generation, detached)
         };
-        drop(stopping);
+        if retired.is_err() {
+            stopping.defer_until_settled();
+        } else {
+            drop(stopping);
+        }
         match retired {
             Ok(true) => {
                 if self.candidate.outdated_actor {
@@ -523,7 +527,11 @@ fn retire_exited_outdated(
         &fence,
         detached,
     );
-    drop(stopping);
+    if retired.is_err() {
+        stopping.defer_until_settled();
+    } else {
+        drop(stopping);
+    }
     match retired {
         Ok(true) => {
             tracing::info!(chat = %id, "retired an already-stopped outdated retained actor helper");
@@ -992,6 +1000,29 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             "a conversation still listed is not accounted as closed"
         );
 
+        // An unconfirmed remote stop keeps its record until the proxy reports
+        // either a newer running state (withdrawing it) or closure (keeping it) (#8051).
+        let unconfirmed =
+            DeliberateClose::record(&host, source.id, CloseReason::IdleProvider).unwrap();
+        let running_handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let recorded_gen = running_handle.observe_next_update();
+        unconfirmed.defer_until_settled();
+        assert!(
+            handed.closed_on_purpose(),
+            "unconfirmed stop keeps its deliberate-close record while unsettled"
+        );
+        crate::host::chat::changed(
+            &Arc::downgrade(&host),
+            source.id,
+            crate::chat::runtime::Update::Observed {
+                generation: recorded_gen + 1,
+            },
+        );
+        assert!(
+            !handed.closed_on_purpose(),
+            "a newer running observation withdraws the unconfirmed deliberate-close record"
+        );
+
         let mut sweep = Sweep::default();
         let now = agent_execution::now() + UNKNOWN_CACHE_IDLE.as_millis() as u64;
         sweep.collect(&host, now);
@@ -1032,6 +1063,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             panic!("the original conversation did not reopen");
         };
         let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        assert!(
+            !handed.closed_on_purpose(),
+            "reopening a parked conversation withdraws its earlier deliberate-close record (#8051)"
+        );
         assert_eq!(
             handle.confirmed_session_id().as_deref(),
             Some(conversation.as_str())

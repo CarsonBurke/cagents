@@ -2629,6 +2629,7 @@ fn restore_actor_inner(
     state.inventory_changed();
     drop(state);
     drop(retired);
+    super::super::state::forget_deliberate_close_for_reopened(host, id, []);
     handle.wake_retained_outcomes();
     super::super::state::retire_unattached_upgrade_chat(host, id);
     Ok(response)

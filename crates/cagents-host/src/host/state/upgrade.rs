@@ -2553,6 +2553,96 @@ impl<'a> DeliberateClose<'a> {
         };
         Ok(Self { host, id, recorded })
     }
+
+    /// Keeps the retired record in place when a remote stop attempt returned
+    /// an unconfirmed error (for example a lost helper reply), so a stop that
+    /// actually took effect is not reported as a lost conversation. The host's
+    /// observation handler settles the record once the proxy publishes either
+    /// a closed/unlisted state (keeping it) or a newer running state
+    /// (withdrawing it) (#8051).
+    pub(in crate::host) fn defer_until_settled(mut self) {
+        if !self.recorded {
+            return;
+        }
+        {
+            let mut state = self.host.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(record) = state.chats.get(&self.id)
+                && super::super::chat::lists_chat_record(&state, record)
+            {
+                let instance = record.execution_instance;
+                let generation = record.handle.observe_next_update();
+                state
+                    .unconfirmed_deliberate_closes
+                    .insert(self.id, (instance, generation));
+            }
+        }
+        self.recorded = false;
+    }
+}
+
+/// Withdraws any deliberate-close record for `id` (for example after an
+/// unconfirmed stop is proved still running, or when a stopped/parked
+/// conversation reopens) so a later unexpected loss is still reported (#8051).
+pub(in crate::host) fn forget_deliberate_close(host: &SharedHost, id: TerminalId) {
+    {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        state.unconfirmed_deliberate_closes.remove(&id);
+    }
+    let withdrawn = deliberate_close_evidence(host)
+        .and_then(|store| store.map_or(Ok(()), |store| store.forget_retired(id)));
+    if let Err(error) = withdrawn {
+        tracing::warn!(session = %id, %error, "could not withdraw the record of a conversation left open");
+    }
+}
+
+/// Withdraws any deliberate-close record for a reopened conversation `id`, any
+/// explicitly known predecessor IDs in `extra`, and any predecessors recorded
+/// for `id` in the workspace model registry (#8051).
+pub(in crate::host) fn forget_deliberate_close_for_reopened(
+    host: &SharedHost,
+    id: TerminalId,
+    extra: impl IntoIterator<Item = TerminalId>,
+) {
+    let mut ids = vec![id];
+    ids.extend(extra);
+    let has_unconfirmed = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        for target in &ids {
+            state.unconfirmed_deliberate_closes.remove(target);
+        }
+        !state.unconfirmed_deliberate_closes.is_empty()
+    };
+    let store = match deliberate_close_evidence(host) {
+        Ok(store) => store,
+        Err(error) => {
+            tracing::warn!(session = %id, %error, "could not read deliberate-close evidence on reopen");
+            None
+        }
+    };
+    if store.is_none() && !has_unconfirmed {
+        return;
+    }
+    if let Ok(registry) = crate::host::workspace::writer(host)
+        && let Ok(predecessors) = registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session_predecessors(id)
+    {
+        ids.extend(predecessors);
+    }
+    if has_unconfirmed {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        for target in &ids {
+            state.unconfirmed_deliberate_closes.remove(target);
+        }
+    }
+    if let Some(store) = store {
+        for target in ids {
+            if let Err(error) = store.forget_retired(target) {
+                tracing::warn!(session = %target, %error, "could not withdraw deliberate-close record on reopen");
+            }
+        }
+    }
 }
 
 impl Drop for DeliberateClose<'_> {
@@ -2572,11 +2662,7 @@ impl Drop for DeliberateClose<'_> {
         if !running {
             return;
         }
-        let withdrawn = deliberate_close_evidence(self.host)
-            .and_then(|store| store.map_or(Ok(()), |store| store.forget_retired(self.id)));
-        if let Err(error) = withdrawn {
-            tracing::warn!(session = %self.id, %error, "could not withdraw the record of a conversation left open");
-        }
+        forget_deliberate_close(self.host, self.id);
     }
 }
 
