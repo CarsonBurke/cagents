@@ -115,10 +115,8 @@ impl Reservation {
     ) -> Result<Self, ProtocolError> {
         super::client::ensure_control_open(host)?;
         let scope = Arc::new(Scope::capture(path).map_err(refusal)?);
-        let (gate, map) = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            (state.control_gate.clone(), state.worktree_removals.clone())
-        };
+        let gate = Arc::clone(host.control_gate());
+        let map = Arc::clone(host.worktree_removals());
         let writer = gate
             .exclusive_when_free_until(std::time::Instant::now() + patience)
             .ok_or_else(super::control_gate::busy)?;
@@ -363,12 +361,8 @@ fn existing_ancestors(path: &Path) -> Result<BTreeSet<(u64, u64)>, String> {
 }
 
 fn scopes(host: &SharedHost) -> Vec<Arc<Scope>> {
-    let map = host
+    host.worktree_removals()
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .worktree_removals
-        .clone();
-    map.lock()
         .unwrap_or_else(|p| p.into_inner())
         .values()
         .cloned()

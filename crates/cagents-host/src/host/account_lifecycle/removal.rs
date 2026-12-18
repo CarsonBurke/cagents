@@ -264,12 +264,8 @@ pub(in crate::host) fn admit_pane_edit(
         } => std::slice::from_ref(pane),
         _ => return Ok(()),
     };
-    let map = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .account_lifecycle
-        .clone();
-    let homes = map
+    let homes = host
+        .account_lifecycle()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .values()

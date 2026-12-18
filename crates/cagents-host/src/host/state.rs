@@ -137,6 +137,8 @@ pub(crate) struct HostLock {
     agent_activity_wake: Arc<super::activity::Wake>,
     agent_observer: Arc<crate::agent::observe::Observer>,
     agent_probes: Arc<super::activity::Probes>,
+    account_lifecycle: super::account_lifecycle::Reservations,
+    worktree_removals: super::worktree_removal::Reservations,
 }
 
 impl HostLock {
@@ -154,6 +156,8 @@ impl HostLock {
         let agent_activity_wake = Arc::clone(&state.agent_activity_wake);
         let agent_observer = Arc::clone(&state.agent_observer);
         let agent_probes = Arc::clone(&state.agent_probes);
+        let account_lifecycle = Arc::clone(&state.account_lifecycle);
+        let worktree_removals = Arc::clone(&state.worktree_removals);
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -169,6 +173,8 @@ impl HostLock {
             agent_activity_wake,
             agent_observer,
             agent_probes,
+            account_lifecycle,
+            worktree_removals,
         }
     }
 
@@ -234,6 +240,14 @@ impl HostLock {
 
     pub(in crate::host) fn agent_probes(&self) -> &Arc<super::activity::Probes> {
         &self.agent_probes
+    }
+
+    pub(in crate::host) fn account_lifecycle(&self) -> &super::account_lifecycle::Reservations {
+        &self.account_lifecycle
+    }
+
+    pub(in crate::host) fn worktree_removals(&self) -> &super::worktree_removal::Reservations {
+        &self.worktree_removals
     }
 }
 

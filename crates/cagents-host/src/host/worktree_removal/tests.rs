@@ -296,3 +296,24 @@ fn an_agent_observation_in_the_worktree_is_waited_for_and_refuses_its_removal_if
     drop(stuck);
     reservation.ensure_unoccupied(&host).unwrap();
 }
+
+#[test]
+fn reservation_checks_do_not_block_on_host_mutex() {
+    let (_root, worktree) = tree();
+    let host = host();
+    let _guard = host.lock().unwrap();
+    let check_host = Arc::clone(&host);
+    let check_path = worktree.clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        ensure_outside(&check_host, &check_path).unwrap();
+        admit(&check_host, &crate::terminal_ipc::ClientRequest::Shutdown).unwrap();
+        super::super::account_lifecycle::ensure_idle(&check_host).unwrap();
+        super::super::account_lifecycle::ensure_paths(&check_host, [check_path]).unwrap();
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("account_lifecycle and worktree_removal checks must not serialize on HostMutex");
+    worker.join().unwrap();
+}

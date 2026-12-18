@@ -368,11 +368,7 @@ impl Reservation {
     ) -> Result<Self, ProtocolError> {
         let gate = Arc::clone(host.control_gate());
         super::client::ensure_control_open(host)?;
-        let map = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .account_lifecycle
-            .clone();
+        let map = Arc::clone(host.account_lifecycle());
         let homes = accounts
             .iter()
             .map(|account| {
@@ -1103,12 +1099,8 @@ pub(super) fn reserve_restore(
     };
     let restoring = || {
         target.is_some_and(|target| {
-            let map = host
+            host.account_lifecycle()
                 .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .account_lifecycle
-                .clone();
-            map.lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .values()
                 .any(|reserved| reserved.restores == Some(target))
@@ -1167,12 +1159,8 @@ pub(super) fn ensure_paths(
     host: &SharedHost,
     paths: impl IntoIterator<Item = PathBuf>,
 ) -> Result<(), ProtocolError> {
-    let map = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .account_lifecycle
-        .clone();
-    let mut reserved: Vec<_> = map
+    let mut reserved: Vec<_> = host
+        .account_lifecycle()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .values()
@@ -1337,12 +1325,11 @@ fn require_absolute_roots(
 }
 
 fn reservations_active(host: &SharedHost) -> bool {
-    let map = host
+    !host
+        .account_lifecycle()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .account_lifecycle
-        .clone();
-    !map.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+        .is_empty()
 }
 
 /// Legacy adopted terminals have no newly observed process environment or cwd.
@@ -1376,12 +1363,8 @@ pub(super) fn ensure_update(host: &SharedHost, proposed: &Registry) -> Result<()
 }
 
 pub(super) fn ensure_idle(host: &SharedHost) -> Result<(), ProtocolError> {
-    let map = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .account_lifecycle
-        .clone();
-    if map
+    if host
+        .account_lifecycle()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .values()
