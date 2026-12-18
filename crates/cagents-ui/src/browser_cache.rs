@@ -34,7 +34,8 @@ pub(crate) fn prune(cache: &Path, now: SystemTime) {
             continue;
         };
         // A handoff can renew expiry before releasing the shared lock.
-        let old = directory.try_lock().is_ok()
+        let locked = directory.try_lock().is_ok();
+        let old = locked
             && directory
                 .metadata()
                 .and_then(|metadata| metadata.modified())
@@ -45,6 +46,9 @@ pub(crate) fn prune(cache: &Path, now: SystemTime) {
             let _ = fs::remove_dir_all(entry.path());
         } else {
             privatize_cached_files(&entry.path());
+        }
+        if locked {
+            let _ = directory.unlock();
         }
     }
 }
