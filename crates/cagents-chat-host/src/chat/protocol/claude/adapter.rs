@@ -87,9 +87,13 @@ impl Adapter for Claude {
             .values()
             .map(|ended| ended.deadline)
             .chain(self.idle_result_deadline())
+            .chain(self.stranded_deadline())
             .min()
     }
     fn expire_outcome(&mut self, now: Instant) -> Option<Step> {
+        if let Some(step) = self.expire_stranded_agent(now) {
+            return Some(step);
+        }
         if self.idle_result_deadline().is_some_and(|at| at <= now) {
             self.idle_result = None;
             if let Some(step) = self.expire_idle_prompt() {
@@ -851,6 +855,7 @@ impl Adapter for Claude {
             }
         }
         self.reconcile_waiting_agents(&mut step);
+        self.review_stranded_agents(Instant::now());
         let live = self.background_tasks();
         if live != self.published_background_tasks {
             self.published_background_tasks = live;

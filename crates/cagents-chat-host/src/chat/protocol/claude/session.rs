@@ -3501,12 +3501,25 @@ impl Claude {
             .filter_map(|task| task["task_id"].as_str())
             .map(str::to_owned)
             .collect::<HashSet<_>>();
+        for task in tasks {
+            if let (Some(id), Some(parent)) =
+                (task["task_id"].as_str(), task["parent_task_id"].as_str())
+            {
+                self.task_parent(id, parent);
+            }
+        }
         // A task that is not activity, such as a watcher, keeps nothing waiting.
-        let launchers = tasks
+        let activity = tasks
             .iter()
-            .filter(|task| task["ambient"].as_bool() != Some(true))
+            .filter(|task| task["ambient"].as_bool() != Some(true));
+        let launchers = activity
+            .clone()
             .filter_map(|task| task["parent_task_id"].as_str())
             .collect::<HashSet<_>>();
+        self.level_activity = activity
+            .filter_map(|task| task["task_id"].as_str())
+            .map(str::to_owned)
+            .collect();
         let Some(previous) = self.background_level.replace(live.clone()) else {
             return;
         };
@@ -3573,6 +3586,152 @@ impl Claude {
                 Err(()) => {}
             }
         }
+    }
+
+    /// Remember that `parent` started `task`, as the newest link. Past the
+    /// bound, the oldest link no live work leads through goes first: a helper
+    /// paused on its work reports nothing, so its link to the agent it serves
+    /// is refreshed by nothing either.
+    pub(super) fn task_parent(&mut self, task: &str, parent: &str) {
+        if task == parent {
+            return;
+        }
+        self.task_parents.retain(|(known, _)| known != task);
+        self.task_parents.push_back((task.into(), parent.into()));
+        if self.task_parents.len() <= MAX_TOOLS {
+            return;
+        }
+        let mut in_use = HashSet::new();
+        for live in &self.level_activity {
+            let mut at = live.as_str();
+            while in_use.insert(at.to_owned()) {
+                match self.task_parents.iter().find(|(known, _)| known == at) {
+                    Some((_, parent)) => at = parent,
+                    None => break,
+                }
+            }
+        }
+        let stale = self
+            .task_parents
+            .iter()
+            .position(|(known, _)| !in_use.contains(known))
+            .unwrap_or(0);
+        self.task_parents.remove(stale);
+    }
+
+    /// The task an agent runs as: Claude Code names an agent's task by the
+    /// agent ID it gave the agent.
+    fn agent_task(&self, tool: &str) -> Option<&str> {
+        self.agent_task_calls
+            .iter()
+            .rev()
+            .find(|(known, _)| known == tool)
+            .map(|(_, task)| task)
+            .or_else(|| {
+                self.agent_calls
+                    .iter()
+                    .rev()
+                    .find(|(_, known)| known == tool)
+                    .map(|(agent, _)| agent)
+            })
+            .map(String::as_str)
+    }
+
+    /// Whether `task`, or work it started at any depth, is activity in the
+    /// last level.
+    fn level_holds(&self, task: &str) -> bool {
+        self.level_activity.iter().any(|live| {
+            let mut at = live.as_str();
+            // Each step goes one task further up; a cycle can't outlast them.
+            for _ in 0..=self.task_parents.len() {
+                if at == task {
+                    return true;
+                }
+                match self.task_parents.iter().find(|(known, _)| known == at) {
+                    Some((_, parent)) => at = parent,
+                    None => return false,
+                }
+            }
+            false
+        })
+    }
+
+    /// Give each agent waiting on its own background work, none of which the
+    /// level still holds, until [`STRANDED_AGENT_GRACE`] to be resumed.
+    /// Claude Code resumes one when its work reports back, so between levels
+    /// the agent can be briefly absent with nothing to wait on. One whose work
+    /// was stopped, or that never resumes, would otherwise wait forever and
+    /// keep its conversation at work.
+    pub(super) fn review_stranded_agents(&mut self, now: Instant) {
+        if self.background_level.is_none() {
+            // Nothing says what is still running.
+            self.stranded_agents.clear();
+            return;
+        }
+        let waiting = self.waiting_agents.iter().cloned().collect::<Vec<_>>();
+        self.stranded_agents
+            .retain(|tool, _| waiting.contains(tool));
+        for tool in waiting {
+            // An agent whose task isn't known can't be followed in the level.
+            let Some(task) = self.agent_task(&tool) else {
+                self.stranded_agents.remove(&tool);
+                continue;
+            };
+            if self.level_holds(task) {
+                self.stranded_agents.remove(&tool);
+            } else if !self.stranded_agents.contains_key(&tool)
+                // Only work the level was seen to attribute to the agent says
+                // it is gone: a version that names no task's parent says
+                // nothing of whose work is left.
+                && self.task_parents.iter().any(|(_, parent)| parent == task)
+            {
+                self.stranded_agents
+                    .insert(tool, now + STRANDED_AGENT_GRACE);
+            }
+        }
+    }
+
+    pub(super) fn stranded_deadline(&self) -> Option<Instant> {
+        self.stranded_agents.values().min().copied()
+    }
+
+    /// End the agent whose grace ran out first, if one has, as one that
+    /// stopped without reporting: a notice that arrives later still says how
+    /// it went, and a resumed run works again.
+    pub(super) fn expire_stranded_agent(&mut self, now: Instant) -> Option<Step> {
+        let tool = self
+            .stranded_agents
+            .iter()
+            .filter(|(_, at)| **at <= now)
+            .min_by_key(|(_, at)| **at)
+            .map(|(tool, _)| tool.clone())?;
+        self.stranded_agents.remove(&tool);
+        let mut step = Step::default();
+        let Some(task) = self
+            .agent_task(&tool)
+            .filter(|_| self.waiting_agents.contains(&tool))
+            .map(str::to_owned)
+        else {
+            return Some(step);
+        };
+        self.unreported_agents.retain(|known| known != &tool);
+        self.unreported_agents.push_back(tool.clone());
+        if self.unreported_agents.len() > MAX_TOOLS {
+            self.unreported_agents.pop_front();
+        }
+        self.update_task_agent(
+            &task,
+            Some(&tool),
+            false,
+            Some(ToolStatus::Ended),
+            ToolStatus::Ended,
+            Some(STRANDED),
+            &mut step,
+        );
+        self.reconcile_waiting_agents(&mut step);
+        // It has stopped waiting whether or not its row changed.
+        self.waiting_agents.remove(&tool);
+        Some(step)
     }
 
     /// Keep how a task ended for a launch acknowledgement still to come.

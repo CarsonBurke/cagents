@@ -89,6 +89,11 @@ const STOP_REPLY_GRACE: Duration = Duration::from_secs(5);
 /// the settings again sends a fresh read rather than waiting on it.
 const PERMISSION_READ_GRACE: Duration = Duration::from_secs(30);
 const IDLE_RESULT_GRACE: Duration = Duration::from_secs(5);
+/// How long an agent waiting on its own background work may go without any
+/// of that work left in Claude Code's level before it counts as ended. Claude
+/// Code resumes an agent within a level or two of its last task ending; one it
+/// doesn't resume by then won't report again.
+const STRANDED_AGENT_GRACE: Duration = Duration::from_secs(120);
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
 /// How much of each recorded background task's summary a restored history
@@ -1488,6 +1493,16 @@ struct Claude {
     /// until the first one. A task that leaves it is no longer running,
     /// whether or not its own notification arrived.
     background_level: Option<HashSet<String>>,
+    /// The tasks in that level that are activity, unlike a watcher: what an
+    /// agent can be waiting on.
+    level_activity: HashSet<String>,
+    /// The task that started each task Claude Code reported, oldest first, at
+    /// any depth, so work started by a waiting agent's helper still counts as
+    /// that agent's.
+    task_parents: VecDeque<(String, String)>,
+    /// Waiting agents with no work of their own left in the level, with when
+    /// each counts as ended unless Claude Code resumes it first.
+    stranded_agents: HashMap<String, Instant>,
     /// Every task seen to start and not yet to end, of any type, for the
     /// count before Claude Code reports its level. Oldest first. A
     /// conversation reset keeps them: they belong to the process.
@@ -2884,6 +2899,7 @@ impl TaskNotice {
 const WAITING_ON_BACKGROUND: &str =
     "Waiting on its own background work; the result so far may be interim";
 const ENDED_UNREPORTED: &str = "Stopped running without reporting how it went";
+const STRANDED: &str = "Its background work ended, but it never reported back";
 const REPORTS_ELSEWHERE: &str = "Continued by another agent, which gets its result";
 const WAITING_SUMMARY: &str = "is waiting on its own background work";
 /// How Claude Code 2.1.296 words the same pause, for an agent that can hand
@@ -4585,6 +4601,9 @@ impl Claude {
             "background_tasks_changed" => self.background_level(frame, step),
             "task_started" | "task_progress" | "task_notification" | "task_updated" => {
                 let task = required(frame, "task_id")?;
+                if let Some(parent) = frame["parent_task_id"].as_str() {
+                    self.task_parent(task, parent);
+                }
                 // A worker's helper, or work a helper started: its own
                 // transcript shows it.
                 if self.nested_tasks.contains(task)

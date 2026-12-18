@@ -15046,6 +15046,212 @@ fn work_that_leaves_the_background_level_without_a_notice_stops_running() {
     assert_eq!(agent.detail, "");
 }
 
+/// A background agent that completes while a command of its own still runs,
+/// as `Lead`'s conversation reports it, with its own task `a-worker`.
+fn lead_with_agent_waiting_on_its_command() -> Lead {
+    let mut lead = Lead::default();
+    lead.receive(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m","role":"assistant","content":[
+        {"type":"tool_use","id":"agent","name":"Agent","input":{"description":"Review","prompt":"Review","run_in_background":true}}]}}),
+    );
+    lead.receive(background_level(
+        json!([{"task_id":"a-worker","task_type":"local_agent","description":"Review"}]),
+    ));
+    lead.receive(agent_task_started());
+    lead.receive(
+        json!({"type":"user","uuid":"r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"agent",
+        "content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-worker"}]}]},
+        "tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-worker"}}),
+    );
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn"}));
+    lead.receive(background_level(json!([
+        {"task_id":"a-worker","task_type":"local_agent","description":"Review"},
+        {"task_id":"b-cmd","task_type":"local_bash","description":"Watch CI","parent_task_id":"a-worker"}
+    ])));
+    lead.receive(
+        json!({"type":"system","subtype":"task_started","uuid":"c","session_id":"00000000-0000-4000-8000-000000000001","task_id":"b-cmd",
+        "tool_use_id":"inner","task_type":"local_bash","description":"Watch CI","is_backgrounded":true,
+        "owned_by_subagent":true,"parent_task_id":"a-worker"}),
+    );
+    lead.receive(
+        json!({"type":"system","subtype":"task_notification","uuid":"n","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-worker",
+        "tool_use_id":"agent","status":"completed","output_file":"/tmp/o","summary":"I'll report once CI finishes."}),
+    );
+    lead.receive(background_level(json!([
+        {"task_id":"b-cmd","task_type":"local_bash","description":"Watch CI","parent_task_id":"a-worker"}
+    ])));
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+    lead
+}
+
+fn background_level(tasks: Value) -> Value {
+    json!({"type":"system","subtype":"background_tasks_changed","uuid":"l","session_id":"00000000-0000-4000-8000-000000000001","tasks":tasks})
+}
+
+fn agent_task_started() -> Value {
+    json!({"type":"system","subtype":"task_started","uuid":"s","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-worker",
+    "tool_use_id":"agent","task_type":"local_agent","description":"Review","is_backgrounded":true,"spawn_depth":1})
+}
+
+/// The reported defect: an agent waiting on its own work, which then ended
+/// without Claude Code resuming the agent, kept its conversation listed as
+/// working for hours after everything had finished.
+#[test]
+fn an_agent_whose_work_ends_without_resuming_it_stops_waiting() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    assert!(lead.snapshot.is_working());
+    // Its command still runs, so nothing is due.
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+
+    lead.receive(background_level(json!([])));
+    let deadline = lead.adapter.outcome_deadline().unwrap();
+    // Claude Code has its grace to resume the agent.
+    assert!(
+        lead.adapter
+            .expire_outcome(deadline - Duration::from_millis(1))
+            .is_none()
+    );
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+    let step = lead.adapter.expire_outcome(deadline).unwrap();
+    lead.snapshot.apply(step.events);
+    let agent = &lead.snapshot.subagents[0];
+    assert_eq!(agent.status, ToolStatus::Ended);
+    assert_eq!(agent.detail, STRANDED);
+    assert!(!lead.snapshot.is_working());
+    assert_eq!(lead.snapshot.activity(), crate::agent::ActivityState::Idle);
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+
+    // A notice that arrives late still says how it went.
+    lead.receive(
+        json!({"type":"system","subtype":"task_notification","uuid":"n2","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-worker",
+        "tool_use_id":"agent","status":"completed","output_file":"/tmp/o","summary":"CI passed."}),
+    );
+    let agent = &lead.snapshot.subagents[0];
+    assert_eq!(agent.status, ToolStatus::Succeeded);
+    assert_eq!(agent.detail, "");
+}
+
+#[test]
+fn an_agent_resumed_after_its_grace_works_again() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    lead.receive(background_level(json!([])));
+    let step = lead
+        .adapter
+        .expire_outcome(lead.adapter.outcome_deadline().unwrap())
+        .unwrap();
+    lead.snapshot.apply(step.events);
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 0, 0));
+
+    lead.receive(background_level(
+        json!([{"task_id":"a-worker","task_type":"local_agent","description":"Review"}]),
+    ));
+    lead.receive(agent_task_started());
+    assert_eq!(agent_counts(&lead.snapshot), (1, 0, 0, 0));
+    assert!(lead.snapshot.is_working());
+}
+
+/// Work started by a helper of the waiting agent, which has itself paused on
+/// that work, is still the agent's: the level lists it under the helper.
+#[test]
+fn an_agent_waiting_through_its_helper_is_not_stranded() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    lead.receive(
+        json!({"type":"system","subtype":"task_started","uuid":"h","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-helper",
+        "tool_use_id":"helper","task_type":"local_agent","description":"Helper","is_backgrounded":true,
+        "spawn_depth":2,"parent_task_id":"a-worker"}),
+    );
+    lead.receive(background_level(json!([
+        {"task_id":"b-deep","task_type":"local_bash","description":"Build","parent_task_id":"a-helper"}
+    ])));
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+
+    // A watcher is not work an agent waits on.
+    lead.receive(background_level(json!([
+        {"task_id":"b-watch","task_type":"monitor","description":"Watch","parent_task_id":"a-helper","ambient":true}
+    ])));
+    assert!(lead.adapter.outcome_deadline().is_some());
+}
+
+/// A version of Claude Code that names no task's parent says nothing of
+/// whose work is left, so an agent it reports waiting is not ended for its
+/// work's absence.
+#[test]
+fn an_agent_whose_work_is_never_attributed_is_not_stranded() {
+    let mut lead = Lead::default();
+    lead.receive(
+        json!({"type":"assistant","uuid":"a","message":{"id":"m","role":"assistant","content":[
+        {"type":"tool_use","id":"agent","name":"Agent","input":{"description":"Review","prompt":"Review","run_in_background":true}}]}}),
+    );
+    lead.receive(background_level(
+        json!([{"task_id":"a-worker","task_type":"local_agent","description":"Review"}]),
+    ));
+    lead.receive(agent_task_started());
+    lead.receive(
+        json!({"type":"user","uuid":"r","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"agent",
+        "content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-worker"}]}]},
+        "tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-worker"}}),
+    );
+    lead.receive(background_level(json!([
+        {"task_id":"a-worker","task_type":"local_agent","description":"Review"},
+        {"task_id":"b-cmd","task_type":"local_bash","description":"Watch CI"}
+    ])));
+    lead.receive(
+        json!({"type":"system","subtype":"task_notification","uuid":"n","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-worker",
+        "tool_use_id":"agent","status":"completed","output_file":"/tmp/o",
+        "summary":"I'll report once CI finishes. This agent is waiting on its own background work."}),
+    );
+    lead.receive(background_level(
+        json!([{"task_id":"b-cmd","task_type":"local_bash","description":"Watch CI"}]),
+    ));
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+    lead.receive(background_level(json!([])));
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+}
+
+/// A paused helper reports nothing, so its link to the agent it serves must
+/// outlast any number of other tasks' links while its work still runs.
+#[test]
+fn a_link_live_work_leads_through_outlasts_newer_links() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    lead.receive(
+        json!({"type":"system","subtype":"task_started","uuid":"h","session_id":"00000000-0000-4000-8000-000000000001","task_id":"a-helper",
+        "tool_use_id":"helper","task_type":"local_agent","description":"Helper","is_backgrounded":true,
+        "spawn_depth":2,"parent_task_id":"a-worker"}),
+    );
+    lead.receive(background_level(json!([
+        {"task_id":"b-deep","task_type":"local_bash","description":"Build","parent_task_id":"a-helper"}
+    ])));
+    for n in 0..MAX_TOOLS + 8 {
+        lead.adapter.task_parent(&format!("other-{n}"), "elsewhere");
+    }
+    assert_eq!(lead.adapter.task_parents.len(), MAX_TOOLS);
+    lead.adapter.review_stranded_agents(Instant::now());
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+}
+
+/// An agent that Claude Code resumes as its work reports back is never at
+/// risk of ending: in a recorded session, through two pauses and resumes, no
+/// waiting agent is ever left with nothing to wait on.
+#[test]
+fn a_recorded_resume_never_strands_its_agent() {
+    let mut adapter = Claude::default();
+    let mut snapshot = HistoryHarness::default();
+    let mut paused = 0;
+    for line in NESTED_AGENTS.lines() {
+        snapshot.apply(
+            adapter
+                .receive(serde_json::from_str(line).unwrap())
+                .unwrap()
+                .events,
+        );
+        paused += usize::from(adapter.waiting_agents.contains(LEVEL_ONE));
+        assert!(adapter.stranded_agents.is_empty(), "{line}");
+    }
+    assert!(paused > 0, "the recording pauses level one");
+    assert_eq!(snapshot.subagents[0].status, ToolStatus::Succeeded);
+}
+
 /// A background shell outlives the turn that started it without holding the
 /// conversation, so the snapshot says it is live for whatever would stop the
 /// provider and end it.
