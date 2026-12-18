@@ -323,11 +323,39 @@ def plan_prune(
     return worktree_decisions, branch_decisions, prunable_admin
 
 
+def find_stray_shots_dirs(repo: Path) -> list[str]:
+    """Return top-level untracked directories under `repo` whose sole content is an empty `shots/` folder."""
+    stray: list[str] = []
+    for entry in sorted(repo.iterdir(), key=lambda p: p.name):
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            children = list(entry.iterdir())
+        except OSError:
+            continue
+        if len(children) != 1 or children[0].name != "shots":
+            continue
+        shots = children[0]
+        if shots.is_symlink() or not shots.is_dir():
+            continue
+        try:
+            if any(shots.iterdir()):
+                continue
+        except OSError:
+            continue
+        tracked = run_git(repo, "ls-files", "--", entry.name, check=False)
+        if tracked.returncode != 0 or tracked.stdout.strip():
+            continue
+        stray.append(str(entry))
+    return stray
+
+
 def apply_prune(
     repo: Path,
     worktrees: list[WorktreeDecision],
     branches: list[BranchDecision],
     prunable_admin: list[str],
+    stray_shots: list[str] | None = None,
 ) -> None:
     for item in worktrees:
         if item.action != "remove":
@@ -348,6 +376,18 @@ def apply_prune(
             continue
         flag = "-d" if item.reason.startswith("merged into ") else "-D"
         run_git(repo, "branch", flag, item.branch, check=True)
+
+    for stray_path in stray_shots or []:
+        entry = Path(stray_path)
+        shots = entry / "shots"
+        if not entry.exists() or entry.is_symlink() or not entry.is_dir():
+            continue
+        if not shots.exists() or shots.is_symlink() or not shots.is_dir():
+            continue
+        if list(entry.iterdir()) != [shots] or any(shots.iterdir()):
+            raise RuntimeError(f"Refusing to remove {stray_path}: directory is no longer an empty shots/ wrapper")
+        shots.rmdir()
+        entry.rmdir()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -419,8 +459,9 @@ def main(argv: list[str] | None = None) -> int:
             keep_branches=keep_branches,
             include_gone=args.include_gone,
         )
+        stray_shots = find_stray_shots_dirs(repo)
         if args.apply:
-            apply_prune(repo, worktrees, branches, prunable_admin)
+            apply_prune(repo, worktrees, branches, prunable_admin, stray_shots)
     except RuntimeError as error:
         print(f"prune-worktrees: {error}", file=sys.stderr)
         return 1
@@ -432,6 +473,7 @@ def main(argv: list[str] | None = None) -> int:
             "worktrees": [asdict(item) for item in worktrees],
             "branches": [asdict(item) for item in branches],
             "prunable_admin": prunable_admin,
+            "stray_shots": stray_shots,
         }
         print(json.dumps(payload, indent=2))
         return 0
@@ -448,6 +490,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{'Pruned' if args.apply else 'Would prune'} stale worktree record: {path}")
     for item in deleted_br:
         print(f"{branch_verb} branch: {item.branch} [{item.reason}]")
+    for path in stray_shots:
+        print(f"{verb} stray shots directory: {path}")
 
     if args.verbose:
         for item in worktrees:
@@ -458,13 +502,14 @@ def main(argv: list[str] | None = None) -> int:
             if item.action == "keep":
                 print(f"Keep branch: {item.branch} [{item.reason}]")
 
-    if not removed_wt and not deleted_br and not prunable_admin:
+    if not removed_wt and not deleted_br and not prunable_admin and not stray_shots:
         print(f"Nothing to prune against {base_ref}.")
     elif not args.apply:
         print(
             f"Dry run complete against {base_ref}: "
             f"{len(removed_wt)} worktree(s), {len(deleted_br)} branch(es), "
-            f"{len(prunable_admin)} stale record(s). Re-run with --apply to remove."
+            f"{len(prunable_admin)} stale record(s), {len(stray_shots)} stray shots dir(s). "
+            "Re-run with --apply to remove."
         )
     return 0
 
