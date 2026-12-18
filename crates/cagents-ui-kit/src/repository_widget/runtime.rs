@@ -3057,11 +3057,14 @@ impl RepositoryRuntime {
         (*source != selected.path).then_some(source.as_path())
     }
 
-    /// The image the pane shows, every pixel of it as decoded for display.
+    /// The image the pane shows, every pixel of it as decoded for display;
+    /// not one whose diff is shown instead.
     #[must_use]
     pub fn shown_image(&self) -> Option<&crate::image_surface::TiledImage> {
         match &self.document {
-            DocumentState::Image { image, .. } => Some(image),
+            DocumentState::Image { image, .. } if self.source_surface == SourceSurface::Editor => {
+                Some(image)
+            }
             _ => None,
         }
     }

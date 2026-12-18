@@ -2574,7 +2574,7 @@ impl Cagents {
         card: CardId,
         event: &iced::keyboard::Event,
     ) -> Option<(Task<Message>, Projection)> {
-        let repeat = copy_press(event)?;
+        let repeat = cagents_ui_kit::image_clipboard::copy_press(event)?;
         Some(if repeat {
             (Task::none(), Projection::Unchanged)
         } else {
@@ -2612,7 +2612,7 @@ impl Cagents {
             // The toolbar shows the new zoom.
             return Some((task, Projection::Full));
         }
-        if let Some(repeat) = copy_press(event) {
+        if let Some(repeat) = cagents_ui_kit::image_clipboard::copy_press(event) {
             // A held chord copies once, and nothing is copied while the
             // picture is still being read.
             return Some(match image {
@@ -2640,26 +2640,6 @@ impl Cagents {
             _ => None,
         }
     }
-}
-
-/// Whether `event` presses the copy chord, the primary modifier alone with C
-/// wherever the layout puts it like the other primary-modifier chords, and
-/// if so whether it repeats a held press.
-fn copy_press(event: &iced::keyboard::Event) -> Option<bool> {
-    let iced::keyboard::Event::KeyPressed {
-        key: key @ iced::keyboard::Key::Character(_),
-        physical_key,
-        modifiers,
-        repeat,
-        ..
-    } = event
-    else {
-        return None;
-    };
-    (crate::settings::primary_alone(modifiers.control(), modifiers.alt(), modifiers.logo())
-        && !modifiers.shift()
-        && crate::interaction::latin_key(key, *physical_key) == Some('c'))
-    .then_some(*repeat)
 }
 
 /// Whether the picture `item` shows, whose preview couldn't be drawn, can

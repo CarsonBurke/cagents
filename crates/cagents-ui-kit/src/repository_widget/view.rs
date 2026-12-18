@@ -550,14 +550,6 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     // editor commands use a popover rather than clipping an icon rail.
     let primary_count = if editable { 2 } else { 1 };
     let mut overflow: Vec<_> = note_save_as.into_iter().collect();
-    if runtime.shown_image().is_some() {
-        overflow.push(
-            widget::button::text("Copy image")
-                .leading_icon(Icon::Copy)
-                .on_press(RepositoryAction::CopyImage { card })
-                .into(),
-        );
-    }
     overflow.extend(controls.drain(primary_count..));
     overflow.extend(secondary);
     overflow.extend(language_choice(card, runtime));
@@ -1137,6 +1129,15 @@ fn image_document_view<'a>(
             "Current image zoom",
         ),
         step(zoom.larger(), Icon::ZoomIn, "Zoom in").into(),
+        icon_button(
+            Icon::Copy,
+            crate::interaction::RichTip::new("Copy image").shortcut(format!(
+                "{}+C",
+                cagents::settings::ModifierNames::CURRENT.primary
+            )),
+        )
+        .on_press(RepositoryAction::CopyImage { card })
+        .into(),
     ];
 
     widget::column::with_children(vec![
@@ -1151,10 +1152,9 @@ fn image_document_view<'a>(
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .into(),
-        crate::interaction::context_menu(
-            image_surface_view(image.clone(), zoom),
-            image_context_menu(card),
-        ),
+        crate::interaction::context_menu_lazy(image_surface_view(image.clone(), zoom), move || {
+            image_context_menu(card)
+        }),
     ])
     .width(Length::Fill)
     .height(Length::Fill)
@@ -1173,9 +1173,9 @@ impl widget::menu::Action for CopyImageCommand {
     }
 }
 
-/// Copy image, with the chord that does the same over the focused pane.
-/// Where the clipboard cannot hold image data, choosing it says why, which a
-/// disabled entry could not.
+/// Copy image, with the chord that does the same over the focused pane, as
+/// the chat's image menu offers it. Where the clipboard cannot hold image
+/// data, choosing it says why, which a disabled entry could not.
 fn image_context_menu(card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>> {
     use widget::menu::{Item, KeyBind, key_bind::Modifier};
     let command = CopyImageCommand(card);

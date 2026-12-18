@@ -49,6 +49,9 @@ ignore = "0.4.25"
 # worktree opens in place instead of handing the reader to an external viewer.
 # Only the UI resolves it; the CLI and the daemon never parse a PDF.
 hayro = "0.7.1"
+# Streams a file pane's tiled image into PNG a row at a time for Copy image,
+# rather than first joining its tiles; already in the resolved graph through image.
+png = "0.18"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
 iced_accessibility = { git = "https://github.com/pop-os/libcosmic.git", rev = "caec74c2559924443f12fc6faf97a5bcefe6271d" }
 # The shell libcosmic runs on; named only to tell a lost display connection

@@ -711,6 +711,59 @@ impl Editor {
         )
     }
 
+    /// Copy image in tab `id`: the pixels it decoded to show the file,
+    /// encoded as PNG off the UI thread, with the image's menus closed.
+    pub(super) fn copy_image(&mut self, id: CardId) -> Task<Message> {
+        use cagents_ui_kit::image_clipboard;
+        let Some(tab) = self.tab_mut(id) else {
+            return Task::none();
+        };
+        let image = tab.runtime.shown_image().cloned();
+        let close = repository_task(
+            tab.runtime
+                .update(RepositoryAction::CloseToolbarOverflow { card: id }),
+        );
+        let Some(image) = image else {
+            self.notice = Some("That image is no longer shown. Open it again to copy it.".into());
+            return close;
+        };
+        if !image_clipboard::supported() {
+            self.notice = Some(image_clipboard::UNSUPPORTED.into());
+            return close;
+        }
+        self.clipboard_copy += 1;
+        let copy = self.clipboard_copy;
+        let encode = cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || image_clipboard::encode_tiles(&image))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()));
+            Message::ImageEncoded(copy, result)
+        });
+        Task::batch([close, encode])
+    }
+
+    /// Ctrl+C over a tab showing an image copies it, when no control took
+    /// the key.
+    pub(super) fn handle_image_copy_key(
+        &mut self,
+        event: &keyboard::Event,
+        captured: bool,
+    ) -> Option<Task<Message>> {
+        if captured || self.modal_open() {
+            return None;
+        }
+        let id = self.current()?.id;
+        self.current()?.runtime.shown_image()?;
+        let repeat = cagents_ui_kit::image_clipboard::copy_press(event)?;
+        Some(if repeat {
+            Task::none()
+        } else {
+            self.update(Message::Repository(RepositoryAction::CopyImage {
+                card: id,
+            }))
+        })
+    }
+
     pub(super) fn save_as(&mut self, id: CardId) -> Task<Message> {
         let Some(tab) = self.tab(id).filter(|tab| self.tab_is_untitled(tab)) else {
             return Task::none();

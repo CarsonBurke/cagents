@@ -391,6 +391,11 @@ impl RepositoryRuntime {
         }
         let path = file.path.clone();
         let reopening = self.selected.as_ref().is_some_and(|file| file.path == path);
+        // The file actions are the file's: another file's may have no More to
+        // hold them, which would keep it open unseen until one does.
+        if !reopening {
+            self.toolbar_overflow_open = false;
+        }
         // Reading the open file again keeps the reader's place in it, the
         // way a change on disk does.
         let place = reopening

@@ -1347,6 +1347,7 @@ fn editor() -> Editor {
         quick_open_generation: 0,
         notice: None,
         clipboard_read_failed: false,
+        clipboard_copy: 0,
         notices_open: false,
         file_dialog: None,
         checkout_dialog: None,
@@ -6897,4 +6898,38 @@ fn every_failed_session_entry_is_reported() {
     assert!(notice.starts_with("2 files or folders couldn't be opened"));
     assert!(notice.contains("/gone/one: missing"));
     assert!(notice.contains("/gone/two: missing"));
+}
+
+/// Copy image in a tab showing a picture copies the pixels the tab decoded,
+/// as PNG, and says so; an encode a later copy superseded copies nothing.
+#[test]
+fn copy_image_copies_the_pixels_a_tab_shows() {
+    let directory = git_fixture();
+    let root = directory.path();
+    image::RgbaImage::from_pixel(3, 2, image::Rgba([10, 20, 30, 200]))
+        .save(root.join("chart.png"))
+        .unwrap();
+    let mut app = editor();
+    let card = open_real_git(&mut app, root, Some("chart.png"));
+    assert!(app.tab(card).unwrap().runtime.shown_image().is_some());
+
+    let mut copied = None;
+    let task = app.update(Message::Repository(RepositoryAction::CopyImage { card }));
+    run_tasks_observing(&mut app, task, |message| {
+        if let Message::ImageEncoded(_, result) = message {
+            copied = Some(result.clone());
+        }
+    });
+    let png = copied.expect("the image is encoded").unwrap();
+    let decoded = image::load_from_memory_with_format(png.bytes(), image::ImageFormat::Png)
+        .unwrap()
+        .into_rgba8();
+    assert_eq!(decoded.dimensions(), (3, 2));
+    assert!(decoded.pixels().all(|pixel| pixel.0 == [10, 20, 30, 200]));
+    assert_eq!(app.notice.as_deref(), Some("Copied image"));
+
+    app.notice = None;
+    let stale = app.clipboard_copy - 1;
+    drop(app.update(Message::ImageEncoded(stale, Ok(png))));
+    assert_eq!(app.notice, None);
 }

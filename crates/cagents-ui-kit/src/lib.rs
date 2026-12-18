@@ -52,6 +52,7 @@ pub mod file_icon;
 pub mod file_manager;
 #[doc(hidden)]
 pub mod fingerprint;
+pub mod image_clipboard;
 pub mod image_surface;
 pub mod input_trace;
 pub mod inspector;

@@ -14793,18 +14793,22 @@ fn find_is_unavailable_over_a_diagram_preview() {
 
 /// The accessible names of the toolbar's always-visible controls.
 fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
+    element_labels(selected_file_toolbar(card, runtime).expect("a selected file has a toolbar"))
+}
+
+/// The accessible names in `element`, laid out at a desktop pane's size.
+fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = headless_renderer();
-    let mut toolbar = selected_file_toolbar(card, runtime).expect("a selected file has a toolbar");
-    let mut tree = Tree::new(toolbar.as_widget());
-    let node = toolbar.as_widget_mut().layout(
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(1200.0, 160.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(1200.0, 800.0)),
     );
     let nodes =
-        toolbar
+        element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
     nodes
@@ -15817,11 +15821,11 @@ fn the_empty_file_hint_names_where_this_window_lists_files() {
 }
 
 /// An image in a folder without Git has no comparison, staging or editor to
-/// list behind More, which used to open onto an empty popover. Copy image is
-/// there now, the way to an image on another device's clipboard; and a file
-/// with nothing behind More has no More.
+/// list behind More, which used to open onto an empty popover and offered no
+/// way to copy the picture, as from another device. Its own controls offer
+/// Copy image now, and a file with nothing behind More has no More.
 #[test]
-fn an_image_offers_copy_image_behind_more() {
+fn an_image_offers_copy_image_and_no_empty_more() {
     use crate::editor::{ImageTile, ReadOnlyReason};
     let card = CardId::new();
     let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "chart.png");
@@ -15846,16 +15850,21 @@ fn an_image_offers_copy_image_behind_more() {
         }),
     }));
     assert!(runtime.shown_image().is_some());
-    // Copy image is all there is behind More here.
-    let labels = toolbar_labels(card, &runtime);
+    let labels = element_labels(view(card, &runtime));
     assert!(
-        labels.iter().any(|label| label == "More file actions"),
+        labels.iter().any(|label| label == "Copy image"),
         "{labels:?}"
     );
-    drop(runtime.update(RepositoryAction::ToggleToolbarOverflow { card }));
-    // The application copies it; the pane only closes its menu.
+    assert!(
+        !labels.iter().any(|label| label == "More file actions"),
+        "{labels:?}"
+    );
+    // The application copies it; the pane has nothing of its own to do.
     drop(runtime.update(RepositoryAction::CopyImage { card }));
-    assert!(!runtime.toolbar_overflow_open);
+
+    // Over the image's diff, the picture shown is not this one.
+    runtime.source_surface = SourceSurface::Diff;
+    assert!(runtime.shown_image().is_none());
 
     let (mut binary, identity) = RepositoryRuntime::selection_fixture(card, "blob.bin");
     binary.directory_only = true;
