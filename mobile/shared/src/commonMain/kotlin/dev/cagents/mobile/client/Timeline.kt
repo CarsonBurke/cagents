@@ -382,73 +382,153 @@ internal fun summary(steps: List<Item>, glyph: StepGlyph): String {
     return line + ending
 }
 
-/** What [steps] did, by kind and count; null when none is a kind this can name. */
+/** What [steps] did or are doing, by kind and count; null when none is a kind this can name. */
 private fun tally(steps: List<Item>, countsSteps: Boolean, tried: Boolean): String? {
     fun said(done: String, triedTo: String) = if (tried) triedTo else done
-    val edited = LinkedHashSet<String>()
-    var edits = 0
+    val editedDone = LinkedHashSet<String>()
+    val editedRunning = LinkedHashSet<String>()
+    var editsDone = 0
+    var editsRunning = 0
     var preparing = 0
-    var ran = 0
-    var read = 0
-    var searched = 0
-    var listed = 0
-    var web = 0
-    var used = 0
-    var viewed = 0
-    var skills = 0
-    var context = 0
+    var ranDone = 0
+    var ranRunning = 0
+    var readDone = 0
+    var readRunning = 0
+    var searchedDone = 0
+    var searchedRunning = 0
+    var listedDone = 0
+    var listedRunning = 0
+    var webDone = 0
+    var webRunning = 0
+    var usedDone = 0
+    var usedRunning = 0
+    var viewedDone = 0
+    var viewedRunning = 0
+    var skillsDone = 0
+    var skillsRunning = 0
+    var contextDone = 0
+    var contextRunning = 0
     for (item in steps) {
         val count = item.step?.count ?: 1
+        val running = stepStatus(item.body) == ToolStatus.Running
         when (tallyOf(item)) {
             StepTally.Edit -> {
-                edits++
-                (item.body as? ItemBody.Changes)?.files?.forEach { edited += it.path }
+                if (running) {
+                    editsRunning++
+                    (item.body as? ItemBody.Changes)?.files?.forEach { editedRunning += it.path }
+                } else {
+                    editsDone++
+                    (item.body as? ItemBody.Changes)?.files?.forEach { editedDone += it.path }
+                }
             }
             StepTally.Preparing -> preparing++
-            StepTally.Run -> ran++
-            StepTally.Read -> read += count
-            StepTally.Search -> searched++
-            StepTally.List -> listed++
-            StepTally.Web -> web++
-            StepTally.Tool -> used++
-            StepTally.Skill -> skills++
-            StepTally.Context -> context++
-            StepTally.Image -> viewed++
+            StepTally.Run -> if (running) ranRunning++ else ranDone++
+            StepTally.Read -> if (running) readRunning += count else readDone += count
+            StepTally.Search -> if (running) searchedRunning++ else searchedDone++
+            StepTally.List -> if (running) listedRunning++ else listedDone++
+            StepTally.Web -> if (running) webRunning++ else webDone++
+            StepTally.Tool -> if (running) usedRunning++ else usedDone++
+            StepTally.Skill -> if (running) skillsRunning++ else skillsDone++
+            StepTally.Context -> if (running) contextRunning++ else contextDone++
+            StepTally.Image -> if (running) viewedRunning++ else viewedDone++
             StepTally.Unknown -> Unit
         }
     }
     fun counted(count: Int, one: String, many: String) = if (count == 1) "a $one" else "$count $many"
+    fun numbered(count: Int, one: String, many: String) = if (count == 1) "1 $one" else "$count $many"
     val parts = ArrayList<String>()
-    if (countsSteps && edits != edited.size) {
-        // Where the line goes on to count failures, it counts edits, so "1
-        // failed" is one of the edits it names: "Made 2 edits to a file · 1 failed".
-        val made = said("made", "make")
-        val count = if (edits == 1) "an edit" else "$edits edits"
-        parts += if (edited.isEmpty()) "$made $count" else "$made $count to ${counted(edited.size, "file", "files")}"
-    } else if (edited.isNotEmpty()) {
-        parts += "${said("edited", "edit")} ${counted(edited.size, "file", "files")}"
+    fun pushPair(done: Int, running: Int, past: String, base: String, present: String, one: String, many: String) {
+        when {
+            done > 0 && running > 0 -> parts += "$past ${numbered(done, one, many)}, $present $running"
+            done > 0 -> parts += "${said(past, base)} ${counted(done, one, many)}"
+            running > 0 -> parts += "$present ${counted(running, one, many)}"
+        }
+    }
+    fun pushEdits(edits: Int, edited: Set<String>, makeWord: String, editWord: String, forceNumbered: Boolean) {
+        if (countsSteps && edits != edited.size) {
+            val count = if (!forceNumbered && edits == 1) "an edit" else numbered(edits, "edit", "edits")
+            parts += if (edited.isEmpty()) "$makeWord $count" else "$makeWord $count to ${counted(edited.size, "file", "files")}"
+        } else if (edited.isNotEmpty()) {
+            val files = if (forceNumbered) numbered(edited.size, "file", "files") else counted(edited.size, "file", "files")
+            parts += "$editWord $files"
+        }
+    }
+    when {
+        editsDone > 0 && editsRunning > 0 -> {
+            if (!countsSteps && editedDone.isNotEmpty() && editedRunning.isNotEmpty()) {
+                parts += "edited ${numbered(editedDone.size, "file", "files")}, editing ${editedRunning.size}"
+            } else {
+                pushEdits(editsDone, editedDone, said("made", "make"), said("edited", "edit"), forceNumbered = true)
+                pushEdits(editsRunning, editedRunning, "making", "editing", forceNumbered = false)
+            }
+        }
+        editsDone > 0 -> pushEdits(editsDone, editedDone, said("made", "make"), said("edited", "edit"), forceNumbered = false)
+        editsRunning > 0 -> pushEdits(editsRunning, editedRunning, "making", "editing", forceNumbered = false)
     }
     if (preparing > 0) parts += if (preparing == 1) "preparing an edit" else "preparing $preparing edits"
-    if (ran > 0) parts += "${said("ran", "run")} ${counted(ran, "command", "commands")}"
+    pushPair(ranDone, ranRunning, "ran", "run", "running", "command", "commands")
     when {
-        read > 0 && skills > 0 -> parts += "read ${counted(read, "file", "files")} and ${counted(skills, "skill", "skills")}"
-        read > 0 -> parts += "read ${counted(read, "file", "files")}"
-        skills > 0 -> parts += "read ${counted(skills, "skill", "skills")}"
+        readDone > 0 && readRunning > 0 && skillsDone == 0 && skillsRunning == 0 ->
+            parts += "read ${numbered(readDone, "file", "files")}, reading $readRunning"
+        skillsDone > 0 && skillsRunning > 0 && readDone == 0 && readRunning == 0 ->
+            parts += "read ${numbered(skillsDone, "skill", "skills")}, reading $skillsRunning"
+        else -> {
+            when {
+                readDone > 0 && skillsDone > 0 -> parts += "read ${counted(readDone, "file", "files")} and ${counted(skillsDone, "skill", "skills")}"
+                readDone > 0 -> parts += "read ${counted(readDone, "file", "files")}"
+                skillsDone > 0 -> parts += "read ${counted(skillsDone, "skill", "skills")}"
+            }
+            when {
+                readRunning > 0 && skillsRunning > 0 -> parts += "reading ${counted(readRunning, "file", "files")} and ${counted(skillsRunning, "skill", "skills")}"
+                readRunning > 0 -> parts += "reading ${counted(readRunning, "file", "files")}"
+                skillsRunning > 0 -> parts += "reading ${counted(skillsRunning, "skill", "skills")}"
+            }
+        }
     }
-    if (searched > 0) {
-        val word = said("searched", "search")
-        parts += if (searched == 1) word else "$word $searched times"
+    when {
+        searchedDone > 0 && searchedRunning > 0 -> {
+            val donePart = if (searchedDone == 1) "searched once" else "searched $searchedDone times"
+            val runPart = if (searchedRunning == 1) "searching" else "searching $searchedRunning"
+            parts += "$donePart, $runPart"
+        }
+        searchedDone > 0 -> {
+            val word = said("searched", "search")
+            parts += if (searchedDone == 1) word else "$word $searchedDone times"
+        }
+        searchedRunning > 0 -> {
+            parts += if (searchedRunning == 1) "searching" else "searching $searchedRunning times"
+        }
     }
-    if (listed > 0) parts += "${said("listed", "list")} ${counted(listed, "directory", "directories")}"
-    if (web > 0) {
-        val word = said("searched", "search")
-        parts += if (web == 1) "$word the web" else "$word the web $web times"
+    pushPair(listedDone, listedRunning, "listed", "list", "listing", "directory", "directories")
+    when {
+        webDone > 0 && webRunning > 0 -> {
+            val donePart = if (webDone == 1) "searched the web" else "searched the web $webDone times"
+            val runPart = if (webRunning == 1) "searching" else "searching $webRunning"
+            parts += "$donePart, $runPart"
+        }
+        webDone > 0 -> {
+            val word = said("searched", "search")
+            parts += if (webDone == 1) "$word the web" else "$word the web $webDone times"
+        }
+        webRunning > 0 -> {
+            parts += if (webRunning == 1) "searching the web" else "searching the web $webRunning times"
+        }
     }
-    if (used > 0) parts += "${said("used", "use")} ${counted(used, "tool", "tools")}"
-    if (viewed > 0) parts += "${said("viewed", "view")} ${counted(viewed, "image", "images")}"
-    if (context > 0) {
-        val word = said("added", "add")
-        parts += if (context == 1) "$word context" else "$word context $context times"
+    pushPair(usedDone, usedRunning, "used", "use", "using", "tool", "tools")
+    pushPair(viewedDone, viewedRunning, "viewed", "view", "viewing", "image", "images")
+    when {
+        contextDone > 0 && contextRunning > 0 -> {
+            val donePart = if (contextDone == 1) "added context" else "added context $contextDone times"
+            val runPart = if (contextRunning == 1) "adding" else "adding $contextRunning"
+            parts += "$donePart, $runPart"
+        }
+        contextDone > 0 -> {
+            val word = said("added", "add")
+            parts += if (contextDone == 1) "$word context" else "$word context $contextDone times"
+        }
+        contextRunning > 0 -> {
+            parts += if (contextRunning == 1) "adding context" else "adding context $contextRunning times"
+        }
     }
     if (parts.isEmpty()) return null
     val line = (if (tried) "tried to " else "") + parts.joinToString(", ")
