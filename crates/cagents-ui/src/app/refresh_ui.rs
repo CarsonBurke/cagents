@@ -147,6 +147,10 @@ pub(super) struct State {
     /// When, by Unix milliseconds, a pull request link next shows a state
     /// nothing has confirmed for too long.
     pub(super) labels_lapse_at: Option<u64>,
+    /// Cached `(projects_rev, listed_rev, checked_at, lapse_at)` for the
+    /// project-list half of [`Cagents::hold_pull_requests`], avoiding a full
+    /// project/PR/worktree scan on every unrelated UI message.
+    pub(super) projects_hold_cache: Option<(u64, u64, u64, Option<u64>)>,
     /// The pull request panes on screen when the window last could read,
     /// so one that comes into view catches up then rather than at the
     /// next tick.
@@ -174,6 +178,7 @@ struct ProjectSchedule {
     /// When GitHub last answered with each project's pull requests, or that
     /// they are unchanged, in Unix milliseconds, which count sleep.
     listed: HashMap<ProjectId, u64>,
+    listed_revision: u64,
 }
 
 impl ProjectSchedule {
@@ -197,7 +202,11 @@ impl ProjectSchedule {
         self.host_ready.retain(|&project, _| open(project));
         self.stale.retain(|&project| open(project));
         self.failures.retain(|&project, _| open(project));
+        let before = self.listed.len();
         self.listed.retain(|&project, _| open(project));
+        if self.listed.len() != before {
+            self.listed_revision = self.listed_revision.wrapping_add(1);
+        }
     }
 
     fn forget(&mut self, project: ProjectId) {
@@ -206,7 +215,9 @@ impl ProjectSchedule {
         self.host_ready.remove(&project);
         self.stale.remove(&project);
         self.failures.remove(&project);
-        self.listed.remove(&project);
+        if self.listed.remove(&project).is_some() {
+            self.listed_revision = self.listed_revision.wrapping_add(1);
+        }
     }
 
     fn mark_stale(&mut self, project: ProjectId) {
@@ -365,6 +376,7 @@ impl State {
     /// A read answered with `project`'s pull requests as they are now.
     pub(super) fn listed(&mut self, project: ProjectId) {
         self.schedule.listed.insert(project, unix_ms());
+        self.schedule.listed_revision = self.schedule.listed_revision.wrapping_add(1);
     }
 
     /// When a read last did.
@@ -372,9 +384,16 @@ impl State {
         self.schedule.listed.get(&project).copied()
     }
 
+    /// Monotonic revision bumped whenever any project's [`Self::listed_at`]
+    /// entry changes.
+    pub(super) fn listed_revision(&self) -> u64 {
+        self.schedule.listed_revision
+    }
+
     #[cfg(test)]
     pub(super) fn set_listed(&mut self, project: ProjectId, at: u64) {
         self.schedule.listed.insert(project, at);
+        self.schedule.listed_revision = self.schedule.listed_revision.wrapping_add(1);
     }
 
     #[cfg(test)]
