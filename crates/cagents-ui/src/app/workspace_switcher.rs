@@ -925,30 +925,20 @@ impl Cagents {
                         Exposure::Offscreen
                     },
                 );
-                match self.cards.get_mut(&card) {
-                    Some(CardRuntime::Terminal(handle)) => {
-                        let _ = handle.hide();
-                    }
-                    Some(CardRuntime::Chat(runtime)) => {
-                        let _ = runtime.set_visible(false);
-                    }
-                    _ => {}
+                if let Some(runtime) = self.cards.get_mut(&card) {
+                    let _ = runtime.set_visible(false);
                 }
             }
         }
         if let Some(card) = wanted {
             let hot = matches!(self.residency(card), Residency::Hot);
             self.set_exposure(card, Exposure::Visible);
-            match self.cards.get_mut(&card) {
+            if let Some(runtime) = self.cards.get_mut(&card)
                 // A terminal that is not hot is restored, visible, by the
                 // sweep below, which counts this card as on screen.
-                Some(CardRuntime::Terminal(handle)) if hot => {
-                    let _ = handle.reveal();
-                }
-                Some(CardRuntime::Chat(runtime)) => {
-                    let _ = runtime.set_visible(true);
-                }
-                _ => {}
+                && (hot || !matches!(runtime, CardRuntime::Terminal(_)))
+            {
+                let _ = runtime.set_visible(true);
             }
         }
         if let (Some(_), Some(since)) = (wanted, self.chrome_ui.workspace_preview_since) {

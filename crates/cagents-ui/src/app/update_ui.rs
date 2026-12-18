@@ -1277,21 +1277,11 @@ impl Cagents {
             return Some(reason);
         }
         for runtime in self.cards.values() {
-            match runtime {
-                CardRuntime::Repository(repository) if repository.blocks_navigation() => {
-                    return Some("Save or discard open editor changes before updating.");
-                }
-                CardRuntime::Chat(chat) => {
-                    if let Some(reason) = chat.restart_blocker() {
-                        return Some(reason);
-                    }
-                }
-                CardRuntime::PullRequests(pane) => {
-                    if let Some(reason) = pane.review.restart_blocker() {
-                        return Some(reason);
-                    }
-                }
-                _ => {}
+            if runtime.blocks_navigation() {
+                return Some("Save or discard open editor changes before updating.");
+            }
+            if let Some(reason) = runtime.restart_blocker() {
+                return Some(reason);
             }
         }
         None

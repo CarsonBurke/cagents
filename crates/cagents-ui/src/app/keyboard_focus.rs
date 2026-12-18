@@ -656,7 +656,9 @@ impl Cagents {
             }
             if self.dirty_repository_close.is_some() {
                 if self.dirty_repository_close.as_ref().is_some_and(|close| {
-                    matches!(self.cards.get(&close.card), Some(CardRuntime::Repository(runtime)) if runtime.is_saving())
+                    self.cards
+                        .get(&close.card)
+                        .is_some_and(CardRuntime::is_saving)
                 }) {
                     return (Task::none(), Projection::Unchanged);
                 }

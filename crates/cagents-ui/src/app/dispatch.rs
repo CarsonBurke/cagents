@@ -1118,7 +1118,12 @@ impl Cagents {
                 self.apply_viewport(update, true, DurableChange::None)
             }
             Message::CloseCard(_) if self.dirty_repository_close.is_some() => Task::none(),
-            Message::CloseCard(id) if matches!(self.cards.get(&id), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation()) => {
+            Message::CloseCard(id)
+                if self
+                    .cards
+                    .get(&id)
+                    .is_some_and(CardRuntime::blocks_navigation) =>
+            {
                 self.begin_dirty_close(DirtyCloseIntent::Card(id), VecDeque::from([id]))
             }
             Message::UpdateUi(action) => self.update_update_ui(action),

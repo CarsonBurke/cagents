@@ -191,32 +191,17 @@ impl Cagents {
             let browser_card = self
                 .card_state(transition.id)
                 .is_some_and(|card| matches!(&card.kind, CardKind::Browser(_)));
-            match self.cards.get_mut(&transition.id) {
-                Some(CardRuntime::Terminal(handle)) => {
-                    if transition.to == VisibilityClass::Visible {
-                        let _ = handle.reveal();
-                    } else {
-                        let _ = handle.hide();
-                    }
+            if let Some(runtime) = self.cards.get_mut(&transition.id) {
+                let visible = transition.to == VisibilityClass::Visible;
+                let _ = runtime.set_visible(visible);
+                // A chat's Files changed panel resumes what it couldn't read
+                // out of view, and a permissions picker left open shows the
+                // settings as they are now.
+                if visible && let CardRuntime::Chat(runtime) = runtime {
+                    let target = runtime.target;
+                    tasks.push(self.follow_chat_changes(target, chat_ui::FollowChanges::Shown));
+                    tasks.push(self.reread_permission_settings(target));
                 }
-                Some(CardRuntime::Chat(runtime)) => {
-                    let _ = runtime.set_visible(transition.to == VisibilityClass::Visible);
-                    // Its Files changed panel resumes what it couldn't read
-                    // out of view, and a permissions picker left open shows
-                    // the settings as they are now.
-                    if transition.to == VisibilityClass::Visible {
-                        let target = runtime.target;
-                        tasks.push(self.follow_chat_changes(target, chat_ui::FollowChanges::Shown));
-                        tasks.push(self.reread_permission_settings(target));
-                    }
-                }
-                #[cfg(target_os = "linux")]
-                Some(CardRuntime::Browser(browser)) => {
-                    let _ = browser
-                        .handle
-                        .set_visible(transition.to == VisibilityClass::Visible);
-                }
-                _ => {}
             }
             match transition.to {
                 VisibilityClass::Offscreen => {
@@ -636,22 +621,8 @@ impl Cagents {
                         Some(Ok(()))
                     } else {
                         match self.cards.get(&card) {
-                            Some(CardRuntime::Terminal(handle)) => Some(
-                                handle
-                                    .restore(visible.contains(&card))
-                                    .map_err(|error| error.to_string()),
-                            ),
-                            #[cfg(target_os = "linux")]
-                            Some(CardRuntime::Browser(browser)) => {
-                                match browser.handle.restore().and_then(|()| {
-                                    browser.handle.set_visible(visible.contains(&card))
-                                }) {
-                                    Ok(()) => None,
-                                    Err(error) => Some(Err(error.to_string())),
-                                }
-                            }
-                            Some(CardRuntime::Loading) => None,
-                            _ => Some(Ok(())),
+                            Some(runtime) => runtime.hydrate(visible.contains(&card)),
+                            None => Some(Ok(())),
                         }
                     };
                     let Some(result) = result else {
@@ -674,15 +645,8 @@ impl Cagents {
                 LifecycleAction::Hibernate { card, epoch } => {
                     tracing::debug!(target: "cagents::lifecycle", action = "hibernate", ?card);
                     let result = match self.cards.get(&card) {
-                        Some(CardRuntime::Terminal(handle)) => {
-                            handle.hibernate().map_err(|error| error.to_string())
-                        }
-                        #[cfg(target_os = "linux")]
-                        Some(CardRuntime::Browser(browser)) => browser
-                            .handle
-                            .hibernate()
-                            .map_err(|error| error.to_string()),
-                        _ => Ok(()),
+                        Some(runtime) => runtime.hibernate(),
+                        None => Ok(()),
                     };
                     match result {
                         Ok(()) => {

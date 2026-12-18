@@ -1200,7 +1200,17 @@ impl Cagents {
                     })
                     .map(|(_, id)| id)
                     .collect();
-                let dirty = self.chrome_ui.closing_group.iter().copied().filter(|id| matches!(self.cards.get(id), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())).collect();
+                let dirty = self
+                    .chrome_ui
+                    .closing_group
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        self.cards
+                            .get(id)
+                            .is_some_and(CardRuntime::blocks_navigation)
+                    })
+                    .collect();
                 self.begin_dirty_close(DirtyCloseIntent::PaneGroup, dirty)
             }
             Action::Clone(id) => {

@@ -1262,7 +1262,10 @@ impl Cagents {
         if self.completed_terminal_has_native_owner(card) {
             return self.handle_chat_ui(chat_ui::Action::Switch(card));
         }
-        if matches!(self.cards.get(&card), Some(CardRuntime::Repository(runtime)) if runtime.blocks_navigation())
+        if self
+            .cards
+            .get(&card)
+            .is_some_and(CardRuntime::blocks_navigation)
         {
             return Task::none();
         }
