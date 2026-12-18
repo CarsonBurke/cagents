@@ -1927,7 +1927,7 @@ impl Cagents {
                             return self.open_clicked_link(url);
                         }
                         self.status = Some(TransientNotice::warning(
-                            "No GitHub repository URL is available. Refresh the repository after authenticating gh.",
+                            "No GitHub repository URL is available yet. Sign in with gh auth login, or wait for the repository to finish loading.",
                         ));
                     }
                 }
@@ -2585,7 +2585,7 @@ impl Cagents {
                 let removed = match device_main {
                     Some(Some(main)) => delete_device_worktree(&request, &main).map(|()| None)?,
                     Some(None) => {
-                        return Err("The project disappeared. Refresh before deleting.".into());
+                        return Err("The project is no longer open.".into());
                     }
                     None => delete_worktree(&request)?,
                 };
@@ -2988,14 +2988,14 @@ impl Cagents {
             .iter()
             .find(|project| project.id == target.project)
         else {
-            return Some("The project disappeared. Refresh before deleting.".into());
+            return Some("The project is no longer open.".into());
         };
         let Some(worktree) = project
             .worktrees
             .iter()
             .find(|worktree| worktree.id == id && worktree.path == target.path)
         else {
-            return Some("The worktree changed. Refresh before deleting.".into());
+            return Some("The worktree changed. Try again once the project updates.".into());
         };
         if worktree.path == project.repository
             || project.repository.parent() == Some(worktree.path.as_path())

@@ -1549,7 +1549,7 @@ impl Application for Editor {
                             Some(format!("Commit failed: {failure}"))
                         }
                         Ok(CommitOutcome::OutcomeUnknown { failure }) => Some(format!(
-                            "Commit may or may not have been created: {failure}. Refresh to see what Git holds."
+                            "Commit may or may not have been created: {failure}. Checking what Git holds now."
                         )),
                         Err(error) => Some(format!("Commit could not run: {error}")),
                     };
@@ -1562,7 +1562,7 @@ impl Application for Editor {
                             Some(format!("Push failed: {failure}"))
                         }
                         Ok(PushOutcome::OutcomeUnknown { failure }) => Some(format!(
-                            "Push may or may not have reached the remote: {failure}. Refresh to see what Git holds."
+                            "Push may or may not have reached the remote: {failure}. Checking what Git holds now."
                         )),
                         Err(error) => Some(format!("Push could not run: {error}")),
                     };

@@ -934,7 +934,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 .is_some_and(|consent| oid != consent.expected_head().as_str())
             {
                 return Err(ValidationError::InvalidBase(
-                    "The PR branch no longer serves the reviewed commit; refresh the review. No worktree was created".into(),
+                    "The PR branch no longer serves the reviewed commit; wait for the review to update and try again. No worktree was created".into(),
                 ).into());
             }
             journal.base_oid = Some(oid.clone());

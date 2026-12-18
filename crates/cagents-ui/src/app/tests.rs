@@ -102,7 +102,9 @@ fn completed_push_observation_warning_preserves_known_completion() {
     .unwrap();
     assert!(notice.starts_with("Push completed,"));
     assert!(notice.contains("published commit is uncertain"));
+    assert!(notice.contains("Checking what Git holds now."));
     assert!(!notice.contains("may or may not have reached"));
+    assert!(!notice.to_ascii_lowercase().contains("refresh"));
 }
 
 use super::*;
@@ -17821,6 +17823,14 @@ fn a_mutation_that_did_not_do_all_of_what_it_was_asked_says_so() {
     )
     .expect("an unknown outcome is not a success");
     assert!(unknown.contains("may or may not"), "{unknown}");
+    assert!(
+        unknown.contains("Checking what Git holds now."),
+        "{unknown}"
+    );
+    assert!(
+        !unknown.to_ascii_lowercase().contains("refresh"),
+        "{unknown}"
+    );
 }
 
 #[test]

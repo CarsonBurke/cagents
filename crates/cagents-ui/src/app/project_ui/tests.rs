@@ -2878,7 +2878,7 @@ fn a_deletion_runs_behind_its_row_and_a_failure_is_retried_from_there() {
 fn retry_after_a_worktree_identity_refusal_requires_confirmation() {
     for refusal in [
         WORKTREE_CHANGED,
-        "The worktree changed before it could be removed. Refresh and retry.",
+        "The worktree changed before it could be removed. Try again.",
     ] {
         let repository = PathBuf::from("/repo");
         let linked = SidebarWorktree::from_durable(

@@ -365,10 +365,7 @@ pub fn poll(
             if pr_status::credential_fingerprint()? == credentials {
                 Ok(())
             } else {
-                Err(
-                    "The GitHub account changed while reading review requests. Refresh to retry."
-                        .into(),
-                )
+                Err("The GitHub account changed while reading review requests. Try again.".into())
             }
         },
         |validator, lease| {
