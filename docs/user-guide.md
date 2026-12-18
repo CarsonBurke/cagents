@@ -35,8 +35,11 @@ Launch **cagents** from the application menu, or run `cagents ui`.
   editor **tabs** select files within an editor pane.
 - **New terminal** (`Ctrl+Shift+T`) starts in the selected worktree and opens directly
   to the right of the focused pane. The **New tab** menu offers **New
-  thread**, **Terminal**, and **Browser** with keyboard navigation; New thread
-  opens the model selector.
+  thread**, **Resume conversation**, **Terminal**, **Editor**, and **Browser**
+  with keyboard navigation; New thread opens the model selector, and Editor
+  opens an editor pane on the worktree the sidebar shows, at its file list.
+  **New editor** is also in the command palette, and on the empty workspace
+  of a worktree.
 - **Clone focused pane** (`Ctrl+Shift+D`) opens another pane of the same kind:
   terminals launch a separate process, native chats start a separate
   conversation, and browser and repository panes open at the same location.
@@ -93,6 +96,7 @@ Launch **cagents** from the application menu, or run `cagents ui`.
 | Action | Default |
 | --- | --- |
 | New terminal | `Ctrl+Shift+T` |
+| New editor | Unbound |
 | New native thread tab | `Ctrl+T` or `Ctrl+Shift+N` |
 | Choose native chat account | `Ctrl+E` |
 | Choose native chat model | `Ctrl+M` |

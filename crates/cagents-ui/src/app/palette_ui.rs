@@ -678,6 +678,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::MovePaneRight => Icon::ChevronRight,
         Command::ReopenPane => Icon::Undo,
         Command::NewTerminal => Icon::Terminal,
+        Command::NewEditor => Icon::TextFile,
         Command::NewChannel => Icon::ChannelAdd,
         Command::ClonePane => Icon::Copy,
         Command::CloseFocusedCard => Icon::Close,
@@ -1236,7 +1237,9 @@ impl Cagents {
     fn palette_workspace_hold_reason(&self, message: &Message) -> Option<&'static str> {
         let reason = self.workspace_write_hold_reason()?;
         match message {
-            Message::RunCommand(Command::NewTerminal | Command::NewChannel)
+            Message::RunCommand(
+                Command::NewTerminal | Command::NewEditor | Command::NewChannel,
+            )
             | Message::MovePaneToChannel { .. } => Some(reason),
             Message::RunCommand(Command::ReopenPane) => self
                 .latest_reopen_candidate()
@@ -2985,6 +2988,7 @@ impl Cagents {
             Command::OpenCandidates => self.open_candidates(None),
             Command::RunSavedCommand => self.update_palette(Action::OpenCommands),
             Command::NewTerminal => self.dispatch(Message::NewTerminal),
+            Command::NewEditor => self.dispatch(Message::NewEditor),
             Command::NewChannel => self.new_project_channel(),
             Command::ClonePane => self.clone_focused_pane(),
             // In the workspace, the focused pane leaves its slot and keeps

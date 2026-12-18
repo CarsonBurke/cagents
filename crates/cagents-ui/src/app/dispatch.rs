@@ -377,6 +377,7 @@ impl Cagents {
                 self.terminal_directory()
                     .unwrap_or_else(|| STARTING_DIRECTORY.clone()),
             ),
+            Message::NewEditor => self.add_editor(),
             Message::TerminalHandoffsCommitted { result } => {
                 self.terminal_handoff_commit_inflight = false;
                 let notice = match result {

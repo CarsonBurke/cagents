@@ -2382,6 +2382,22 @@ impl Application for Cagents {
                     "empty.new-terminal",
                     Message::NewTerminal,
                 ),
+            ];
+            // An editor needs a worktree to open on; without one the
+            // workspace offers only what can start anywhere.
+            if self.sidebar_state.active_worktree().is_some() {
+                actions.push(quick(
+                    Icon::TextFile,
+                    workspace_widget::shortcut_tooltip(
+                        workspace_widget::GlobalShortcut::NewEditor,
+                        &self.settings.keyboard_shortcuts,
+                    )
+                    .into(),
+                    "empty.new-editor",
+                    Message::NewEditor,
+                ));
+            }
+            actions.extend([
                 quick(
                     Icon::Browser,
                     if cfg!(target_os = "linux") {
@@ -2399,7 +2415,7 @@ impl Application for Cagents {
                     "empty.accounts",
                     Message::AccountUi(account_ui::Action::OpenPane),
                 ),
-            ];
+            ]);
             if !scoped {
                 actions.pop();
             }

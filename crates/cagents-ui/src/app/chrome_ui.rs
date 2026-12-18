@@ -295,10 +295,11 @@ pub enum NewTab {
     Thread,
     Resume,
     Browser,
+    Editor,
 }
 
 // Threads choose their model in the composer; backend details are automatic.
-const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 4] = [
+const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 5] = [
     (
         "New thread",
         "Choose a model and start a conversation",
@@ -316,6 +317,12 @@ const NEW_TAB_CHOICES: [(&str, &str, NewTab, &str); 4] = [
         "Shell in the current worktree",
         NewTab::Terminal,
         "chrome.new-tab.terminal",
+    ),
+    (
+        "Editor",
+        "Browse and edit files in the current worktree",
+        NewTab::Editor,
+        "chrome.new-tab.editor",
     ),
     (
         "Browser",
@@ -1326,6 +1333,7 @@ impl Cagents {
                     NewTab::Thread => self.new_native_thread(),
                     NewTab::Resume => self.update_resume(resume_ui::Action::Open),
                     NewTab::Browser => cosmic::task::message(Message::NewBrowser),
+                    NewTab::Editor => cosmic::task::message(Message::NewEditor),
                 }
             }
             Action::TabsScrolled(offset) => {
@@ -1380,6 +1388,7 @@ impl Cagents {
                 [
                     ("Thread", workspace_widget::GlobalShortcut::NewThread),
                     ("Terminal", workspace_widget::GlobalShortcut::NewTerminal),
+                    ("Editor", workspace_widget::GlobalShortcut::NewEditor),
                 ]
                 .into_iter()
                 .filter_map(|(label, action)| {
@@ -1560,6 +1569,7 @@ impl Cagents {
                 NewTab::Terminal => Icon::Terminal.handle(),
                 NewTab::Thread | NewTab::Resume => Icon::Chat.handle(),
                 NewTab::Browser => Icon::Browser.handle(),
+                NewTab::Editor => Icon::TextFile.handle(),
             };
             let tooltip: crate::interaction::TipBody<'_> = match kind {
                 NewTab::Thread => workspace_widget::shortcut_tooltip(
@@ -1570,6 +1580,12 @@ impl Cagents {
                 NewTab::Terminal => workspace_widget::shortcut_tooltip(
                     workspace_widget::GlobalShortcut::NewTerminal,
                     &self.settings.keyboard_shortcuts,
+                )
+                .into(),
+                NewTab::Editor => workspace_widget::shortcut_tooltip_named(
+                    workspace_widget::GlobalShortcut::NewEditor,
+                    &self.settings.keyboard_shortcuts,
+                    description,
                 )
                 .into(),
                 NewTab::Browser | NewTab::Resume => description.into(),

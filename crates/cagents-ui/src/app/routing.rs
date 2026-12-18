@@ -260,6 +260,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         Message::SavedTerminal(action) => action.is_user_action(),
         Message::TerminalTransfer(action) => action.is_user_action(),
         Message::NewTerminal
+        | Message::NewEditor
         | Message::OpenRepository
         | Message::FocusCard(_)
         | Message::PaneWidgetFocused(_)
@@ -513,6 +514,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
     matches!(
         message,
         Message::NewTerminal
+            | Message::NewEditor
             | Message::InspectorToolbar(inspector_toolbar::Action::NewTerminal(_))
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)

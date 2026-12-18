@@ -691,6 +691,29 @@ impl Cagents {
         }
     }
 
+    /// Opens an editor pane after the focused pane, on the worktree the
+    /// sidebar shows: the one whose files and changes the person is looking
+    /// at. With none to choose, it says how to get one.
+    pub(super) fn add_editor(&mut self) -> Task<Message> {
+        let Some(key) = self.sidebar_state.active_worktree().cloned() else {
+            self.status = Some(TransientNotice::warning(
+                "Open a project or worktree first, then start an editor in it",
+            ));
+            return Task::none();
+        };
+        if self.refuse_workspace_write() || self.refuse_in_deleting_worktree(&key.canonical_path) {
+            return Task::none();
+        }
+        let opener = self.workspace.focused();
+        self.add_repository_card(
+            key.project_id,
+            key.canonical_path.clone(),
+            key.canonical_path,
+            opener,
+        )
+        .1
+    }
+
     pub(super) fn add_terminal(&mut self, working_directory: PathBuf) -> Task<Message> {
         let mut launch = match LaunchRecipe::shell(working_directory.clone()) {
             Ok(launch) => launch,
