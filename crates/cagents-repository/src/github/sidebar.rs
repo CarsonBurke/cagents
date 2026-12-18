@@ -78,6 +78,18 @@ type ResolutionKey = (PathBuf, bool);
 static REPOSITORIES: LazyLock<Mutex<HashMap<ResolutionKey, Resolution>>> =
     LazyLock::new(Default::default);
 
+const SSH_HOST_CACHE_TTL: Duration = Duration::from_secs(60);
+const SSH_HOST_CACHE_CAPACITY: usize = 128;
+
+type SshHostKey = (PathBuf, String, Option<String>, Option<u16>);
+struct CachedSshHost {
+    recorded_at: Instant,
+    config_stamp: Vec<(PathBuf, Option<(u64, u64, i64, i64)>)>,
+    hostname: Option<String>,
+}
+static SSH_HOSTS: LazyLock<Mutex<HashMap<SshHostKey, CachedSshHost>>> =
+    LazyLock::new(Default::default);
+
 /// Whether the sidebar's listing of a repository is still current.
 pub enum SidebarProbe {
     /// GitHub says nothing changed and nothing is settling.
@@ -173,7 +185,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         reuse: bool,
         cancellation: &CancellationToken,
     ) -> Result<GitHubRepoKey, GitHubError> {
-        let ssh_hosts = self.ssh_hosts(repository, remotes, cancellation);
+        let ssh_hosts = self.ssh_hosts(repository, remotes, reuse, cancellation);
         self.resolve_with_cache(repository, remotes, ssh_hosts, reuse, false, cancellation)
     }
 
@@ -194,7 +206,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         if candidates.is_empty() {
             return Ok(None);
         }
-        let ssh_hosts = self.ssh_hosts(checkout, remotes, cancellation);
+        let ssh_hosts = self.ssh_hosts(checkout, remotes, true, cancellation);
         let matching = preferred_remote(candidates.into_iter().filter_map(|(remote, url)| {
             let host = url.host_str()?;
             let user = (!url.username().is_empty()).then_some(url.username());
@@ -202,7 +214,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
             // gh translates just the host. Git uses the URL's user and port,
             // which can select a different destination in the SSH config.
             let hostname = if user.is_some() || port.is_some() {
-                self.ssh_hostname(checkout, host, user, port, cancellation)?
+                self.ssh_hostname(checkout, host, user, port, true, cancellation)?
             } else {
                 ssh_hosts.get(&host.to_ascii_lowercase())?.clone()
             };
@@ -219,6 +231,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         &self,
         checkout: &Path,
         remotes: &[crate::git::RemoteRecord],
+        reuse: bool,
         cancellation: &CancellationToken,
     ) -> BTreeMap<String, String> {
         let mut hosts = BTreeMap::new();
@@ -233,7 +246,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 && let Some(host) = url.host_str()
             {
                 hosts.entry(host.to_ascii_lowercase()).or_insert_with(|| {
-                    self.ssh_hostname(checkout, host, None, None, cancellation)
+                    self.ssh_hostname(checkout, host, None, None, reuse, cancellation)
                         .unwrap_or_else(|| host.to_owned())
                 });
             }
@@ -247,6 +260,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         host: &str,
         user: Option<&str>,
         port: Option<u16>,
+        reuse: bool,
         cancellation: &CancellationToken,
     ) -> Option<String> {
         if host.starts_with('-')
@@ -256,6 +270,21 @@ impl<E: ProcessExecutor> GitHubService<E> {
             })
         {
             return None;
+        }
+        let cache_key = (
+            checkout.to_path_buf(),
+            host.to_ascii_lowercase(),
+            user.map(str::to_owned),
+            port,
+        );
+        let config_stamp = repo_cache::ssh_config_stamp();
+        if reuse
+            && !cancellation.is_cancelled()
+            && let Some(cached) = lock(&SSH_HOSTS).get(&cache_key)
+            && cached.recorded_at.elapsed() < SSH_HOST_CACHE_TTL
+            && cached.config_stamp == config_stamp
+        {
+            return cached.hostname.clone();
         }
         let mut command = CommandSpec::new("ssh")
             .arg("-G")
@@ -275,18 +304,42 @@ impl<E: ProcessExecutor> GitHubService<E> {
         }
         let command = command.args(["--", host]);
         let output = self.executor.execute(&command, cancellation).ok()?;
-        if !output.success {
-            return None;
-        }
-        let hostname = std::str::from_utf8(&output.stdout)
-            .ok()?
-            .lines()
-            .find_map(|line| line.strip_prefix("hostname "))?;
-        Some(if hostname.eq_ignore_ascii_case("ssh.github.com") {
-            "github.com".to_owned()
+        let hostname = if output.success {
+            std::str::from_utf8(&output.stdout)
+                .ok()
+                .and_then(|stdout| {
+                    stdout
+                        .lines()
+                        .find_map(|line| line.strip_prefix("hostname "))
+                })
+                .map(|hostname| {
+                    if hostname.eq_ignore_ascii_case("ssh.github.com") {
+                        "github.com".to_owned()
+                    } else {
+                        hostname.to_owned()
+                    }
+                })
         } else {
-            hostname.to_owned()
-        })
+            None
+        };
+        if !cancellation.is_cancelled() {
+            let mut cache = lock(&SSH_HOSTS);
+            if cache.len() >= SSH_HOST_CACHE_CAPACITY && !cache.contains_key(&cache_key) {
+                cache.retain(|_, entry| entry.recorded_at.elapsed() < SSH_HOST_CACHE_TTL);
+                if cache.len() >= SSH_HOST_CACHE_CAPACITY {
+                    cache.clear();
+                }
+            }
+            cache.insert(
+                cache_key,
+                CachedSshHost {
+                    recorded_at: Instant::now(),
+                    config_stamp,
+                    hostname: hostname.clone(),
+                },
+            );
+        }
+        hostname
     }
 
     fn resolve_with_cache(
@@ -320,6 +373,42 @@ impl<E: ProcessExecutor> GitHubService<E> {
         {
             return resolution.result.clone();
         }
+        let shared = polling::shared_root();
+        let disk_key = shared.as_ref().map(|_| {
+            repo_cache::fingerprint(
+                repository,
+                review,
+                &inputs.remotes,
+                &inputs.ssh_hosts,
+                &inputs.gh,
+                &inputs.credentials,
+                inputs.host.as_deref(),
+                inputs.repository.as_deref(),
+            )
+        });
+        if reuse
+            && !cancellation.is_cancelled()
+            && let (Some(root), Some(key)) = (&shared, &disk_key)
+        {
+            let now_unix = polling::now();
+            if let Some((resolved_key, expires_at)) = repo_cache::lookup(root, key, now_unix) {
+                let remaining = Duration::from_secs(expires_at.saturating_sub(now_unix));
+                let finished = Instant::now()
+                    .checked_sub(REPOSITORY_FOR.saturating_sub(remaining))
+                    .unwrap_or_else(Instant::now);
+                let mut repositories = lock(&REPOSITORIES);
+                repositories.insert(
+                    cache_key,
+                    Resolution {
+                        started,
+                        finished,
+                        inputs,
+                        result: Ok(resolved_key.clone()),
+                    },
+                );
+                return Ok(resolved_key);
+            }
+        }
         let result = self
             .resolve_repository(repository, remotes, cancellation)
             .map_err(|error| match error.rate_limit() {
@@ -330,6 +419,16 @@ impl<E: ProcessExecutor> GitHubService<E> {
             || matches!(&result, Err(GitHubError::Process(failure)) if failure.kind == ProcessFailureKind::Cancelled)
         {
             return result;
+        }
+        if let (Ok(resolved_key), Some(root), Some(key)) = (&result, &shared, disk_key) {
+            let now_unix = polling::now();
+            let _ = repo_cache::record(
+                root,
+                key,
+                resolved_key,
+                now_unix,
+                now_unix.saturating_add(REPOSITORY_FOR.as_secs()),
+            );
         }
         let mut repositories = lock(&REPOSITORIES);
         repositories.retain(|_, resolution| resolution.is_fresh());
@@ -932,5 +1031,64 @@ mod tests {
         append_recent_history(&mut rows, vec![history, closed.clone()]);
         assert_eq!(rows, vec![live, closed]);
         assert!(!rows[0].check_summaries().is_empty());
+    }
+
+    #[test]
+    fn cross_process_repo_resolution_cache_avoids_duplicate_gh_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous = polling::set_test_shared_root(Some(dir.path().join("gh-cache")));
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let _restore = Restore(previous);
+
+        let forge = Forge::new();
+        let service = GitHubService::new("gh", forge.clone());
+        let cancellation = CancellationToken::new();
+        let checkout = Path::new("/shared-cache/checkout");
+        let remotes = [crate::git::RemoteRecord {
+            name: "origin".into(),
+            fetch_url: Some("https://github.com/shared-cache/repo.git".into()),
+            push_url: None,
+            gh_resolved: None,
+        }];
+
+        // First process resolves via `gh repo view` and writes to the shared cache.
+        let resolved = service
+            .resolve_repository_cached(checkout, &remotes, true, &cancellation)
+            .unwrap();
+        assert_eq!(resolved.name, "repo");
+        assert_eq!(
+            std::mem::take(&mut *forge.calls.lock().unwrap()),
+            ["resolve"]
+        );
+
+        // Simulate a cold second process (such as cagentsd or another window) by
+        // dropping the in-memory cache entry.
+        lock(&REPOSITORIES).remove(&(checkout.to_path_buf(), false));
+
+        // Second process hits the shared disk cache with zero `gh` calls.
+        let cached = service
+            .resolve_repository_cached(checkout, &remotes, true, &cancellation)
+            .unwrap();
+        assert_eq!(cached, resolved);
+        assert!(forge.calls.lock().unwrap().is_empty());
+
+        // Changing remotes invalidates the fingerprint and re-resolves via `gh`.
+        let updated_remotes = [crate::git::RemoteRecord {
+            gh_resolved: Some("base".into()),
+            ..remotes[0].clone()
+        }];
+        let re_resolved = service
+            .resolve_repository_cached(checkout, &updated_remotes, true, &cancellation)
+            .unwrap();
+        assert_eq!(re_resolved.name, "repo");
+        assert_eq!(
+            std::mem::take(&mut *forge.calls.lock().unwrap()),
+            ["resolve"]
+        );
     }
 }

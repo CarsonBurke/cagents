@@ -547,7 +547,7 @@ fn read(
         Some(repository) => repository.clone(),
         None => {
             let from = target.root.as_deref().unwrap_or(&target.repository);
-            let repository = gh.resolve_repository(from, &remotes, cancellation)?;
+            let repository = gh.resolve_repository_cached(from, &remotes, true, cancellation)?;
             memory.remember_repository(repository.clone(), remotes.clone());
             repository
         }

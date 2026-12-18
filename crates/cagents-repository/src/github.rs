@@ -30,6 +30,7 @@ mod command_context;
 mod conditional;
 mod numbered;
 pub mod polling;
+mod repo_cache;
 pub use crate::github_status as pr_status;
 pub mod review_actions;
 mod review_batches;
