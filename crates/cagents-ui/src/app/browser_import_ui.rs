@@ -313,6 +313,11 @@ mod tests {
         assert!(matches!(app.browser_import.phase, Phase::Intro));
         let shown = notices(&app);
         assert!(shown.contains("keyring isn't available"), "{shown}");
+        assert!(shown.contains("Firefox"), "{shown}");
+        assert!(
+            shown.contains("same keyring can't be read"),
+            "KeyringLost must not promise Chromium profiles on the same keyring can be imported: {shown}"
+        );
         assert!(shown.contains("saved in the in-app browser"), "{shown}");
         assert!(!shown.contains("app session"), "{shown}");
         assert_eq!(app.browser_import.offer, None, "made once");
@@ -916,7 +921,7 @@ impl Cagents {
             match &state.phase {
                 Phase::Intro => {
                     if state.reason == Some(crate::browser::ImportOffer::KeyringLost) {
-                        content.push(notice_body("Your desktop keyring isn't available, so the in-app browser can't read the logins it saved with it. They may return once the keyring is back. Until then, you can import logins from another browser."));
+                        content.push(notice_body("Your desktop keyring isn't available, so the in-app browser can't read the logins it saved with it. They may return once the keyring is back. Until then, you can still import from Firefox-based browsers or Chromium profiles that don't use this keyring; Chromium profiles encrypted with the same keyring can't be read until it returns."));
                     }
                     content.push(notice_body("Read cookie databases from browser profiles on this machine? This covers Chrome, Edge, Brave, Vivaldi, Opera, Helium and other Chromium-based browsers, and Firefox, LibreWolf, Floorp, Waterfox and Zen. You choose the sites before importing. Chromium-based browsers may ask to unlock your desktop keyring."));
                     content.push(notice_body("Cookie values stay in this app's browser and are never sent to its terminal service. Source profiles are read-only. Imported logins are saved in the in-app browser for your tabs, not agents' pages; some sites may still require signing in."));
