@@ -1186,14 +1186,7 @@ fn image_context_menu(card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>>
         },
         command,
     )]);
-    widget::menu::items(
-        &key_binds,
-        vec![Item::Button(
-            "Copy image",
-            Some(Icon::Copy.handle()),
-            command,
-        )],
-    )
+    widget::menu::items(&key_binds, vec![Item::Button("Copy image", None, command)])
 }
 
 fn image_surface_view(
