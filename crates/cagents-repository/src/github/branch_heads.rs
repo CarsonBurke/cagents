@@ -44,32 +44,126 @@ pub enum BranchPullRequest {
     Unanswered,
 }
 
+/// How long shared cross-process branch-head resolutions remain fresh.
+/// Merged PRs at an exact head commit stay valid for a day; open PRs and
+/// missing lookups refresh every 5 minutes (and any local push moves
+/// `head_oid`, immediately missing the cache).
+const SHARED_BRANCH_HEAD_OPEN_TTL_SECS: u64 = 5 * 60;
+const SHARED_BRANCH_HEAD_CLOSED_TTL_SECS: u64 = 6 * 60 * 60;
+const SHARED_BRANCH_HEAD_MERGED_TTL_SECS: u64 = 24 * 60 * 60;
+
+fn branch_head_ttl_secs(answer: &BranchPullRequest) -> Option<u64> {
+    match answer {
+        BranchPullRequest::Found(pr) => Some(match pr.work_state() {
+            crate::work::PullRequestState::Merged => SHARED_BRANCH_HEAD_MERGED_TTL_SECS,
+            crate::work::PullRequestState::Closed => SHARED_BRANCH_HEAD_CLOSED_TTL_SECS,
+            crate::work::PullRequestState::Open => SHARED_BRANCH_HEAD_OPEN_TTL_SECS,
+        }),
+        BranchPullRequest::Missing => Some(SHARED_BRANCH_HEAD_OPEN_TTL_SECS),
+        BranchPullRequest::Unanswered => None,
+    }
+}
+
 impl<E: ProcessExecutor> GitHubService<E> {
     /// Resolves each attached checkout's pull request, in the order given,
-    /// with one request per [`BRANCH_HEAD_BATCH`] branches. Once a request
-    /// fails, such as for a spent quota, the rest go unasked.
+    /// with one request per [`BRANCH_HEAD_BATCH`] uncached branches. Fresh
+    /// cross-process answers from `repo_cache` (`cagentsd` or another window)
+    /// are served without spawning `gh`. Once a request fails, such as for a
+    /// spent quota, the rest go unasked.
     pub fn resolve_branch_heads(
         &self,
         repository: &GitHubRepoKey,
         heads: &[BranchHead],
         cancellation: &CancellationToken,
     ) -> Vec<BranchPullRequest> {
-        let mut answers = Vec::with_capacity(heads.len());
+        if heads.is_empty() {
+            return Vec::new();
+        }
+        let shared_ctx = (!cancellation.is_cancelled())
+            .then(|| {
+                Some((
+                    polling::shared_root()?,
+                    crate::github_status::credential_fingerprint().ok()?,
+                ))
+            })
+            .flatten();
+        let disk_keys = shared_ctx.as_ref().map(|(_, credential)| {
+            heads
+                .iter()
+                .map(|head| {
+                    repo_cache::branch_head_fingerprint(
+                        credential,
+                        repository,
+                        &head.head_repository,
+                        &head.branch,
+                        &head.head_oid,
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        let now_unix = polling::now();
+        let mut answers: Vec<Option<BranchPullRequest>> = match (&shared_ctx, &disk_keys) {
+            (Some((root, _)), Some(keys)) => repo_cache::lookup_branch_heads(root, keys, now_unix)
+                .into_iter()
+                .map(|hit| {
+                    hit.map(|cached| match cached.pull_request {
+                        Some(pr) => BranchPullRequest::Found(Box::new(pr)),
+                        None => BranchPullRequest::Missing,
+                    })
+                })
+                .collect(),
+            _ => vec![None; heads.len()],
+        };
+        let miss_indices: Vec<usize> = answers
+            .iter()
+            .enumerate()
+            .filter_map(|(index, answer)| answer.is_none().then_some(index))
+            .collect();
+        let mut updates = Vec::new();
         let mut failed = false;
-        for batch in heads.chunks(BRANCH_HEAD_BATCH) {
+        for chunk in miss_indices.chunks(BRANCH_HEAD_BATCH) {
             failed = failed || cancellation.is_cancelled();
-            match (!failed)
-                .then(|| self.branch_head_batch(repository, batch, cancellation))
+            let batch_heads: Vec<BranchHead> =
+                chunk.iter().map(|&index| heads[index].clone()).collect();
+            let batch_answers = match (!failed)
+                .then(|| self.branch_head_batch(repository, &batch_heads, cancellation))
                 .and_then(Result::ok)
             {
-                Some(batch) => answers.extend(batch),
+                Some(batch) => batch,
                 None => {
                     failed = true;
-                    answers.extend(batch.iter().map(|_| BranchPullRequest::Unanswered));
+                    vec![BranchPullRequest::Unanswered; chunk.len()]
                 }
+            };
+            let recorded_at = polling::now();
+            for (&index, answer) in chunk.iter().zip(batch_answers) {
+                if let (Some(keys), Some(ttl)) = (&disk_keys, branch_head_ttl_secs(&answer)) {
+                    let pull_request = match &answer {
+                        BranchPullRequest::Found(pr) => Some((**pr).clone()),
+                        BranchPullRequest::Missing => None,
+                        BranchPullRequest::Unanswered => unreachable!(),
+                    };
+                    updates.push((
+                        keys[index].clone(),
+                        repo_cache::CachedBranchHead {
+                            recorded_at,
+                            expires_at: recorded_at.saturating_add(ttl),
+                            pull_request,
+                        },
+                    ));
+                }
+                answers[index] = Some(answer);
             }
         }
+        if let Some((root, _)) = shared_ctx
+            && !updates.is_empty()
+        {
+            let _ = repo_cache::record_branch_heads(&root, updates, polling::now());
+        }
         answers
+            .into_iter()
+            .map(|answer| answer.unwrap_or(BranchPullRequest::Unanswered))
+            .collect()
     }
 
     fn branch_head_batch(
@@ -389,5 +483,69 @@ mod tests {
                 .all(|answer| *answer == BranchPullRequest::Unanswered)
         );
         assert_eq!(forge.queries.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shared_branch_head_cache_serves_hits_and_batches_only_misses() {
+        struct Restore(Option<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = polling::set_test_shared_root(self.0.take());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _guard = Restore(polling::set_test_shared_root(Some(
+            dir.path().join("gh-shared"),
+        )));
+
+        let forge = Forge::new(vec![
+            pull_request(11, "cached-a", "sha-a", "MERGED"),
+            pull_request(12, "fresh-b", "sha-b", "OPEN"),
+        ]);
+        let service = GitHubService::new("gh", forge.clone());
+
+        // First process resolves cached-a and missing-c (1 GraphQL call).
+        let first = service.resolve_branch_heads(
+            &repository(),
+            &[head("cached-a", "sha-a"), head("missing-c", "sha-c")],
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            first.iter().map(number).collect::<Vec<_>>(),
+            [Some(11), None]
+        );
+        assert_eq!(forge.queries.lock().unwrap().len(), 1);
+
+        // Second call for the same branches hits the shared disk cache with 0 gh calls.
+        let second = service.resolve_branch_heads(
+            &repository(),
+            &[head("cached-a", "sha-a"), head("missing-c", "sha-c")],
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            second.iter().map(number).collect::<Vec<_>>(),
+            [Some(11), None]
+        );
+        assert_eq!(forge.queries.lock().unwrap().len(), 1);
+
+        // A mixed batch queries GitHub ONLY for the uncached branch (`fresh-b`).
+        let third = service.resolve_branch_heads(
+            &repository(),
+            &[
+                head("cached-a", "sha-a"),
+                head("fresh-b", "sha-b"),
+                head("missing-c", "sha-c"),
+            ],
+            &CancellationToken::new(),
+        );
+        assert_eq!(
+            third.iter().map(number).collect::<Vec<_>>(),
+            [Some(11), Some(12), None]
+        );
+        let queries = forge.queries.lock().unwrap();
+        assert_eq!(queries.len(), 2);
+        // Only the single uncached branch (`fresh-b`) should be queried ($b0, no $b1).
+        assert!(queries[1].contains("$b0:String!"), "query: {}", queries[1]);
+        assert!(!queries[1].contains("$b1:String!"), "query: {}", queries[1]);
     }
 }

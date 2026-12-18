@@ -3,7 +3,7 @@
 //! Shared across `cagentsd` (Work board) and every `cagents-ui` window via
 //! `polling::shared_root()` so multiple processes polling the same checkouts
 //! do not repeat identical GraphQL repository-resolution queries.
-use super::{GitHubRepoKey, SidebarListing};
+use super::{GitHubRepoKey, PullRequest, PullRequestCheck, PullRequestKey, SidebarListing};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -25,11 +25,19 @@ const CACHE_FILE: &str = "repo-resolutions.json";
 const LOCK_FILE: &str = "repo-resolutions.lock";
 const LISTING_CACHE_FILE: &str = "sidebar-listings.json";
 const LISTING_LOCK_FILE: &str = "sidebar-listings.lock";
+const BRANCH_HEADS_CACHE_FILE: &str = "branch-heads.json";
+const BRANCH_HEADS_LOCK_FILE: &str = "branch-heads.lock";
+const CHECKS_CACHE_FILE: &str = "pr-checks.json";
+const CHECKS_LOCK_FILE: &str = "pr-checks.lock";
 const FORMAT_VERSION: u32 = 1;
 const MAX_ENTRIES: usize = 256;
 const MAX_CACHE_BYTES: u64 = 128 * 1024;
 const MAX_LISTING_ENTRIES: usize = 64;
 const MAX_LISTING_CACHE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_BRANCH_HEAD_ENTRIES: usize = 512;
+const MAX_BRANCH_HEAD_CACHE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CHECKS_ENTRIES: usize = 256;
+const MAX_CHECKS_CACHE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct DiskCache {
@@ -41,6 +49,32 @@ struct DiskCache {
 struct ListingDiskCache {
     version: u32,
     entries: BTreeMap<String, CachedSidebarListing>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct BranchHeadsDiskCache {
+    version: u32,
+    entries: BTreeMap<String, CachedBranchHead>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CachedBranchHead {
+    pub(super) recorded_at: u64,
+    pub(super) expires_at: u64,
+    pub(super) pull_request: Option<PullRequest>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ChecksDiskCache {
+    version: u32,
+    entries: BTreeMap<String, CachedPrChecks>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CachedPrChecks {
+    pub(super) recorded_at: u64,
+    pub(super) expires_at: u64,
+    pub(super) checks: Vec<PullRequestCheck>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -249,7 +283,6 @@ pub(super) fn record(
     temp.persist(&path).map_err(|error| error.error)?;
     Ok(())
 }
-
 /// Computes an opaque SHA-256 key over credential fingerprint and repository
 /// identity for sharing sidebar ETag + PR listings across windows.
 pub(super) fn listing_fingerprint(credential: &str, repository: &GitHubRepoKey) -> String {
@@ -377,6 +410,278 @@ pub(super) fn record_listing(
     Ok(())
 }
 
+fn hash_repo(hasher: &mut Sha256, repository: &GitHubRepoKey) {
+    update_bytes(hasher, repository.host.as_bytes());
+    update_opt_str(hasher, repository.port.map(|p| p.to_string()).as_deref());
+    update_bytes(hasher, repository.owner.as_bytes());
+    update_bytes(hasher, repository.name.as_bytes());
+}
+
+fn finish_hex(hasher: Sha256) -> String {
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Computes an opaque SHA-256 key over credential fingerprint, target
+/// repository, head repository, branch name, and head commit OID so `cagentsd`
+/// and every `cagents-ui` window share checked-out branch PR resolutions.
+pub(super) fn branch_head_fingerprint(
+    credential: &str,
+    repository: &GitHubRepoKey,
+    head_repository: &GitHubRepoKey,
+    branch: &str,
+    head_oid: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    update_bytes(&mut hasher, b"cagents-branch-head-v1");
+    update_bytes(&mut hasher, credential.as_bytes());
+    hash_repo(&mut hasher, repository);
+    hash_repo(&mut hasher, head_repository);
+    update_bytes(&mut hasher, branch.as_bytes());
+    update_bytes(&mut hasher, head_oid.as_bytes());
+    finish_hex(hasher)
+}
+
+fn read_branch_heads_cache(path: &Path) -> Option<BranchHeadsDiskCache> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_BRANCH_HEAD_CACHE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_BRANCH_HEAD_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_BRANCH_HEAD_CACHE_BYTES {
+        return None;
+    }
+    let cache = serde_json::from_slice::<BranchHeadsDiskCache>(&bytes).ok()?;
+    (cache.version == FORMAT_VERSION).then_some(cache)
+}
+
+/// Looks up a batch of shared branch-head PR resolutions in one shared-locked
+/// read, returning `Some(CachedBranchHead)` for each fresh hit.
+pub(super) fn lookup_branch_heads(
+    root: &Path,
+    keys: &[String],
+    now_unix: u64,
+) -> Vec<Option<CachedBranchHead>> {
+    let path = root.join(BRANCH_HEADS_CACHE_FILE);
+    if keys.is_empty() || !path.exists() {
+        return vec![None; keys.len()];
+    }
+    let Ok(_lock) = CacheLock::acquire(root, BRANCH_HEADS_LOCK_FILE, libc::LOCK_SH) else {
+        return vec![None; keys.len()];
+    };
+    let Some(cache) = read_branch_heads_cache(&path) else {
+        return vec![None; keys.len()];
+    };
+    keys.iter()
+        .map(|key| {
+            cache
+                .entries
+                .get(key)
+                .filter(|entry| entry.expires_at > now_unix)
+                .cloned()
+        })
+        .collect()
+}
+
+/// Persists a batch of resolved branch-head PR entries into `root`, keeping
+/// newer concurrent writes intact and bounding cache size.
+pub(super) fn record_branch_heads(
+    root: &Path,
+    updates: Vec<(String, CachedBranchHead)>,
+    now_unix: u64,
+) -> io::Result<()> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let _lock = CacheLock::acquire(root, BRANCH_HEADS_LOCK_FILE, libc::LOCK_EX)?;
+    let path = root.join(BRANCH_HEADS_CACHE_FILE);
+    let mut entries = read_branch_heads_cache(&path)
+        .map(|cache| cache.entries)
+        .unwrap_or_default();
+    entries.retain(|_, existing| existing.expires_at > now_unix);
+    for (key, entry) in updates {
+        let keep_existing = entries
+            .get(&key)
+            .is_some_and(|existing| existing.recorded_at > entry.recorded_at);
+        if !keep_existing {
+            entries.insert(key, entry);
+        }
+    }
+    let evict_oldest = |map: &mut BTreeMap<String, CachedBranchHead>| -> bool {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, item)| (item.recorded_at, item.expires_at))
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        map.remove(&oldest);
+        true
+    };
+    while entries.len() > MAX_BRANCH_HEAD_ENTRIES {
+        if !evict_oldest(&mut entries) {
+            break;
+        }
+    }
+    let payload = loop {
+        let bytes = serde_json::to_vec(&BranchHeadsDiskCache {
+            version: FORMAT_VERSION,
+            entries: entries.clone(),
+        })
+        .map_err(io::Error::other)?;
+        if bytes.len() as u64 <= MAX_BRANCH_HEAD_CACHE_BYTES || entries.len() <= 1 {
+            break bytes;
+        }
+        if !evict_oldest(&mut entries) {
+            break bytes;
+        }
+    };
+    if payload.len() as u64 > MAX_BRANCH_HEAD_CACHE_BYTES {
+        return Ok(());
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".branch-heads.")
+        .tempfile_in(root)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.write_all(&payload)?;
+    temp.flush()?;
+    temp.persist(&path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Computes an opaque SHA-256 key over credential fingerprint, pull request
+/// identity, `updatedAt`, and `headRefOid` so `cagentsd`, `cagents-ui`,
+/// `ceditor`, and `cagents-cli` share PR check results across processes.
+pub(super) fn checks_fingerprint(
+    credential: &str,
+    pull_request: &PullRequestKey,
+    updated_at: &str,
+    head_oid: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    update_bytes(&mut hasher, b"cagents-pr-checks-v1");
+    update_bytes(&mut hasher, credential.as_bytes());
+    hash_repo(&mut hasher, &pull_request.repository);
+    update_bytes(&mut hasher, &pull_request.number.to_le_bytes());
+    update_bytes(&mut hasher, updated_at.as_bytes());
+    update_bytes(&mut hasher, head_oid.as_bytes());
+    finish_hex(hasher)
+}
+
+fn read_checks_cache(path: &Path) -> Option<ChecksDiskCache> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_CHECKS_CACHE_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CHECKS_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_CHECKS_CACHE_BYTES {
+        return None;
+    }
+    let cache = serde_json::from_slice::<ChecksDiskCache>(&bytes).ok()?;
+    (cache.version == FORMAT_VERSION).then_some(cache)
+}
+
+/// Looks up a shared PR check-run entry written by another process if still
+/// fresh at `now_unix`.
+pub(super) fn lookup_checks(root: &Path, key: &str, now_unix: u64) -> Option<CachedPrChecks> {
+    let path = root.join(CHECKS_CACHE_FILE);
+    if !path.exists() {
+        return None;
+    }
+    let _lock = CacheLock::acquire(root, CHECKS_LOCK_FILE, libc::LOCK_SH).ok()?;
+    let cache = read_checks_cache(&path)?;
+    cache
+        .entries
+        .get(key)
+        .filter(|entry| entry.expires_at > now_unix)
+        .cloned()
+}
+
+/// Persists a PR check-run entry into `root`, pruning expired entries and
+/// keeping newer concurrent writes intact.
+pub(super) fn record_checks(
+    root: &Path,
+    key: String,
+    entry: CachedPrChecks,
+    now_unix: u64,
+) -> io::Result<()> {
+    let _lock = CacheLock::acquire(root, CHECKS_LOCK_FILE, libc::LOCK_EX)?;
+    let path = root.join(CHECKS_CACHE_FILE);
+    let mut entries = read_checks_cache(&path)
+        .map(|cache| cache.entries)
+        .unwrap_or_default();
+    entries.retain(|_, existing| existing.expires_at > now_unix);
+    let keep_existing = entries
+        .get(&key)
+        .is_some_and(|existing| existing.recorded_at > entry.recorded_at);
+    if !keep_existing {
+        entries.insert(key, entry);
+    }
+    let evict_oldest = |map: &mut BTreeMap<String, CachedPrChecks>| -> bool {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, item)| (item.recorded_at, item.expires_at))
+            .map(|(k, _)| k.clone())
+        else {
+            return false;
+        };
+        map.remove(&oldest);
+        true
+    };
+    while entries.len() > MAX_CHECKS_ENTRIES {
+        if !evict_oldest(&mut entries) {
+            break;
+        }
+    }
+    let payload = loop {
+        let bytes = serde_json::to_vec(&ChecksDiskCache {
+            version: FORMAT_VERSION,
+            entries: entries.clone(),
+        })
+        .map_err(io::Error::other)?;
+        if bytes.len() as u64 <= MAX_CHECKS_CACHE_BYTES || entries.len() <= 1 {
+            break bytes;
+        }
+        if !evict_oldest(&mut entries) {
+            break bytes;
+        }
+    };
+    if payload.len() as u64 > MAX_CHECKS_CACHE_BYTES {
+        return Ok(());
+    }
+    let mut temp = tempfile::Builder::new()
+        .prefix(".pr-checks.")
+        .tempfile_in(root)?;
+    temp.as_file()
+        .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    temp.write_all(&payload)?;
+    temp.flush()?;
+    temp.persist(&path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 /// Computes a lightweight stat stamp over standard SSH config locations so
 /// repeated `ssh -G` host checks can be skipped while SSH config is unchanged.
 pub(super) fn ssh_config_stamp() -> Vec<(PathBuf, Option<(u64, u64, i64, i64)>)> {
@@ -481,5 +786,65 @@ mod tests {
         assert_eq!(loaded.listed_at, 200);
         // Expired once max_age_secs elapses.
         assert!(lookup_listing(&root, &fp, 3_800, 3_600).is_none());
+    }
+
+    #[test]
+    fn shared_branch_head_and_checks_caches_round_trip_and_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gh-cache");
+        let repo = GitHubRepoKey::new("github.com", None, "owner", "repo").unwrap();
+        let bh_key = branch_head_fingerprint("cred-a", &repo, &repo, "feat/x", "abc123");
+        record_branch_heads(
+            &root,
+            vec![(
+                bh_key.clone(),
+                CachedBranchHead {
+                    recorded_at: 100,
+                    expires_at: 400,
+                    pull_request: None,
+                },
+            )],
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(root.join(BRANCH_HEADS_CACHE_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        let hits = lookup_branch_heads(&root, std::slice::from_ref(&bh_key), 200);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].as_ref().unwrap().recorded_at, 100);
+        assert!(lookup_branch_heads(&root, &[bh_key], 400)[0].is_none());
+
+        let pr_key = PullRequestKey {
+            repository: repo,
+            number: 42,
+        };
+        let ck_key = checks_fingerprint("cred-a", &pr_key, "2026-12-18T00:00:00Z", "abc123");
+        record_checks(
+            &root,
+            ck_key.clone(),
+            CachedPrChecks {
+                recorded_at: 100,
+                expires_at: 130,
+                checks: Vec::new(),
+            },
+            100,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(root.join(CHECKS_CACHE_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(lookup_checks(&root, &ck_key, 120).is_some());
+        assert!(lookup_checks(&root, &ck_key, 130).is_none());
     }
 }
