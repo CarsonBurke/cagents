@@ -1,22 +1,22 @@
 """Contracts for scripts/release-metadata."""
 
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "release-metadata"
-loader = importlib.machinery.SourceFileLoader("release_metadata", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-metadata = importlib.util.module_from_spec(spec)
-loader.exec_module(metadata)
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+SCRIPT = ROOT / "scripts" / "release-metadata"
+metadata = script_loader.load_script("release_metadata", SCRIPT)
 
 VERSION = "1.2.3"
 COMMIT = "a" * 40

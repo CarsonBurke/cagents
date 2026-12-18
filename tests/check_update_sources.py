@@ -1,16 +1,16 @@
 """Contracts for scripts/check-update-sources."""
 
-import importlib.machinery
-import importlib.util
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "check-update-sources"
-loader = importlib.machinery.SourceFileLoader("check_update_sources", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-checker = importlib.util.module_from_spec(spec)
-loader.exec_module(checker)
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
+SCRIPT = ROOT / "scripts" / "check-update-sources"
+checker = script_loader.load_script("check_update_sources", SCRIPT)
 
 
 class UpdateSourceDecisions(unittest.TestCase):

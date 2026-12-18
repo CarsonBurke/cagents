@@ -1,7 +1,5 @@
 #!/usr/bin/env python3
 """Inspect generated Linux packages using disposable executable fixtures."""
-import importlib.machinery
-import importlib.util
 import io
 import json
 import os
@@ -11,6 +9,7 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -18,6 +17,8 @@ from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
 VERSION = "9.9.9"
 # Bounds only a hang; a passing run returns as soon as its process exits.
 HANG_GUARD = 60
@@ -49,10 +50,7 @@ def executables(variant):
 def cef_dist():
     """scripts/cef-dist as a module, to record a fixture distribution the way
     it records the one it prepares."""
-    loader = importlib.machinery.SourceFileLoader("cef_dist", str(ROOT / "scripts/cef-dist"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("cef_dist", loader))
-    loader.exec_module(module)
-    return module
+    return script_loader.load_repo_script(ROOT, "scripts/cef-dist", name="cef_dist", register=False)
 
 
 def runtime_table():
