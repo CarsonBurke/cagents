@@ -196,11 +196,12 @@ pub enum SettingsField {
     ShortcutAssignSlot8,
     ShortcutAssignSlot9,
     ShortcutOpenCandidates,
+    ShortcutNewEditor,
 }
 
 impl SettingsField {
     /// The shortcut table in `KeyboardShortcuts::actions` order.
-    pub const SHORTCUTS: [Self; 57] = [
+    pub const SHORTCUTS: [Self; 58] = [
         Self::ShortcutNewTerminal,
         Self::ShortcutNewChannel,
         Self::ShortcutClonePane,
@@ -258,6 +259,7 @@ impl SettingsField {
         Self::ShortcutAssignSlot8,
         Self::ShortcutAssignSlot9,
         Self::ShortcutOpenCandidates,
+        Self::ShortcutNewEditor,
     ];
 
     /// The shortcut table in the order the settings pane lists it: as
@@ -283,9 +285,10 @@ impl SettingsField {
 
     /// Newer actions listed right after an older one they belong with,
     /// rather than at the end of the table.
-    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 3] = [
+    const SHORTCUTS_LISTED_BESIDE: [(Self, Self); 4] = [
         (Self::ShortcutCyclePaneWidth, Self::ShortcutFitPanes),
         (Self::ShortcutOpenWorktrees, Self::ShortcutOpenCandidates),
+        (Self::ShortcutNewTerminal, Self::ShortcutNewEditor),
         (
             Self::ShortcutToggleInspector,
             Self::ShortcutToggleAllInspectors,
@@ -361,6 +364,7 @@ impl SettingsField {
             Self::ShortcutOpenSettings => "Open settings",
             Self::ShortcutOpenWorktrees => "Open worktrees",
             Self::ShortcutOpenCandidates => "Open candidates",
+            Self::ShortcutNewEditor => "New editor",
             Self::ShortcutMovePaneLeft => "Move pane left",
             Self::ShortcutMovePaneRight => "Move pane right",
             Self::ShortcutReopenPane => "Reopen closed pane",
@@ -515,6 +519,7 @@ impl SettingsField {
             | Self::ShortcutOpenSettings
             | Self::ShortcutOpenWorktrees
             | Self::ShortcutOpenCandidates
+            | Self::ShortcutNewEditor
             | Self::ShortcutMovePaneLeft
             | Self::ShortcutMovePaneRight
             | Self::ShortcutReopenPane
@@ -592,6 +597,7 @@ pub(crate) struct ShortcutDraft {
     open_settings: String,
     open_worktrees: String,
     open_candidates: String,
+    new_editor: String,
     move_pane_left: String,
     move_pane_right: String,
     reopen_pane: String,
@@ -654,6 +660,7 @@ impl ShortcutDraft {
             open_settings: settings::format_chords(&shortcuts.open_settings),
             open_worktrees: settings::format_chords(&shortcuts.open_worktrees),
             open_candidates: settings::format_chords(&shortcuts.open_candidates),
+            new_editor: settings::format_chords(&shortcuts.new_editor),
             move_pane_left: settings::format_chords(&shortcuts.move_pane_left),
             move_pane_right: settings::format_chords(&shortcuts.move_pane_right),
             reopen_pane: settings::format_chords(&shortcuts.reopen_pane),
@@ -1083,6 +1090,7 @@ impl SettingsDraft {
             SettingsField::ShortcutOpenCandidates => {
                 self.keyboard_shortcuts.open_candidates = value
             }
+            SettingsField::ShortcutNewEditor => self.keyboard_shortcuts.new_editor = value,
             SettingsField::ShortcutMovePaneLeft => self.keyboard_shortcuts.move_pane_left = value,
             SettingsField::ShortcutMovePaneRight => self.keyboard_shortcuts.move_pane_right = value,
             SettingsField::ShortcutReopenPane => self.keyboard_shortcuts.reopen_pane = value,
@@ -1279,6 +1287,10 @@ pub fn settings_update(
         }
         SettingsField::ShortcutOpenCandidates => {
             next.keyboard_shortcuts.open_candidates = settings::parse_chords(value);
+            Ok(())
+        }
+        SettingsField::ShortcutNewEditor => {
+            next.keyboard_shortcuts.new_editor = settings::parse_chords(value);
             Ok(())
         }
         SettingsField::ShortcutMovePaneLeft => {
@@ -1913,6 +1925,7 @@ impl SettingsField {
             Self::ShortcutOpenSettings => Some(Command::OpenSettings),
             Self::ShortcutOpenWorktrees => Some(Command::OpenWorktrees),
             Self::ShortcutOpenCandidates => Some(Command::OpenCandidates),
+            Self::ShortcutNewEditor => Some(Command::NewEditor),
             Self::ShortcutMovePaneLeft => Some(Command::MovePaneLeft),
             Self::ShortcutMovePaneRight => Some(Command::MovePaneRight),
             Self::ShortcutReopenPane => Some(Command::ReopenPane),
@@ -2007,6 +2020,7 @@ impl ShortcutDraft {
             (Command::OpenSettings, self.open_settings.as_str()),
             (Command::OpenWorktrees, self.open_worktrees.as_str()),
             (Command::OpenCandidates, self.open_candidates.as_str()),
+            (Command::NewEditor, self.new_editor.as_str()),
             (Command::MovePaneLeft, self.move_pane_left.as_str()),
             (Command::MovePaneRight, self.move_pane_right.as_str()),
             (Command::ReopenPane, self.reopen_pane.as_str()),

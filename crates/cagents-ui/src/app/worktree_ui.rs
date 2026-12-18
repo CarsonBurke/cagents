@@ -2582,7 +2582,7 @@ impl Cagents {
             .or_else(|| crate::device::home().cloned())
     }
 
-    fn scoped_directory(&self) -> Option<PathBuf> {
+    pub(super) fn scoped_directory(&self) -> Option<PathBuf> {
         // In the workspace, the marked slot's pane stands for the scope: a
         // new pane joins its channel, or its worktree, not the place the
         // window returns to.

@@ -273,6 +273,16 @@ impl Cagents {
             .unwrap_or_else(|_| Task::none())
     }
 
+    /// Focuses the repository pane a panel row opens its file or change in.
+    /// An inspector laid over that pane's content, which the row was likely
+    /// picked from, steps aside so what opens is in sight rather than behind
+    /// the list, and the keyboard follows it there.
+    pub(super) fn reveal_repository_pane(&mut self, card: CardId) -> Task<Message> {
+        let focus = self.focus_pane(card);
+        let uncover = self.uncover_pane(card);
+        Task::batch([focus, uncover])
+    }
+
     /// Routes one panel row to the worktree's repository card.
     ///
     /// A browser already editing that file is focused as it is. Otherwise the
@@ -312,7 +322,7 @@ impl Cagents {
         // opening a second copy that would lack those edits.
         if let Some(card) = self.repository_editing(&key.canonical_path, path.as_path()) {
             self.pending_panel_open = None;
-            return self.focus_pane(card);
+            return self.reveal_repository_pane(card);
         }
         let path = path.as_path().to_path_buf();
         match self.repository_panel_destination(&key.canonical_path, &path, opener) {
@@ -322,7 +332,7 @@ impl Cagents {
                     path,
                     ignored,
                 });
-                let focus = self.focus_pane(card);
+                let focus = self.reveal_repository_pane(card);
                 Task::batch([
                     focus,
                     cosmic::task::message(Message::Repository(RepositoryAction::RefreshFiles {

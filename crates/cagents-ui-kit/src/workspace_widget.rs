@@ -116,6 +116,8 @@ pub enum GlobalShortcut {
     FocusPane8,
     FocusPane9,
     NewTerminal,
+    /// Opens an editor pane on the worktree the sidebar shows.
+    NewEditor,
     NewChannel,
     ClonePane,
     CloseFocusedCard,
@@ -490,6 +492,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         scope: ShortcutScope::Workspace,
     },
     ShortcutDescriptor {
+        action: GlobalShortcut::NewEditor,
+        label: "New editor",
+        repeatable: false,
+        scope: ShortcutScope::Workspace,
+    },
+    ShortcutDescriptor {
         action: GlobalShortcut::NewChannel,
         label: "New channel",
         repeatable: false,
@@ -695,6 +703,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::FocusPane8 => &shortcuts.focus_pane_8,
         GlobalShortcut::FocusPane9 => &shortcuts.focus_pane_9,
         GlobalShortcut::NewTerminal => &shortcuts.new_terminal,
+        GlobalShortcut::NewEditor => &shortcuts.new_editor,
         GlobalShortcut::NewChannel => &shortcuts.new_channel,
         GlobalShortcut::ClonePane => &shortcuts.clone_pane,
         GlobalShortcut::CloseFocusedCard => &shortcuts.close_focused_column,

@@ -371,6 +371,10 @@ pub struct KeyboardShortcuts {
     /// Opens the Work pane on its Candidates view, while
     /// [`AppSettings::candidates_enabled`] offers it.
     pub open_candidates: Vec<String>,
+    /// Opens an editor pane on the worktree the sidebar shows. Unbound by
+    /// default: the new-tab menu and the palette offer it, and a binding
+    /// added now could take a chord someone's table already uses.
+    pub new_editor: Vec<String>,
 }
 
 impl Default for KeyboardShortcuts {
@@ -459,6 +463,7 @@ impl KeyboardShortcuts {
                 assign_slot_9: chords(&["Alt+Shift+9"]),
                 // Beside `Ctrl+Shift+E`, which opens the Worktrees view.
                 open_candidates: chords(&["Ctrl+Shift+K"]),
+                new_editor: Vec::new(),
             },
             ShortcutPlatform::MacOs => Self {
                 new_terminal: chords(&["Cmd+Shift+T"]),
@@ -523,6 +528,7 @@ impl KeyboardShortcuts {
                 assign_slot_8: chords(&["Cmd+Option+8"]),
                 assign_slot_9: chords(&["Cmd+Option+9"]),
                 open_candidates: chords(&["Cmd+Shift+K"]),
+                new_editor: Vec::new(),
             },
         }
     }
@@ -676,7 +682,7 @@ impl KeyboardShortcuts {
     }
 
     /// Every action's chord list, in the order the dialog presents them.
-    pub fn actions(&self) -> [&Vec<String>; 57] {
+    pub fn actions(&self) -> [&Vec<String>; 58] {
         [
             &self.new_terminal,
             &self.new_channel,
@@ -735,6 +741,7 @@ impl KeyboardShortcuts {
             &self.assign_slot_8,
             &self.assign_slot_9,
             &self.open_candidates,
+            &self.new_editor,
         ]
     }
 
@@ -798,6 +805,7 @@ impl KeyboardShortcuts {
             54 => self.assign_slot_8 = chords,
             55 => self.assign_slot_9 = chords,
             56 => self.open_candidates = chords,
+            57 => self.new_editor = chords,
             _ => panic!("unknown shortcut action"),
         }
     }
@@ -905,7 +913,7 @@ impl KeyboardShortcuts {
 }
 
 /// The serialized name of each action, in `KeyboardShortcuts::actions` order.
-const SHORTCUT_ACTIONS: [&str; 57] = [
+const SHORTCUT_ACTIONS: [&str; 58] = [
     "new_terminal",
     "new_channel",
     "clone_pane",
@@ -963,6 +971,7 @@ const SHORTCUT_ACTIONS: [&str; 57] = [
     "assign_slot_8",
     "assign_slot_9",
     "open_candidates",
+    "new_editor",
 ];
 
 /// The shortcut action that opens the Candidates view, which
@@ -3275,7 +3284,7 @@ fn preserve_existing_shortcut(shortcuts: &mut toml::Table, action: &str) {
 
 /// The actions added after the shortcut table was introduced, each of which
 /// an older table may lack.
-const INTRODUCED_SHORTCUT_ACTIONS: [&str; 52] = [
+const INTRODUCED_SHORTCUT_ACTIONS: [&str; 53] = [
     "find_in_pane",
     "toggle_projects",
     "rename_pane",
@@ -3328,6 +3337,7 @@ const INTRODUCED_SHORTCUT_ACTIONS: [&str; 52] = [
     "assign_slot_8",
     "assign_slot_9",
     "open_candidates",
+    "new_editor",
 ];
 
 /// Introduced actions that every build writing a table at the paired

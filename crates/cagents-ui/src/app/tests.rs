@@ -4723,6 +4723,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
 
     let messages = [
         Message::NewTerminal,
+        Message::NewEditor,
         Message::NewBrowser,
         Message::OpenLink(
             focused,
@@ -5158,6 +5159,228 @@ fn new_tab_menu_keys_step_from_the_row_the_keyboard_is_on() {
     frames.press(&mut app, Named::ArrowDown);
     assert_eq!(frames.focused.as_ref(), Some(&rows[3]));
     assert_eq!(app.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+}
+
+/// A project with its main checkout at `/repo` and a `feature` worktree.
+fn editor_scope_project(app: &mut Cagents) -> (ProjectId, PathBuf, PathBuf) {
+    let project = ProjectId::new();
+    let main = PathBuf::from("/repo");
+    let feature = PathBuf::from("/repo/.worktrees/feature");
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "repo".into(),
+        main.clone(),
+        vec![
+            SidebarWorktree::from_durable(WorktreeId::new(), main.clone(), Some("main".into())),
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                feature.clone(),
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    (project, main, feature)
+}
+
+fn launch_editor(app: &mut Cagents, frames: &mut AppFrames) {
+    let launch = app.update(Message::ChromeUi(chrome_ui::Action::Launch(
+        chrome_ui::NewTab::Editor,
+    )));
+    frames.settle(app, launch);
+}
+
+/// The new-tab menu's Editor opens where New terminal would start: in the
+/// worktree holding the focused terminal's directory, even one nested in
+/// another checkout and not the one the sidebar shows. It lands after the
+/// focused pane, focused, at its file list. With no project, nothing opens
+/// and the notice says what to do.
+#[test]
+fn new_tab_editor_opens_where_a_new_terminal_would() {
+    let mut app = context_inspector_test_app(true);
+    let opener = app.workspace.focused().unwrap();
+    let mut frames = AppFrames::new();
+
+    launch_editor(&mut app, &mut frames);
+    assert_eq!(app.workspace.order().collect::<Vec<_>>(), vec![opener]);
+    assert!(
+        app.notices
+            .entries
+            .iter()
+            .any(|entry| entry.notice.message == "Open a project to browse its files"),
+        "the person learns why no editor opened"
+    );
+
+    let (project, main, feature) = editor_scope_project(&mut app);
+    app.active_workspace = Some(feature.clone());
+    assert!(app.sidebar_state.sync_active_worktree(
+        &app.sidebar_model,
+        &SidebarFocus::Repository {
+            worktree: main.clone(),
+        },
+    ));
+    // The terminal's shell moved into the nested worktree.
+    app.terminal_working_directories
+        .insert(opener, feature.join("src"));
+    assert_eq!(
+        app.editor_worktree().map(|key| key.canonical_path),
+        Some(feature.clone()),
+        "the menu row names the worktree a terminal would start in"
+    );
+    launch_editor(&mut app, &mut frames);
+
+    let editor = app.workspace.focused().expect("the editor is focused");
+    assert_ne!(editor, opener);
+    let order: Vec<_> = app.workspace.order().collect();
+    let at = |card| order.iter().position(|&shown| shown == card);
+    assert_eq!(
+        at(editor),
+        at(opener).map(|index| index + 1),
+        "the editor joins right after the pane it was opened from"
+    );
+    let Some(CardKind::Repository(view)) = app.card_state(editor).map(|card| &card.kind) else {
+        panic!("the new pane is an editor");
+    };
+    assert_eq!(view.project, project);
+    assert_eq!(view.worktree, feature);
+    assert_eq!(view.selected_file, None);
+    assert!(
+        app.pane_inspectors.is_open(editor),
+        "its pane lists no files, so its inspector opens to list them"
+    );
+    assert_eq!(
+        app.workspace_view_shown(),
+        Some(context_sections::WorkspaceView::Files),
+        "the inspector shows Files, not source control"
+    );
+}
+
+/// In a pane too narrow to dock its inspector, the new editor's Files cover
+/// its empty content, and a file picked there opens in sight: the list
+/// steps aside as Escape would put it away.
+#[test]
+fn new_editor_in_a_narrow_pane_lists_its_files_over_it_until_one_is_picked() {
+    let mut app = context_inspector_test_app(true);
+    let mut frames = AppFrames::new();
+    let (_, main, _) = editor_scope_project(&mut app);
+    app.active_workspace = Some(main);
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(500.0),
+    }));
+    launch_editor(&mut app, &mut frames);
+    app.settle_pane_inspectors();
+    let editor = app.workspace.focused().expect("the editor is focused");
+    assert!(app.pane_too_narrow(editor));
+    assert_eq!(
+        app.pane_inspector_layout(editor),
+        Some(InspectorLayout::Overlay)
+    );
+    assert_eq!(
+        app.workspace_view_shown(),
+        Some(context_sections::WorkspaceView::Files)
+    );
+
+    let key = app.editor_worktree().expect("the editor's worktree");
+    let pick = app.route_panel_open_in(&key, &RepoPath::parse("README.md").unwrap(), Some(editor));
+    frames.settle(&mut app, pick);
+    let slid = app.advance_pane_inspector_transitions(Instant::now() + DIALOG_TRANSITION_DURATION);
+    frames.settle(&mut app, slid);
+    assert_eq!(
+        frames.focused,
+        Some(app.card_keyboard_focus(editor)),
+        "the keyboard follows the file into the editor, not to the inspector's toggle"
+    );
+    assert_ne!(
+        frames.focused,
+        Some(card_control_id(editor, "inspector.toggle"))
+    );
+    assert_eq!(
+        app.pending_panel_open.as_ref().map(|open| open.card),
+        Some(editor),
+        "the file opens in the editor whose list it was picked from"
+    );
+    assert!(!app.pane_inspectors.is_open(editor));
+    assert_eq!(
+        app.pane_inspector_layout(editor),
+        None,
+        "nothing covers the file it opens"
+    );
+}
+
+/// Where New terminal's directory is in no listed worktree, the editor
+/// opens on the worktree the sidebar shows, or, with no worktree shown and
+/// one project open, on that project's main checkout. The palette offers
+/// New editor, unbound, only while there is one to open on.
+#[test]
+fn new_editor_falls_back_to_the_sidebar_worktree_or_the_only_project() {
+    let mut app = context_inspector_test_app(true);
+    let opener = app.workspace.focused().unwrap();
+    assert!(app.settings.keyboard_shortcuts.new_editor.is_empty());
+    let offered = |app: &mut Cagents| {
+        let _ = app.update_palette(palette_ui::Action::Open);
+        let _ = app.update_palette(palette_ui::Action::Query("new editor".into()));
+        let offered = app.palette_entries().iter().any(|(label, _, message)| {
+            label == "New editor"
+                && matches!(
+                    message,
+                    Message::RunCommand(workspace_widget::GlobalShortcut::NewEditor)
+                )
+        });
+        let _ = app.update_palette(palette_ui::Action::Close);
+        offered
+    };
+    assert!(!offered(&mut app), "nothing to open on, so not offered");
+
+    app.terminal_working_directories
+        .insert(opener, "/elsewhere".into());
+    let (_, main, _) = editor_scope_project(&mut app);
+    assert_eq!(
+        app.editor_worktree().map(|key| key.canonical_path),
+        Some(main.clone()),
+        "a lone project with no channel open still has files to browse"
+    );
+    assert!(offered(&mut app));
+
+    // With two projects and none shown, which one is the person's to say.
+    let other = ProjectId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        other,
+        RepositoryId::new(),
+        "other".into(),
+        PathBuf::from("/other"),
+        vec![SidebarWorktree::from_durable(
+            WorktreeId::new(),
+            PathBuf::from("/other"),
+            Some("main".into()),
+        )],
+        Vec::new(),
+    ));
+    assert_eq!(app.editor_worktree(), None);
+    assert_eq!(
+        app.editor_unavailable_reason(),
+        "Open a channel in the project you want to browse"
+    );
+    assert!(!offered(&mut app));
+
+    assert!(app.sidebar_state.sync_active_worktree(
+        &app.sidebar_model,
+        &SidebarFocus::Repository {
+            worktree: main.clone(),
+        },
+    ));
+    assert!(offered(&mut app));
+    let mut frames = AppFrames::new();
+    let run = app.update(Message::RunCommand(
+        workspace_widget::GlobalShortcut::NewEditor,
+    ));
+    frames.settle(&mut app, run);
+    let editor = app.workspace.focused().expect("the editor is focused");
+    assert!(matches!(
+        app.card_state(editor).map(|card| &card.kind),
+        Some(CardKind::Repository(view)) if view.worktree == main
+    ));
 }
 
 #[test]
@@ -5970,6 +6193,7 @@ fn modal_rejects_editor_input_but_accepts_async_repository_completions() {
     ));
     for message in [
         Message::NewTerminal,
+        Message::NewEditor,
         Message::NewBrowser,
         Message::FocusCard(card),
         Message::ResizeCard { card, width: 640.0 },

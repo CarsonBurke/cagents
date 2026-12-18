@@ -18076,3 +18076,60 @@ fn member_drag_scrolls_only_toward_the_lists_own_edges() {
         "the list doesn't scroll past the end of the dragged row's group",
     );
 }
+
+/// A path names the deepest listed worktree holding it, so one nested in
+/// another's checkout wins, and a folder project holds its own files.
+#[test]
+fn worktree_holding_names_the_deepest_listed_worktree_or_folder() {
+    let repo = ProjectId::new();
+    let feature = WorktreeId::new();
+    let folder = ProjectId::new();
+    let mut notes = SidebarProject::new(
+        folder,
+        crate::repository::RepositoryId::new(),
+        "notes".into(),
+        "/notes".into(),
+        Vec::new(),
+        Vec::new(),
+    );
+    notes.kind = ProjectKind::Folder;
+    let model = SidebarModel::ready(
+        SidebarMode::Expanded,
+        vec![
+            SidebarProject::new(
+                repo,
+                crate::repository::RepositoryId::new(),
+                "repo".into(),
+                "/repo".into(),
+                vec![
+                    SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), None),
+                    SidebarWorktree::from_durable(feature, "/repo/.worktrees/feature".into(), None),
+                ],
+                Vec::new(),
+            ),
+            notes,
+        ],
+    );
+    let held = |path: &str| model.worktree_holding(Path::new(path));
+    let nested = held("/repo/.worktrees/feature/src/lib.rs").unwrap();
+    assert_eq!((nested.project_id, nested.worktree_id), (repo, feature));
+    assert_eq!(
+        held("/repo/src").unwrap().canonical_path,
+        PathBuf::from("/repo")
+    );
+    assert_eq!(held("/notes/today.md").unwrap().project_id, folder);
+    assert!(
+        held("/repository").is_none(),
+        "a prefix of a name is not a parent"
+    );
+    assert!(held("/elsewhere").is_none());
+
+    // The main checkout stands for a Git project, the folder for a folder.
+    let main = model.project(repo).unwrap().main_key().unwrap();
+    assert_eq!(main.canonical_path, PathBuf::from("/repo"));
+    assert_ne!(main.worktree_id, feature);
+    assert_eq!(
+        model.project(folder).unwrap().main_key(),
+        model.project(folder).unwrap().folder_key()
+    );
+}

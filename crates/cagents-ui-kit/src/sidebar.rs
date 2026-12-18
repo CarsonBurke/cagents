@@ -529,6 +529,26 @@ impl SidebarModel {
         })
     }
 
+    /// The listed worktree, or folder project, that holds `path`: the
+    /// deepest one, so a worktree nested in another's checkout, as under
+    /// `.worktrees/`, is the one a path inside it names.
+    pub fn worktree_holding(&self, path: &Path) -> Option<ActiveWorktreeKey> {
+        self.projects
+            .iter()
+            .flat_map(|project| {
+                project
+                    .folder_key()
+                    .into_iter()
+                    .chain(project.worktrees.iter().map(|worktree| ActiveWorktreeKey {
+                        project_id: project.id,
+                        worktree_id: worktree.id,
+                        canonical_path: worktree.path.clone(),
+                    }))
+            })
+            .filter(|key| path.starts_with(&key.canonical_path))
+            .max_by_key(|key| key.canonical_path.components().count())
+    }
+
     /// True while `key` still names a worktree this model knows about.
     pub fn contains_worktree(&self, key: &ActiveWorktreeKey) -> bool {
         self.project(key.project_id).is_some_and(|project| {
@@ -1225,6 +1245,22 @@ impl SidebarProject {
             project_id: self.id,
             worktree_id: WorktreeId::from_uuid(self.id.as_uuid()),
             canonical_path: self.repository.clone(),
+        })
+    }
+
+    /// The worktree that stands for the whole project: a folder itself, or
+    /// the main checkout's row once the rows are read.
+    pub fn main_key(&self) -> Option<ActiveWorktreeKey> {
+        self.folder_key().or_else(|| {
+            let folder = self.folder();
+            self.worktrees
+                .iter()
+                .find(|worktree| worktree.path == folder)
+                .map(|worktree| ActiveWorktreeKey {
+                    project_id: self.id,
+                    worktree_id: worktree.id,
+                    canonical_path: worktree.path.clone(),
+                })
         })
     }
 

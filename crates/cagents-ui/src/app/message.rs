@@ -81,6 +81,8 @@ pub enum Message {
         paths: Vec<RepoPath>,
     },
     NewTerminal,
+    /// Opens an editor pane on the worktree the sidebar shows.
+    NewEditor,
     TerminalFailure(terminal_failure::Action),
     TerminalSave(terminal_save::Action),
     TerminalIdsReserved(crate::device::DeviceKey, Vec<TerminalId>),
