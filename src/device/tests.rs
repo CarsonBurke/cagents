@@ -810,7 +810,7 @@ fn only_a_device_that_never_answered_reads_as_unreachable() {
     assert_eq!(
         forward(
             "i=0; while [ $i -lt 100 ]; do printf 'Authorized use only. Activity is logged.\\n' >&2; i=$((i+1)); done; \
-             printf 'me@fixture: Permission denied (publickey).\\n' >&2; exit 255"
+                 printf 'me@fixture: Permission denied (publickey).\\n' >&2; exit 255"
         )
         .as_deref(),
         Some("me@fixture: Permission denied (publickey)")
@@ -1123,7 +1123,7 @@ fn a_device_ssh_cannot_reach_is_named_with_what_ssh_said() {
     assert_eq!(
         ssh_reason(
             "** WARNING: connection is not using a post-quantum key exchange algorithm.\n\
-             ssh: connect to host build-host port 22: Connection timed out\n"
+                 ssh: connect to host build-host port 22: Connection timed out\n"
         )
         .as_deref(),
         Some("connect to host build-host port 22: Connection timed out")
@@ -1410,14 +1410,14 @@ fn device_configuration_accepts_extensions_and_keeps_the_existing_carrier() {
     fs::write(
         &path,
         br#"{
-            "future_registry_field": ["ignored"],
-            "devices": [{
-                "name": "build",
-                "host": "fw16",
-                "carrier": {"kind":"ssh","host":"future-host","future_carrier_field":true},
-                "future_device_field": {"nested": 1}
-            }]
-        }"#,
+                "future_registry_field": ["ignored"],
+                "devices": [{
+                    "name": "build",
+                    "host": "fw16",
+                    "carrier": {"kind":"ssh","host":"future-host","future_carrier_field":true},
+                    "future_device_field": {"nested": 1}
+                }]
+            }"#,
     )
     .unwrap();
     let build = profile("build", "fw16", "cagents");
@@ -1460,16 +1460,16 @@ fn device_save_writes_the_legacy_registry_bytes() {
         fs::read(&path).unwrap(),
         br#"{
   "devices": [
-{
-  "name": "backup",
-  "host": "other",
-  "executable": "~/.local/bin/cagents"
-},
-{
-  "name": "build",
-  "host": "fw16",
-  "executable": "cagents"
-}
+    {
+      "name": "backup",
+      "host": "other",
+      "executable": "~/.local/bin/cagents"
+    },
+    {
+      "name": "build",
+      "host": "fw16",
+      "executable": "cagents"
+    }
   ]
 }
 "#
@@ -1724,7 +1724,7 @@ fn ssh_forwarding_ends_an_idle_session_when_the_caller_drops_after_write_eof() {
         .args([
             "-c",
             "IFS= read -r request || exit 1; IFS= read -r extra && exit 2; \
-             printf 'queued:%s\\n' \"$request\"; exec /bin/sleep 30",
+                 printf 'queued:%s\\n' \"$request\"; exec /bin/sleep 30",
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

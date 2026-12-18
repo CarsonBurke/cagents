@@ -7390,9 +7390,9 @@ fn omp_with_settings(directory: &std::path::Path, mode: &str) -> String {
     let omp = directory.join(format!("omp-{mode}"));
     let script = format!(
         "#!/bin/sh\n\
-         [ \"$*\" = 'config get tools.approvalMode --json' ] || exit 2\n\
-         [ -n '{mode}' ] || exit 1\n\
-         printf '{{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}}' \"${{OMP_PROFILE:-{mode}}}\"\n"
+             [ \"$*\" = 'config get tools.approvalMode --json' ] || exit 2\n\
+             [ -n '{mode}' ] || exit 1\n\
+             printf '{{\"key\":\"tools.approvalMode\",\"value\":\"%s\"}}' \"${{OMP_PROFILE:-{mode}}}\"\n"
     );
     // A parallel test's fork can hold this process's writer open while
     // the script runs, which fails with ETXTBSY; a short-lived shell owns

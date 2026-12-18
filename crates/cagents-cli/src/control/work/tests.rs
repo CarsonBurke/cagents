@@ -282,8 +282,8 @@ fn boards_group_by_column_and_report_what_could_not_be_read() {
     assert!(
         human.ends_with(
             "repo: GitHub is unavailable: gh is not installed\n\
-             Linear tickets could not be looked up: Add a Linear key\n\
-             (project repo at /repo)"
+                 Linear tickets could not be looked up: Add a Linear key\n\
+                 (project repo at /repo)"
         ),
         "{human}"
     );
@@ -363,7 +363,7 @@ fn one_projects_board_names_it_once_and_drops_columns_no_card_has() {
     assert!(
         board_human(&both, &all, NOW).ends_with(
             "hint: `cagents work rm CARD --project PROJECT --dry-run` \
-             shows what removing a landed worktree loses"
+                 shows what removing a landed worktree loses"
         ),
         "{human}"
     );
@@ -384,8 +384,8 @@ fn a_listing_shows_the_newest_cards_of_each_column_and_how_to_see_the_rest() {
     assert!(
         human.ends_with(
             "hint: `cagents work --column in-progress --limit 0` lists the rest; \
-             `cagents work --all` lists every project; \
-             `cagents work rm CARD --dry-run` shows what removing a landed worktree loses"
+                 `cagents work --all` lists every project; \
+                 `cagents work rm CARD --dry-run` shows what removing a landed worktree loses"
         ),
         "{human}"
     );
@@ -539,7 +539,7 @@ fn hints_extend_the_command_that_listed_the_board() {
         .retain(|item| item.column == Column::InProgress);
     assert!(board_human(&filtered, &named, NOW).ends_with(
         "hint: `cagents --device fw16 work --project 'my repo' --column in-progress --limit 0` \
-             lists the rest"
+                 lists the rest"
     ));
     let named = Listing {
         column: None,
@@ -547,7 +547,7 @@ fn hints_extend_the_command_that_listed_the_board() {
     };
     assert!(board_human(&board, &named, NOW).ends_with(
         "`cagents --device fw16 work rm CARD --project 'my repo' --dry-run` \
-             shows what removing a landed worktree loses"
+                 shows what removing a landed worktree loses"
     ));
 }
 
@@ -718,7 +718,7 @@ fn many_snapshots_list_in_a_bounded_page() {
             created_at_unix_ms: Some(1_800_000_000_000 - index * 60_000),
             subject: format!(
                 "WIP on fix/{index}: 0123456789ab a commit message that goes on and on \
-                 about what it changed and why it had to"
+                     about what it changed and why it had to"
             ),
             worktree: Some(format!("/home/person/notes/.worktrees/fix-{index}").into()),
         })

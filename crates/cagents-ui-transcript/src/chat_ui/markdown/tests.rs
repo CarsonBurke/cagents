@@ -184,8 +184,8 @@ fn measure_parsing_math() {
     let paragraph = |round: usize, open: &str, close: &str| {
         format!(
             "Step {round}: the policy maximizes {open}\\mathbb{{E}}[r_{{{round}}}]{close} where \
-             {open}a_t \\sim \\pi_\\Phi(\\mathcal{{H}}_{{1:t}}) + {round}{close}, and \
-             {open}\\frac{{n(n+1)}}{{{round}}}{close} grows.\n\n"
+                 {open}a_t \\sim \\pi_\\Phi(\\mathcal{{H}}_{{1:t}}) + {round}{close}, and \
+                 {open}\\frac{{n(n+1)}}{{{round}}}{close} grows.\n\n"
         )
     };
     let math = (0..300)
@@ -787,7 +787,7 @@ fn links(content: &Content) -> Vec<(String, String)> {
 #[test]
 fn bare_addresses_and_file_positions_are_links() {
     let answer = "See (https://example.com/a_(b)), src/main.rs:42:7. Then \
-        docs/guide.md:9, *lib.rs:3*, docker/Dockerfile:4, .env:2, .env.local:3 and <https://kept.example>.";
+            docs/guide.md:9, *lib.rs:3*, docker/Dockerfile:4, .env:2, .env.local:3 and <https://kept.example>.";
     let content = Content::parse(answer);
     let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
         list.iter()
@@ -813,7 +813,7 @@ fn bare_addresses_and_file_positions_are_links() {
     assert_eq!(
         text.plain().as_ref(),
         "See (https://example.com/a_(b)), src/main.rs:42:7. Then docs/guide.md:9, \
-         lib.rs:3, docker/Dockerfile:4, .env:2, .env.local:3 and https://kept.example."
+             lib.rs:3, docker/Dockerfile:4, .env:2, .env.local:3 and https://kept.example."
     );
     // A code span that is exactly a position opens too, still as code.
     let content = Content::parse("Open `src/code.rs:22` or `cargo test src/a.rs:3`.");
@@ -834,9 +834,9 @@ fn bare_addresses_and_file_positions_are_links() {
     // positions stay as written.
     let content = Content::parse(
         "[the docs](https://display.example) at 12:30, issue:42, v1.2:3, \
-         ftp://host/x, https:// alone, api.example.com:5432, db.internal:6379, \
-         ghcr.io/org/app:2, docker.io/library/node:20, bitnami/redis:7, \
-         app.localhost:3000, api.example.dev:8443, src/bin:3 and std::fmt.",
+             ftp://host/x, https:// alone, api.example.com:5432, db.internal:6379, \
+             ghcr.io/org/app:2, docker.io/library/node:20, bitnami/redis:7, \
+             app.localhost:3000, api.example.dev:8443, src/bin:3 and std::fmt.",
     );
     assert_eq!(
         links(&content),
@@ -856,7 +856,7 @@ fn files_without_a_line_are_links_where_they_read_as_files() {
     };
     let content = Content::parse(
         "Wrote docs/report.html and /tmp/out.pdf; see ./notes.md, and/or I/O, \
-         Node.js, e.g. this, example.com/page.html and docs/ itself.",
+             Node.js, e.g. this, example.com/page.html and docs/ itself.",
     );
     assert_eq!(
         links(&content),
@@ -864,7 +864,7 @@ fn files_without_a_line_are_links_where_they_read_as_files() {
     );
     let content = Content::parse(
         "Open `index.html`, `Cargo.lock` or `config.toml`, not `self.state`, \
-         `runtime.session`, `.env`, `foo.bar()` or `a.b = c`.",
+             `runtime.session`, `.env`, `foo.bar()` or `a.b = c`.",
     );
     assert_eq!(
         links(&content),
@@ -873,8 +873,8 @@ fn files_without_a_line_are_links_where_they_read_as_files() {
     // Method calls and project names end in a file extension too.
     let content = Content::parse(
         "Call `console.log`, `response.json`, `mutex.lock`, `mock.patch`, `$.html`, \
-         `Next.js` or `stdio.h`; open `package.json`, `build-2024.log`, \
-         `fix-links.patch` or `server.py`.",
+             `Next.js` or `stdio.h`; open `package.json`, `build-2024.log`, \
+             `fix-links.patch` or `server.py`.",
     );
     assert_eq!(
         links(&content),
@@ -889,8 +889,8 @@ fn files_without_a_line_are_links_where_they_read_as_files() {
     // directories and dots of their own.
     let content = Content::parse(
         "Use React/Next.js or TypeScript/Node.js with application/vnd.api+json \
-         from localhost/index.html or docs.rs/serde/struct.X.html; \
-         src/Main.java, ./React/App.tsx and Sources/App/main.swift are files.",
+             from localhost/index.html or docs.rs/serde/struct.X.html; \
+             src/Main.java, ./React/App.tsx and Sources/App/main.swift are files.",
     );
     assert_eq!(
         links(&content),

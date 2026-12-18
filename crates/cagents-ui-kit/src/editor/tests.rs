@@ -198,8 +198,8 @@ fn a_file_that_claims_to_be_an_image_but_does_not_decode() {
         (
             "logo.png",
             "version https://git-lfs.github.com/spec/v1\n\
-             oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n\
-             size 12345\n",
+                 oid sha256:4d7a214614ab2935c943f9e0ff69d22eadbb8f32b1258daaa5e2ca24d17e2393\n\
+                 size 12345\n",
         ),
         ("photo.jpg", "<!DOCTYPE html><title>404 Not Found</title>\n"),
         ("weak.bmp", "BM25 ranking\n"),
@@ -284,10 +284,10 @@ fn a_weak_signature_without_an_image_name_is_not_evidence() {
 #[test]
 fn svg_styles_and_internal_references_render_with_straight_alpha() {
     let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2">
-        <style>.color { fill: #ff0000; fill-opacity: 0.5; }</style>
-        <defs><rect id="square" class="color" width="2" height="2"/></defs>
-        <use href="#square"/>
-    </svg>"##;
+            <style>.color { fill: #ff0000; fill-opacity: 0.5; }</style>
+            <defs><rect id="square" class="color" width="2" height="2"/></defs>
+            <use href="#square"/>
+        </svg>"##;
     let FileContent::Image {
         width,
         height,

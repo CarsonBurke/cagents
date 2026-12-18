@@ -256,7 +256,7 @@ fn startup_invalid_delta_and_sqlite_constraint_are_not_resource_failures() {
         .db
         .execute_batch(
             "CREATE TRIGGER refuse_item BEFORE INSERT ON items BEGIN
-             SELECT RAISE(ABORT, 'fixture constraint'); END;",
+                 SELECT RAISE(ABORT, 'fixture constraint'); END;",
         )
         .unwrap();
     assert!(matches!(
@@ -844,19 +844,19 @@ fn replay_claude_tool_input(bytes: usize) {
         .db
         .execute_batch(
             "CREATE TEMP TABLE writes (
-                 bytes INTEGER NOT NULL, inserted INTEGER NOT NULL,
-                 replaced INTEGER NOT NULL
-             );
-             INSERT INTO writes VALUES (0, 0, 0);
-             CREATE TEMP TRIGGER counted_insert AFTER INSERT ON chunks BEGIN
-                 UPDATE writes SET bytes=bytes+length(new.data), inserted=inserted+1;
-             END;
-             CREATE TEMP TRIGGER counted_delete AFTER DELETE ON chunks BEGIN
-                 UPDATE writes SET replaced=replaced+length(old.data);
-             END;
-             CREATE TEMP TRIGGER counted_update AFTER UPDATE ON chunks BEGIN
-                 UPDATE writes SET replaced=replaced+length(old.data);
-             END;",
+                     bytes INTEGER NOT NULL, inserted INTEGER NOT NULL,
+                     replaced INTEGER NOT NULL
+                 );
+                 INSERT INTO writes VALUES (0, 0, 0);
+                 CREATE TEMP TRIGGER counted_insert AFTER INSERT ON chunks BEGIN
+                     UPDATE writes SET bytes=bytes+length(new.data), inserted=inserted+1;
+                 END;
+                 CREATE TEMP TRIGGER counted_delete AFTER DELETE ON chunks BEGIN
+                     UPDATE writes SET replaced=replaced+length(old.data);
+                 END;
+                 CREATE TEMP TRIGGER counted_update AFTER UPDATE ON chunks BEGIN
+                     UPDATE writes SET replaced=replaced+length(old.data);
+                 END;",
         )
         .unwrap();
     for part in input.as_bytes().chunks(50) {

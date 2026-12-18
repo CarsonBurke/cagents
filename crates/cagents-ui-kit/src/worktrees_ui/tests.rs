@@ -442,7 +442,7 @@ fn the_main_checkout_leads_and_a_query_keeps_what_it_finds() {
             "fix-a",
         ],
         "each project's main checkout first, then what is being created, then its newest \
-         worktrees"
+             worktrees"
     );
 
     drop(state.update(Action::Filter(SearchEvent::Input("fix".into()))));
@@ -475,7 +475,7 @@ fn the_main_checkout_leads_and_a_query_keeps_what_it_finds() {
         worktree_labels(&state, &projects),
         ["# cagents", "new-feature"],
         "a branch query keeps its project heading and the rows it finds, and not the \
-         creation it does not find"
+             creation it does not find"
     );
 
     drop(state.update(Action::Filter(SearchEvent::Input("notes".into()))));

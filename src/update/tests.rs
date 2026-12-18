@@ -1241,28 +1241,28 @@ def serve(stream, discovery):
  with stream:
    stream.settimeout(5)
    def read(n):
-data=b''
-while len(data)<n:
- part=stream.recv(n-len(data));assert part;data+=part
-return data
+    data=b''
+    while len(data)<n:
+     part=stream.recv(n-len(data));assert part;data+=part
+    return data
    n=struct.unpack('>I',read(4))[0];assert n<=1024*1024
    expected=c['discovery_connect'] if discovery else c['authenticated_connect']
    actual=read(n).hex()
    assert actual==expected, f'expected Connect {expected}, got {actual}'
    with counts:
-count+=1;assert count<=c['connections']
+    count+=1;assert count<=c['connections']
    reply=bytes.fromhex(c['reply']);stream.sendall(struct.pack('>I',len(reply))+reply)
    first=stream.recv(1)
    if first:
-n=struct.unpack('>I',first+read(3))[0];assert n<=1024*1024
-assert not discovery, 'discovery must only read the source protocol'
-assert c['impact_request'] is not None, 'entry must not preview/prepare/stop'
-assert read(n).hex()==c['impact_request']
-with counts:
- impacts+=1;assert impacts==1
-if c['impact_reply'] is not None:
- reply=bytes.fromhex(c['impact_reply']);stream.sendall(struct.pack('>I',len(reply))+reply)
- assert stream.recv(1)==b'', 'preview must never prepare/stop'
+    n=struct.unpack('>I',first+read(3))[0];assert n<=1024*1024
+    assert not discovery, 'discovery must only read the source protocol'
+    assert c['impact_request'] is not None, 'entry must not preview/prepare/stop'
+    assert read(n).hex()==c['impact_request']
+    with counts:
+     impacts+=1;assert impacts==1
+    if c['impact_reply'] is not None:
+     reply=bytes.fromhex(c['impact_reply']);stream.sendall(struct.pack('>I',len(reply))+reply)
+     assert stream.recv(1)==b'', 'preview must never prepare/stop'
 try:
  # Like the real daemon, keep the impact connection alive while accepting
  # the observer's independent fresh owner-authentication connections.
@@ -2272,40 +2272,40 @@ fn transferred_lease_skips_source_prepare_and_survives_installer_start_failure()
 import json, os, pathlib, subprocess, sys, time
 root = pathlib.Path(__file__).resolve().parents[3]
 if sys.argv[1:4] == ['--no-start', 'daemon', 'verify-update-census']:
-_, _, _, _, census_flag, census, outcome_flag, outcome = sys.argv
-assert (census_flag, outcome_flag) == ('--census', '--outcome')
-os.environ['CAGENTS_TEST_HEADLESS_RECOVERY']='target-verifier'
-os.environ['CAGENTS_TEST_HEADLESS_ROOT']=str(root)
-os.environ['CAGENTS_TEST_VERIFIER_CENSUS']=census
-os.environ['CAGENTS_TEST_VERIFIER_OUTCOME']=outcome
-executable=os.environ['CAGENTS_TEST_HEADLESS_EXEC']
-os.execv(executable, [executable, '--exact',
-    'update::tests::transferred_lease_skips_source_prepare_and_survives_installer_start_failure',
-    '--nocapture', '--test-threads=1'])
+    _, _, _, _, census_flag, census, outcome_flag, outcome = sys.argv
+    assert (census_flag, outcome_flag) == ('--census', '--outcome')
+    os.environ['CAGENTS_TEST_HEADLESS_RECOVERY']='target-verifier'
+    os.environ['CAGENTS_TEST_HEADLESS_ROOT']=str(root)
+    os.environ['CAGENTS_TEST_VERIFIER_CENSUS']=census
+    os.environ['CAGENTS_TEST_VERIFIER_OUTCOME']=outcome
+    executable=os.environ['CAGENTS_TEST_HEADLESS_EXEC']
+    os.execv(executable, [executable, '--exact',
+        'update::tests::transferred_lease_skips_source_prepare_and_survives_installer_start_failure',
+        '--nocapture', '--test-threads=1'])
 if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='selected-candidate-probe-timeout':
-assert 'CAGENTS_INSTALL_CANDIDATE_DAEMON' not in os.environ
-if sys.argv[1:] == ['daemon', 'start', '--help']:
-    with (root/'probe-attempts').open('a') as f: f.write('probe\n')
-    time.sleep(60)
-    sys.exit(1)
+    assert 'CAGENTS_INSTALL_CANDIDATE_DAEMON' not in os.environ
+    if sys.argv[1:] == ['daemon', 'start', '--help']:
+        with (root/'probe-attempts').open('a') as f: f.write('probe\n')
+        time.sleep(60)
+        sys.exit(1)
 assert sys.argv[1:] == ['daemon','start']  # No second source prepare.
 with (root/'start-attempts').open('a') as f: f.write('attempt\n')
 if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-exit-zero-without-service': sys.exit(0)
 assert 'CAGENTS_DAEMON_LEASE_FD' not in os.environ
 assert not pathlib.Path('/proc/self/fd/199').exists()
 if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']!='recovery-recording-failure':
-expected = 'Installing' if os.environ['CAGENTS_TEST_RECOVERY_FAILURE'] in ('installer-success-daemon-exited', 'reopened-window-starts-daemon', 'successor-mismatch') else 'Failed'
-assert json.loads((root/'status.json').read_text())['phase'] == expected
+    expected = 'Installing' if os.environ['CAGENTS_TEST_RECOVERY_FAILURE'] in ('installer-success-daemon-exited', 'reopened-window-starts-daemon', 'successor-mismatch') else 'Failed'
+    assert json.loads((root/'status.json').read_text())['phase'] == expected
 os.environ['CAGENTS_TEST_HEADLESS_RECOVERY']='daemon'
 os.environ['CAGENTS_TEST_HEADLESS_ROOT']=str(root)
 child = subprocess.Popen([os.environ['CAGENTS_TEST_HEADLESS_EXEC'], '--exact',
-'update::tests::transferred_lease_skips_source_prepare_and_survives_installer_start_failure',
-'--nocapture', '--test-threads=1'],
-pass_fds=(int(os.environ['CAGENTS_UI_UPDATE_GUARD_FD']),),
-stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=None)
+    'update::tests::transferred_lease_skips_source_prepare_and_survives_installer_start_failure',
+    '--nocapture', '--test-threads=1'],
+    pass_fds=(int(os.environ['CAGENTS_UI_UPDATE_GUARD_FD']),),
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=None)
 while not (root/'daemon-ready').exists():
-if child.poll() is not None: sys.exit(1)
-time.sleep(.005)
+    if child.poll() is not None: sys.exit(1)
+    time.sleep(.005)
 if os.environ['CAGENTS_TEST_RECOVERY_FAILURE']=='start-nonzero-with-service': sys.exit(1)
 "#;
     fs::write(bin.join("cagents"), script).unwrap();
@@ -2853,7 +2853,7 @@ json.dump({'pid':os.getpid(), 'proof':json.loads(sys.argv[2])}, lock)
 lock.flush()
 # Model an accidentally inherited copy after the serving process exits.
 leak = subprocess.Popen(['/bin/sleep', '30'], pass_fds=(lock.fileno(),),
-                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 print(leak.pid, flush=True)
 sys.stdin.buffer.read(1)
 "#,

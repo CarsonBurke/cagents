@@ -2325,7 +2325,7 @@ fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
                 1
             },
             "only the field with native focus may step, exactly once; \
-             widget messages: {messages:?}, clipboard writes: {:?}, statuses: {statuses:?}",
+                 widget messages: {messages:?}, clipboard writes: {:?}, statuses: {statuses:?}",
             frames.clipboard.0,
         );
         if find_menu {

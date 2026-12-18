@@ -242,10 +242,10 @@ fn a_large_state_lists_in_a_bounded_page() {
     assert!(
         human.contains(
             "\n+131 more sessions (idle 130, exited 1; bitlearn 22, dotfiles 22, notes 22, \
-             redact 22 and 2 more projects)\n\
-             (not run in an open project, so listing all of them)\n\n\
-             ACCOUNT              LEFT          RESETS\n\
-             person0@example.com  0% of Weekly  in 3 days\n"
+                 redact 22 and 2 more projects)\n\
+                 (not run in an open project, so listing all of them)\n\n\
+                 ACCOUNT              LEFT          RESETS\n\
+                 person0@example.com  0% of Weekly  in 3 days\n"
         ),
         "{human}"
     );
@@ -253,10 +253,10 @@ fn a_large_state_lists_in_a_bounded_page() {
     assert!(
         human.ends_with(
             "\nhint: `cagents ls --limit 0` lists them all; \
-             `cagents ls --project NAME` lists one project's;\n      \
-             `cagents transcript SESSION` reads one; \
-             `cagents send SESSION MESSAGE` messages one;\n      \
-             `cagents account list` shows what is left of every account"
+                 `cagents ls --project NAME` lists one project's;\n      \
+                 `cagents transcript SESSION` reads one; \
+                 `cagents send SESSION MESSAGE` messages one;\n      \
+                 `cagents account list` shows what is left of every account"
         ),
         "{human}"
     );
@@ -432,12 +432,12 @@ fn a_crowded_row_gives_way_by_what_matters_least() {
     assert_eq!(
         fitted(parts(), full.len() - 1),
         "stopped: limit; cache cold (553k tokens); [notes]; /a/long/directory; \
-         \"a title that goes on and on and…\"; active 1 hr ago"
+             \"a title that goes on and on and…\"; active 1 hr ago"
     );
     assert_eq!(
         fitted(parts(), full.len() - 4),
         "stopped: limit; cache cold (553k tokens); [notes]; \
-         \"a title that goes on and on and on\"; active 1 hr ago"
+             \"a title that goes on and on and on\"; active 1 hr ago"
     );
     let crowded = fitted(parts(), 86);
     assert!(
@@ -1124,7 +1124,7 @@ fn a_channel_lists_how_each_member_ended_and_when_it_last_worked() {
     assert!(
         human.ends_with(&format!(
             "\n(project Fixture at /fixture; channel {channel})\n\
-             hint: `cagents transcript SESSION` reads one"
+                 hint: `cagents transcript SESSION` reads one"
         )),
         "{human}"
     );
@@ -1159,7 +1159,7 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
         members_human(&members, 2, "cagents", "cagents ls --channel", WIDE, 0),
         format!(
             "No sessions in channel {channel}\n\
-             hint: `cagents ls --channel --all` also lists 2 permission-answering sessions"
+                 hint: `cagents ls --channel --all` also lists 2 permission-answering sessions"
         )
     );
     let directory = |scope| Sessions {
@@ -1180,14 +1180,14 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
     assert_eq!(
         hint(human("cagents", Scope::All, 1, WIDE)),
         "hint: `cagents transcript SESSION` reads one; `cagents send SESSION MESSAGE` \
-         messages one; `cagents ls --all` also lists 1 permission-answering session"
+             messages one; `cagents ls --all` also lists 1 permission-answering session"
     );
     // The daemon serves a directory's listing as its project's, and the
     // count is that project's, not every project's.
     assert!(
         hint(human("cagents", Scope::Project("/fixture".into()), 3, WIDE)).contains(
             "`cagents ls --all` lists every project, and this project's 3 \
-             permission-answering sessions"
+                 permission-answering sessions"
         )
     );
     assert!(
@@ -1269,8 +1269,8 @@ fn readable_session_rows_keep_identity_and_delegation_context_without_repeating_
     assert_eq!(
         lines[1],
         "00000000-0000-4000-8000-000000000001  claude    waiting  \
-         linked; \"review  title\"; \
-         user agent 00000000-0000-4000-8000-000000000002, run outcome uncertain"
+             linked; \"review  title\"; \
+             user agent 00000000-0000-4000-8000-000000000002, run outcome uncertain"
     );
     // The project is named once, with the checkout its directories are
     // relative to; the view is the session's own directory.
@@ -1336,8 +1336,8 @@ fn listings_end_with_the_commands_that_follow_from_them() {
     assert!(
         listed.ends_with(
             "\nhint: `cagents transcript SESSION` reads one; \
-             `cagents send SESSION MESSAGE` messages one; \
-             `cagents ls --all` lists every project"
+                 `cagents send SESSION MESSAGE` messages one; \
+                 `cagents ls --all` lists every project"
         ),
         "{listed}"
     );
@@ -1350,8 +1350,8 @@ fn listings_end_with_the_commands_that_follow_from_them() {
     assert!(
         who.ends_with(
             "\nhint: `cagents --device fw16 transcript SESSION` reads one; \
-             `cagents --device fw16 send SESSION MESSAGE` messages one; \
-             `cagents --device fw16 ls --channel` lists your channel, including ended sessions"
+                 `cagents --device fw16 send SESSION MESSAGE` messages one; \
+                 `cagents --device fw16 ls --channel` lists your channel, including ended sessions"
         ),
         "{who}"
     );
@@ -1424,7 +1424,7 @@ fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
     assert_eq!(
         list_wide(std::iter::once(Row::from(&caller)), 0),
         "SESSION                               PROVIDER  CONTEXT\n\
-         00000000-0000-4000-8000-000000000001  shell     me"
+             00000000-0000-4000-8000-000000000001  shell     me"
     );
 }
 
@@ -1464,9 +1464,9 @@ fn a_shells_state_is_blank_beside_agents() {
     assert_eq!(
         rows(&parent),
         "SESSION                               PROVIDER  STATE    CONTEXT\n\
-         00000000-0000-4000-8000-000000000011  shell     -        me\n\
-         00000000-0000-4000-8000-000000000012  shell     -        my parent\n\
-         7c0fba49                              claude    unknown"
+             00000000-0000-4000-8000-000000000011  shell     -        me\n\
+             00000000-0000-4000-8000-000000000012  shell     -        my parent\n\
+             7c0fba49                              claude    unknown"
     );
     parent.exited = true;
     assert_eq!(

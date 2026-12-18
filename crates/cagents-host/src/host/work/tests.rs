@@ -121,14 +121,14 @@ fn work_project_reads_skip_unrelated_view_history() {
     let scope: i64 = db
         .query_row(
             "INSERT INTO view_scopes(repository, worktree, revision) VALUES (?1, ?1, 0)
-             RETURNING id",
+                 RETURNING id",
             [folder.to_str().unwrap()],
             |row| row.get(0),
         )
         .unwrap();
     db.execute(
         "INSERT INTO retired_panes(scope, pane, ordinal, retired_at_unix_ms)
-         VALUES (?1, 'unreadable', 1, 0)",
+             VALUES (?1, 'unreadable', 1, 0)",
         [scope],
     )
     .unwrap();

@@ -2485,8 +2485,8 @@ fn publication_failures_roll_back_transfer_agent_index_and_ledger() {
                 "fixture target publication failure",
                 format!(
                     "SELECT CASE WHEN EXISTS(SELECT 1 FROM main.panes WHERE scope={source_id})
-                 THEN RAISE(ABORT,'fixture target preceded source')
-                 ELSE RAISE(ABORT,'fixture target publication failure') END;"
+                     THEN RAISE(ABORT,'fixture target preceded source')
+                     ELSE RAISE(ABORT,'fixture target publication failure') END;"
                 ),
             )
         };
@@ -2494,7 +2494,7 @@ fn publication_failures_roll_back_transfer_agent_index_and_ledger() {
             .db
             .execute_batch(&format!(
             "CREATE TEMP TRIGGER reject_fixture_publication BEFORE UPDATE OF revision ON main.view_scopes
-             WHEN NEW.id={scope_id} BEGIN {failure} END;",
+                 WHEN NEW.id={scope_id} BEGIN {failure} END;",
         ))
             .unwrap();
         assert!(registry.apply(&transfer).unwrap_err().contains(expected));

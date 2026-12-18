@@ -251,7 +251,7 @@ fn retry_after_a_failed_predecessor_write_keeps_its_original_ids() {
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(&format!(
         "CREATE TRIGGER refuse_ack BEFORE UPDATE OF acknowledged ON notices
-         WHEN OLD.id = '{}' BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;",
+             WHEN OLD.id = '{}' BEGIN SELECT raise(ABORT, 'temporarily cannot write'); END;",
         previous.id
     ))
     .unwrap();
@@ -407,7 +407,7 @@ fn exercise_accepted_review_retry(shutdown: bool) {
     connection
         .execute_batch(
             "CREATE TRIGGER interrupt_review_census BEFORE INSERT ON review_censuses
-             BEGIN SELECT RAISE(ABORT, 'temporary census write failure'); END;",
+                 BEGIN SELECT RAISE(ABORT, 'temporary census write failure'); END;",
         )
         .unwrap();
 
@@ -1953,7 +1953,7 @@ fn a_failed_waiting_clear_is_retried_before_a_later_request_commits() {
     let db = rusqlite::Connection::open(path).unwrap();
     db.execute_batch(
         "CREATE TRIGGER fail_ack BEFORE UPDATE ON notices
-         WHEN NEW.acknowledged=1 BEGIN SELECT RAISE(FAIL, 'fixture write failure'); END;",
+             WHEN NEW.acknowledged=1 BEGIN SELECT RAISE(FAIL, 'fixture write failure'); END;",
     )
     .unwrap();
     let mut pending = Pending::default();
@@ -2585,7 +2585,7 @@ fn a_direct_outcome_retries_when_its_notice_insert_fails_after_turn_settlement()
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(
         "CREATE TRIGGER refuse_new_notice BEFORE INSERT ON notices
-        BEGIN SELECT raise(ABORT, 'transient fixture error'); END;",
+            BEGIN SELECT raise(ABORT, 'transient fixture error'); END;",
     )
     .unwrap();
 

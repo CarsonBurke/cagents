@@ -176,7 +176,7 @@ fn a_long_title_is_cut_at_a_word_with_an_ellipsis() {
 fn named_pull_requests_are_listed_once() {
     let keys = named(
         "See https://github.com/acme/widgets/pull/20, \
-         [again](https://github.com/acme/widgets/pull/20) and https://github.com/acme/tools/pull/4.",
+             [again](https://github.com/acme/widgets/pull/20) and https://github.com/acme/tools/pull/4.",
     );
     assert_eq!(
         keys,
@@ -659,7 +659,7 @@ fn a_bare_address_reads_as_its_label_and_copies_as_itself() {
     assert_eq!(
         &*plain,
         "Opened \u{2007}\u{2007}#20\u{a0}Retry stalled daemon handshakes, \
-         then \u{2007}\u{2007}acme/\u{2060}tools#4\u{a0}Old sidebar experiment."
+             then \u{2007}\u{2007}acme/\u{2060}tools#4\u{a0}Old sidebar experiment."
     );
     // Every part of a label opens its pull request.
     let style =
@@ -766,8 +766,8 @@ fn find_reads_a_messages_addresses_as_their_labels() {
         .as_deref(),
         Some(
             "Opened #20\u{a0}Retry stalled daemon handshakes, see \
-             <acme/\u{2060}tools#4\u{a0}Old sidebar experiment> and \
-             https://github.com/acme/widgets/pull/20/files."
+                 <acme/\u{2060}tools#4\u{a0}Old sidebar experiment> and \
+                 https://github.com/acme/widgets/pull/20/files."
         )
     );
     assert_eq!(rendition("No pull requests here.", &labels), None);
@@ -939,7 +939,7 @@ fn a_known_reference_reads_and_opens_as_its_pull_request() {
     assert_eq!(
         &*plain,
         "Fixed by \u{2007}\u{2007}#20, see (\u{2007}\u{2007}#21) and \
-         \u{2007}\u{2007}Acme/\u{2060}Widgets#9; #30 and #99 are issues."
+             \u{2007}\u{2007}Acme/\u{2060}Widgets#9; #30 and #99 are issues."
     );
     let style =
         crate::design::markdown_settings(&cosmic::Theme::dark(), crate::design::TEXT_TRANSCRIPT)
@@ -1137,8 +1137,8 @@ fn an_issue_s_address_reads_and_opens_as_that_issue() {
     assert_eq!(
         &*text.plain(),
         "Filed \u{2007}\u{2007}#31\u{a0}Sidebar flickers on resize, \
-         see \u{2007}\u{2007}the request, #77 and \
-         \u{2007}\u{2007}#20\u{a0}Retry stalled daemon handshakes."
+             see \u{2007}\u{2007}the request, #77 and \
+             \u{2007}\u{2007}#20\u{a0}Retry stalled daemon handshakes."
     );
     let inlines = text.inlines().expect("labelled links");
     assert_eq!(
@@ -1195,7 +1195,7 @@ fn an_issue_s_address_reads_and_opens_as_that_issue() {
         rendition(&source, &labels).as_deref(),
         Some(&*format!(
             "Filed #31\u{a0}Sidebar flickers on resize, see [the request]({}), \
-             <#77> and #20\u{a0}Retry stalled daemon handshakes.",
+                 <#77> and #20\u{a0}Retry stalled daemon handshakes.",
             issue_at(31)
         ))
     );
@@ -1892,8 +1892,8 @@ fn a_count_of_the_messages_own_points_stays_as_written() {
     // paragraphs put them, name none of the repository's first pull
     // requests; a number past the count, or one in a repository, still does.
     let source = "**Root cause #2 (calibration):** mixing drops it.\n\n\
-        **Root cause #1 (coverage bias):** see #20 and acme/widgets#21.\n\n\
-        **Root cause #3 (swap guard):** fine.";
+            **Root cause #1 (coverage bias):** see #20 and acme/widgets#21.\n\n\
+            **Root cause #3 (swap guard):** fine.";
     let content = super::super::markdown::Content::parse_labelled(source, Arc::new(labels()));
     let paragraphs = content
         .items()
@@ -2067,10 +2067,10 @@ fn every_reference_in_a_list_of_runs_links() {
         .collect();
     let content = super::super::markdown::Content::parse_labelled(
         "**5. Candidates to close or retire**\n\
-         - #13089: it's stacked on `mbx/pr-09-session-import`, whose PR (#9936) was closed, so it's orphaned.\n\
-         - #12099, #13738, #13862, #14425, #14563, #15124 and #15637 are old, conflicting and unreviewed.\n\
-         - #14916 and #14918 (the post-quantum PRs) carry `keep-rebased`.\n\
-         - **#16001**: then #16002 or #16003; also #16004.",
+             - #13089: it's stacked on `mbx/pr-09-session-import`, whose PR (#9936) was closed, so it's orphaned.\n\
+             - #12099, #13738, #13862, #14425, #14563, #15124 and #15637 are old, conflicting and unreviewed.\n\
+             - #14916 and #14918 (the post-quantum PRs) carry `keep-rebased`.\n\
+             - **#16001**: then #16002 or #16003; also #16004.",
         Arc::new(fixture::of(&list)),
     );
     let [_, super::super::markdown::Item::List { bullets, .. }] = content.items() else {

@@ -2223,7 +2223,7 @@ fn consecutive_messages_fold_into_their_own_group() {
         turns[1].glyph(),
         Some(Status::PartlyFailed),
         "one message not sent among three is a partial failure; the folded \
-         message row draws its own state from the run, not this mark"
+             message row draws its own state from the run, not this mark"
     );
     // Different words are told apart by whom they went to.
     assert_eq!(
