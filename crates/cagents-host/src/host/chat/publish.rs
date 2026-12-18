@@ -1699,8 +1699,7 @@ pub(super) fn start_publishing(
         }
         let retired = state.chats.insert(id, record);
         if let Some(previous) = &retired {
-            state
-                .exited_queue_archive
+            host.exited_queue_archive()
                 .forget_resident(previous.execution_instance);
         }
         state.chat_added(id);

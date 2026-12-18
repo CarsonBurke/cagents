@@ -1497,10 +1497,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     if saved_state_claim.is_some() {
         state.device_id = Some(crate::device::load_or_create_id(&receipt_root)?);
     }
-    state.exited_queue_archive = Arc::new(chat::queue_transfer::Archive::new(
-        &paths.directory,
-        state.proof().boot_id.clone(),
-    ));
+    state
+        .exited_queue_archive
+        .replace(Arc::new(chat::queue_transfer::Archive::new(
+            &paths.directory,
+            state.proof().boot_id.clone(),
+        )));
     #[cfg(not(target_os = "linux"))]
     let managed_candidate = false;
     #[cfg(target_os = "linux")]
@@ -2449,12 +2451,7 @@ fn finish_shutdown_owners(
         }
     }
     if !close_deliveries {
-        let archive = Arc::clone(
-            &host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .exited_queue_archive,
-        );
+        let archive = host.exited_queue_archive();
         if let Err(error) = archive.preserve_on_exit() {
             *runtime_error = Some(io::Error::other(format!(
                 "could not preserve queued chat input before shutdown: {error}"

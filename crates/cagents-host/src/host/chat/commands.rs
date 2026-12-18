@@ -667,10 +667,7 @@ pub(super) fn archive_completed_queue(
     if handle.actor_identity().is_some() || handle.is_read_only_history() {
         return Ok(());
     }
-    let archive = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        Arc::clone(&state.exited_queue_archive)
-    };
+    let archive = host.exited_queue_archive();
     if archive.returned(execution) {
         return Ok(());
     }
@@ -725,15 +722,16 @@ pub(super) fn commit_completed_queue(
         return Err(error("The exact returned queue IDs are required"));
     }
     let identity = chat::exited_queue_fingerprint(queue_ids.iter().map(String::as_str));
-    let (verified, archive) = {
+    let archive = host.exited_queue_archive();
+    let verified = if completed_queue_source(source, host.proof())?.is_none() {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let verified = completed_queue_source(source, state.proof())?
-            .is_none()
-            .then(|| state.chats.get(&source.id))
-            .flatten()
+        state
+            .chats
+            .get(&source.id)
             .filter(|record| completed_queue_owner(record, source, None))
-            .map(|record| (record.execution_instance, record.handle.clone()));
-        (verified, Arc::clone(&state.exited_queue_archive))
+            .map(|record| (record.execution_instance, record.handle.clone()))
+    } else {
+        None
     };
     let resident = verified.filter(|(instance, handle)| {
         !archive.returned(*instance)
@@ -768,13 +766,11 @@ pub(super) fn completed_queue_page(
     // and descriptor. A helper receipt may require I/O, so read it outside
     // HostState, then require the same owner before binding its bytes to us.
     let current = |record: &&Record| completed_queue_owner(record, source, execution);
-    let (owner, archive, mismatch) = {
+    let archive = host.exited_queue_archive();
+    let mismatch = completed_queue_source(source, host.proof())?;
+    let owner = if mismatch.is_none() {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let mismatch = completed_queue_source(source, state.proof())?;
-        let owner = mismatch
-            .is_none()
-            .then(|| state.chats.get(&source.id))
-            .flatten();
+        let owner = state.chats.get(&source.id);
         let resident = owner.filter(current);
         if resident.is_none()
             && execution.is_some_and(|execution| {
@@ -783,11 +779,9 @@ pub(super) fn completed_queue_page(
         {
             return Ok(None);
         }
-        (
-            resident.map(|record| (record.execution_instance, record.handle.clone())),
-            Arc::clone(&state.exited_queue_archive),
-            mismatch,
-        )
+        resident.map(|record| (record.execution_instance, record.handle.clone()))
+    } else {
+        None
     };
     // History names an exact descriptor without an execution. A replacement
     // may already own the pane ID, but the prior archived receipt still needs

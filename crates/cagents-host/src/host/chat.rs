@@ -1152,8 +1152,8 @@ fn announce_exited_queues_after_attach(
         });
     };
     if record.handle.actor_identity().is_none()
-        && let Some(execution) = state
-            .exited_queue_archive
+        && let Some(execution) = host
+            .exited_queue_archive()
             .prior_execution(requested, attached, resident)
     {
         announce(execution, false);

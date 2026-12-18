@@ -140,6 +140,8 @@ pub(crate) struct HostLock {
     account_lifecycle: super::account_lifecycle::Reservations,
     worktree_removals: super::worktree_removal::Reservations,
     native_execution_observations: super::agent_execution::observations::Pending,
+    native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
+    exited_queue_archive: super::chat::queue_transfer::SharedArchive,
 }
 
 impl HostLock {
@@ -160,6 +162,8 @@ impl HostLock {
         let account_lifecycle = Arc::clone(&state.account_lifecycle);
         let worktree_removals = Arc::clone(&state.worktree_removals);
         let native_execution_observations = state.native_execution_observations.clone();
+        let native_actor_outcomes = state.native_actor_outcomes.clone();
+        let exited_queue_archive = state.exited_queue_archive.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -178,6 +182,8 @@ impl HostLock {
             account_lifecycle,
             worktree_removals,
             native_execution_observations,
+            native_actor_outcomes,
+            exited_queue_archive,
         }
     }
 
@@ -257,6 +263,18 @@ impl HostLock {
         &self,
     ) -> &super::agent_execution::observations::Pending {
         &self.native_execution_observations
+    }
+
+    pub(in crate::host) fn native_actor_outcomes(
+        &self,
+    ) -> &super::chat::retained_actor::OutcomesBroker {
+        &self.native_actor_outcomes
+    }
+
+    pub(in crate::host) fn exited_queue_archive(
+        &self,
+    ) -> Arc<super::chat::queue_transfer::Archive> {
+        self.exited_queue_archive.get()
     }
 }
 
@@ -629,7 +647,7 @@ pub(crate) struct HostState {
     pub(super) historical_chat_retirements: BTreeMap<TerminalId, crate::chat::Session>,
     pub(super) chat_bindings: BTreeMap<TerminalId, super::chat::PendingBinding>,
     pub(super) native_closing: BTreeMap<TerminalId, super::chat::NativeClose>,
-    pub(super) native_actor_outcomes: Option<super::chat::retained_actor::Broker>,
+    pub(super) native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     pub(super) native_execution_observations: super::agent_execution::observations::Pending,
     pub(super) native_actor_startups: BTreeMap<TerminalId, super::chat::retained_actor::Startup>,
     pub(super) native_adoption_failures: super::chat::AdoptionFailures,
@@ -647,7 +665,7 @@ pub(crate) struct HostState {
     pub(super) history_retirement: Option<std::sync::mpsc::SyncSender<()>>,
     pub(super) exited_queue_transfers: super::chat::queue_transfer::Transfers,
     pub(super) chat_inventory_transfers: super::chat::inventory::Transfers,
-    pub(super) exited_queue_archive: Arc<super::chat::queue_transfer::Archive>,
+    pub(super) exited_queue_archive: super::chat::queue_transfer::SharedArchive,
     /// Where this daemon's upgrade handoff keeps durable evidence, including
     /// retained conversations a restore could not reattach.
     pub(super) upgrade_evidence: Option<Arc<crate::upgrade::handoff::Store>>,
@@ -893,7 +911,7 @@ impl HostState {
             historical_chat_retirements: BTreeMap::new(),
             chat_bindings: BTreeMap::new(),
             native_closing: BTreeMap::new(),
-            native_actor_outcomes: None,
+            native_actor_outcomes: Default::default(),
             native_execution_observations: Default::default(),
             native_actor_startups: BTreeMap::new(),
             native_adoption_failures: Default::default(),
@@ -907,7 +925,7 @@ impl HostState {
             history_retirement: None,
             exited_queue_transfers: Default::default(),
             chat_inventory_transfers: Default::default(),
-            exited_queue_archive: Arc::default(),
+            exited_queue_archive: Default::default(),
             upgrade_evidence: None,
         }
     }
@@ -1314,6 +1332,7 @@ impl HostState {
         self.stopped_automation_chats.remove(&id);
         self.direct_chat_resumes.remove(&id);
         self.exited_queue_archive
+            .get()
             .forget_resident(record.execution_instance);
         self.mobile_chat_ended(id);
         // Its lineage may have no live conversation left for its messages.

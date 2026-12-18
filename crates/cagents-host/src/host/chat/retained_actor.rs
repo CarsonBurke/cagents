@@ -338,6 +338,53 @@ pub(super) fn enabled(provider: Provider, transport: &chat::protocol::TransportS
 
 #[derive(Clone)]
 pub(in crate::host) struct Broker(Arc<Inbox>);
+
+/// Leaf-locked slot for the retained-actor outcome broker, shared between
+/// `HostLock` and `HostState` so steady-state wakes and worker startup never
+/// serialize on `HostMutex<HostState>`.
+#[derive(Clone, Default)]
+pub(in crate::host) struct OutcomesBroker(Arc<Mutex<Option<Broker>>>);
+
+impl OutcomesBroker {
+    fn broker(&self) -> Option<Broker> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn get_or_spawn(&self, host: &SharedHost) -> Option<Broker> {
+        let mut slot = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(broker) = slot.as_ref() {
+            return Some(broker.clone());
+        }
+        #[cfg(test)]
+        let worker_lifetime = Arc::new(());
+        let inbox = Arc::new(Inbox {
+            pending: Mutex::new(BTreeSet::new()),
+            wake: Condvar::new(),
+            #[cfg(test)]
+            worker_lifetime: Arc::downgrade(&worker_lifetime),
+        });
+        let mut outcomes = Outcomes::new(Arc::downgrade(host), inbox.clone(), drain);
+        // The broker stops only once the daemon is gone or stopping, when
+        // `wake` no longer hands it work; a panicking step is contained,
+        // so a registered broker always has a live worker.
+        if let Err(error) = crate::host::service::spawn(
+            "cagents-actor-outcomes",
+            Duration::from_secs(1),
+            move || {
+                #[cfg(test)]
+                let _lifetime = &worker_lifetime;
+                outcomes.step()
+            },
+        ) {
+            tracing::error!(%error, "cannot start retained actor outcome broker; helper outbox remains unacknowledged");
+            return None;
+        }
+        let broker = Broker(inbox);
+        *slot = Some(broker.clone());
+        Some(broker)
+    }
+}
+
 struct Inbox {
     pending: Mutex<BTreeSet<TerminalId>>,
     wake: Condvar,
@@ -357,51 +404,23 @@ impl Inbox {
 
 #[cfg(test)]
 pub(in crate::host) fn broker_running(host: &SharedHost) -> bool {
-    host.lock()
-        .unwrap()
-        .native_actor_outcomes
-        .as_ref()
+    host.native_actor_outcomes()
+        .broker()
         .is_some_and(|broker| broker.0.worker_lifetime.strong_count() > 0)
 }
 
 pub(in crate::host) fn wake(host: &SharedHost, id: TerminalId) {
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down {
+    let slot = host.native_actor_outcomes();
+    if let Some(broker) = slot.broker() {
+        broker.0.push(id);
         return;
     }
-    let broker = match state.native_actor_outcomes.clone() {
-        Some(broker) => broker,
-        None => {
-            #[cfg(test)]
-            let worker_lifetime = Arc::new(());
-            let inbox = Arc::new(Inbox {
-                pending: Mutex::new(BTreeSet::new()),
-                wake: Condvar::new(),
-                #[cfg(test)]
-                worker_lifetime: Arc::downgrade(&worker_lifetime),
-            });
-            let mut outcomes = Outcomes::new(Arc::downgrade(host), inbox.clone(), drain);
-            // The broker stops only once the daemon is gone or stopping, when
-            // `wake` no longer hands it work; a panicking step is contained,
-            // so a registered broker always has a live worker.
-            if let Err(error) = crate::host::service::spawn(
-                "cagents-actor-outcomes",
-                Duration::from_secs(1),
-                move || {
-                    #[cfg(test)]
-                    let _lifetime = &worker_lifetime;
-                    outcomes.step()
-                },
-            ) {
-                tracing::error!(%error, "cannot start retained actor outcome broker; helper outbox remains unacknowledged");
-                return;
-            }
-            let broker = Broker(inbox);
-            state.native_actor_outcomes = Some(broker.clone());
-            broker
-        }
+    if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+        return;
+    }
+    let Some(broker) = slot.get_or_spawn(host) else {
+        return;
     };
-    drop(state);
     broker.0.push(id);
 }
 
@@ -5259,4 +5278,44 @@ pub(super) fn publish_reopened_authority(
     // agent binding. Any disagreement preserves the old issuing authority.
     registry.register_native_actor_ownership(identity.instance, &identity.record, source, scope)?;
     registry.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()))
+}
+
+#[cfg(test)]
+mod outcomes_broker_tests {
+    use super::*;
+    use crate::host::state::{HostLock, HostState};
+    use crate::model::{HostIncarnation, HostSessionId, HostSessionProof};
+
+    #[test]
+    fn steady_state_wake_and_broker_running_do_not_block_on_host_mutex() {
+        let proof = HostSessionProof {
+            host_session_id: HostSessionId::new("outcomes-nonblocking"),
+            boot_id: "boot-test".into(),
+            host_incarnation: HostIncarnation::new("inc-test"),
+        };
+        let host: SharedHost = Arc::new(HostLock::new(HostState::new(proof)));
+        assert!(!broker_running(&host));
+
+        // First wake starts the broker outside HostMutex.
+        wake(&host, TerminalId::new());
+        assert!(broker_running(&host));
+
+        // Hold HostMutex<HostState> on this thread while verifying that both
+        // `broker_running` and steady-state `wake` never acquire it.
+        let _guard = host.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let host_clone = Arc::clone(&host);
+        std::thread::spawn(move || {
+            assert!(broker_running(&host_clone));
+            wake(&host_clone, TerminalId::new());
+            let _ = done_tx.send(());
+        });
+        done_rx.recv_timeout(Duration::from_secs(2)).expect(
+            "steady-state retained_actor::wake and broker_running must not block on HostMutex",
+        );
+        drop(_guard);
+
+        host.lock().unwrap().shutting_down = true;
+        wake(&host, TerminalId::new());
+    }
 }
