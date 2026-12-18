@@ -1796,6 +1796,16 @@ impl Codex {
         {
             step.events.push(Event::OpeningTitle(title));
         }
+        if !earlier
+            && !self.history_initialized
+            && !self.is_child
+            && !self.received_live_plan
+            && let Some(id) = &self.thread
+            && let Some(steps) = rollout::latest_plan(&self.expected_home, id)
+            && !steps.is_empty()
+        {
+            step.events.push(Event::Plan { steps });
+        }
         if earlier || !self.history_initialized {
             self.cursor = page["nextCursor"].as_str().map(str::to_owned);
             self.history_initialized = true;

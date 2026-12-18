@@ -2913,6 +2913,7 @@ fn adapter() -> Codex {
         courier_refused_turn: None,
         cursor: None,
         history_initialized: false,
+        received_live_plan: false,
         history_loading: false,
         history_refresh: false,
         queue_available: true,
@@ -10275,6 +10276,67 @@ fn a_published_plan_arrives_as_its_steps() {
             .iter()
             .any(|event| matches!(event, Event::Item(_))),
         "the raw payload still reaches the transcript"
+    );
+}
+
+#[test]
+fn reopened_codex_thread_recovers_last_plan_from_rollout_unless_live_plan_arrived() {
+    const THREAD_ID: &str = "019b2c3d-4e5f-7000-8000-000000000001";
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir.path().join("sessions/2026/12/18");
+    std::fs::create_dir_all(&day).unwrap();
+    let rollout_path = day.join(format!("rollout-2026-12-18T10-00-00-{THREAD_ID}.jsonl"));
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":THREAD_ID}}),
+        json!({"type":"response_item","payload":{
+            "type":"function_call",
+            "call_id":"plan-1",
+            "name":"update_plan",
+            "arguments":"{\"plan\":[{\"step\":\"Recovered step\",\"status\":\"in_progress\"}]}"
+        }}),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+    std::fs::write(&rollout_path, lines).unwrap();
+
+    let mut restored = adapter();
+    restored.thread = Some(THREAD_ID.into());
+    restored.expected_home = dir.path().to_path_buf();
+    let mut step = Step::default();
+    restored
+        .page(&json!({"data":[],"nextCursor":null}), &mut step, false)
+        .unwrap();
+    let plan = step.events.iter().find_map(|event| match event {
+        Event::Plan { steps } => Some(steps.clone()),
+        _ => None,
+    });
+    assert_eq!(
+        plan,
+        Some(vec![PlanStep {
+            text: "Recovered step".into(),
+            status: PlanState::Active,
+        }])
+    );
+
+    // A live plan update received before initial history completes is newer and
+    // must not be replaced by the rollout's older snapshot.
+    let mut live = adapter();
+    live.thread = Some(THREAD_ID.into());
+    live.expected_home = dir.path().to_path_buf();
+    live.receive(json!({"method":"turn/plan/updated","params":{"threadId":THREAD_ID,"turnId":"turn","plan":[{"step":"Live step","status":"in_progress"}]}}))
+        .unwrap();
+    let mut step = Step::default();
+    live.page(&json!({"data":[],"nextCursor":null}), &mut step, false)
+        .unwrap();
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Plan { .. })),
+        "initial history must not overwrite a fresher live plan"
     );
 }
 #[test]
