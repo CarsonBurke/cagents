@@ -344,6 +344,131 @@ fn a_file_attached_by_its_path_shows_its_name_and_type() {
 }
 
 #[test]
+fn consecutive_attached_files_group_into_one_wrapping_row_with_open_buttons() {
+    let attached = |id: &str, name: &str| chat::Item {
+        id: id.into(),
+        role: chat::Role::User,
+        content: ItemContent::Image {
+            path: format!("/home/reader/docs/{name}"),
+            description: name.into(),
+            reference: None,
+        },
+        started_at: None,
+        at: None,
+    };
+    let items = vec![
+        attached("f1", "Q1-budget.xlsx"),
+        attached("f2", "Q2-budget.xlsx"),
+        attached("f3", "Q3-budget.xlsx"),
+        attached("f4", "Q4-budget.xlsx"),
+        attached("f5", "summary.pdf"),
+        attached("f6", "notes.txt"),
+        chat::Item {
+            id: "prompt-text".into(),
+            role: chat::Role::User,
+            content: ItemContent::Text {
+                text: "Compare these six files.".into(),
+                thinking: false,
+                phase: chat::Phase::default(),
+            },
+            started_at: None,
+            at: None,
+        },
+    ];
+    let (runtime, _handle) = frame_cost::live_runtime(&items);
+    assert_eq!(runtime.turns.len(), 1);
+    let turn = &runtime.turns[0];
+    // Six consecutive attached files collapse into one wrapping row, plus the
+    // text prompt row — 2 rows instead of 7.
+    let mut parts = Vec::new();
+    runtime.for_each_turn_part(turn, |placement| {
+        if let Placement::Row(part, _) = placement {
+            parts.push(part);
+        }
+    });
+    assert_eq!(
+        parts,
+        vec![
+            TurnPart::AttachedFiles { start: 0, len: 6 },
+            TurnPart::Prompt(6),
+        ]
+    );
+
+    // Every chip in the group renders as its own button that opens its own
+    // file, and six chips wrap compactly (far shorter than 6 separate rows).
+    let renderer = crate::app::tests::headless_renderer();
+    let files: Vec<&chat::Item> = items[..6].iter().collect();
+    let mut group = runtime.attached_files_group(&files);
+    let mut tree = Tree::new(&group);
+    let node = group.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(640.0, 600.0)),
+    );
+    let size = node.size();
+    assert!(
+        size.height < 6.0 * (ATTACHMENT_CHIP + 20.0),
+        "six grouped chips should wrap instead of stacking six full rows: {size:?}"
+    );
+    let mut controls = Vec::new();
+    struct Buttons<'a>(&'a mut Vec<Rectangle>);
+    impl Operation<()> for Buttons<'_> {
+        fn focusable(
+            &mut self,
+            _id: Option<&iced::widget::Id>,
+            bounds: Rectangle,
+            _state: &mut dyn Focusable,
+        ) {
+            if bounds.height >= ATTACHMENT_CHIP - 0.5 && bounds.width > ATTACHMENT_CHIP {
+                self.0.push(bounds);
+            }
+        }
+        fn container(&mut self, _id: Option<&iced::widget::Id>, _bounds: Rectangle) {}
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            operate(self);
+        }
+    }
+    group.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut Buttons(&mut controls),
+    );
+    assert_eq!(controls.len(), 6, "every attached file stays a button");
+    let viewport = Rectangle::with_size(Size::new(640.0, 600.0));
+    let mut opened = Vec::new();
+    let mut clipboard = clipboard::Null;
+    for bounds in controls {
+        let mut messages = Vec::new();
+        let point = bounds.center();
+        let cursor = mouse::Cursor::Available(point);
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: point }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            group.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                cursor,
+                &renderer,
+                &mut clipboard,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        for message in messages {
+            if let Message::ChatUi(Action::OpenAttachedFile(target, row)) = message {
+                assert_eq!(target, runtime.target);
+                opened.push(row.id);
+            }
+        }
+    }
+    assert_eq!(opened, ["f1", "f2", "f3", "f4", "f5", "f6"]);
+}
+
+#[test]
 fn selected_child_user_image_uses_its_own_preview_despite_parent_id_collision() {
     let parent = image("same-image-id", 31);
     let child = image(&parent.id, 47);

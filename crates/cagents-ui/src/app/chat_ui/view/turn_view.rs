@@ -60,6 +60,10 @@ impl Runtime {
                 .iter()
                 .map(|placed| (placed.index, placed.slot))
                 .collect(),
+            TurnPart::AttachedFiles { start, len } => turn.prompt[start..start + len]
+                .iter()
+                .map(|index| (*index, turn::Slot::Prose))
+                .collect(),
             TurnPart::Steps if steps_shown => turn
                 .steps
                 .iter()
@@ -98,6 +102,7 @@ impl Runtime {
                 ..
             } => turn.prompt[start],
             TurnPart::Gallery { start, .. } => turn.prose[start].index,
+            TurnPart::AttachedFiles { start, .. } => turn.prompt[start],
             TurnPart::Steps => turn
                 .steps
                 .iter()
@@ -301,6 +306,14 @@ impl Runtime {
                     );
                     (None, 0.0)
                 }
+                TurnPart::AttachedFiles { .. } => {
+                    aliases.extend(
+                        self.turn_attached_files(turn, part)
+                            .iter()
+                            .map(|item| scroll::item_id(&item.id)),
+                    );
+                    (None, 0.0)
+                }
             };
             // An exchange the reader or another agent opened is set apart
             // from the one before it. Every other row is spaced by what it
@@ -324,7 +337,9 @@ impl Runtime {
                 TurnPart::Steps | TurnPart::Card(_) => Rhythm::Line,
                 // Pictures are read as a whole, as one image is, and the
                 // cards of what changed as one block of them.
-                TurnPart::Gallery { .. } | TurnPart::Edits => Rhythm::Block,
+                TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
+                    Rhythm::Block
+                }
                 TurnPart::Prose(prose) => {
                     let placed = &turn.prose[prose];
                     self.prose_layout
@@ -340,6 +355,9 @@ impl Runtime {
             let estimate = match (part, item) {
                 // Its tiles' room is known before any picture arrives.
                 (TurnPart::Gallery { .. }, _) => self.gallery_estimate(turn, part, content_width),
+                (TurnPart::AttachedFiles { .. }, _) => {
+                    self.attached_files_estimate(turn, part, content_width)
+                }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 // A card draws a row for each step its command took.
                 (TurnPart::Card(_), Some(_)) => {
@@ -539,6 +557,25 @@ impl Runtime {
                 position += len;
                 continue;
             }
+            let files = turn.prompt[position..]
+                .iter()
+                .take_while(|&&index| {
+                    items
+                        .get(index)
+                        .is_some_and(|item| item.content.attached_file().is_some())
+                })
+                .count();
+            if files > 1 {
+                visit(Placement::Row(
+                    TurnPart::AttachedFiles {
+                        start: position,
+                        len: files,
+                    },
+                    None,
+                ));
+                position += files;
+                continue;
+            }
             position += 1;
             let Some(item) = items.get(index) else {
                 continue;
@@ -630,6 +667,13 @@ impl Runtime {
             TurnPart::Gallery { .. } => (
                 4u8,
                 self.turn_gallery(turn, part).first().map(|item| &item.id),
+            )
+                .hash(&mut key),
+            TurnPart::AttachedFiles { .. } => (
+                5u8,
+                self.turn_attached_files(turn, part)
+                    .first()
+                    .map(|item| &item.id),
             )
                 .hash(&mut key),
         }
@@ -739,6 +783,22 @@ impl Runtime {
             TurnPart::Gallery { .. } => {
                 3u8.hash(&mut hasher);
                 for index in Self::turn_gallery_indices(turn, part) {
+                    let Some(item) = self.snapshot.items.get(index) else {
+                        continue;
+                    };
+                    item.id.hash(&mut hasher);
+                    self.hash_turn_item(
+                        index,
+                        self.cache.get(row_cache_key(&self.parent_cache_keys, item)),
+                        None,
+                        &mut hasher,
+                    );
+                }
+                false
+            }
+            TurnPart::AttachedFiles { .. } => {
+                5u8.hash(&mut hasher);
+                for &index in Self::turn_attached_file_indices(turn, part) {
                     let Some(item) = self.snapshot.items.get(index) else {
                         continue;
                     };
@@ -1196,7 +1256,49 @@ impl Runtime {
                 };
                 scroll::item(&pictures[0].id, gallery)
             }
+            TurnPart::AttachedFiles { .. } => {
+                let files = self.turn_attached_files(turn, part);
+                scroll::item(&files[0].id, self.attached_files_group(&files))
+            }
         }
+    }
+
+    /// About how tall a wrapped group of attached file chips is in a column
+    /// `content_width` wide, before it is drawn.
+    pub(super) fn attached_files_estimate(
+        &self,
+        turn: &turn::Turn,
+        part: TurnPart,
+        content_width: f32,
+    ) -> f32 {
+        let count = Self::turn_attached_file_indices(turn, part).len();
+        let available = content_width.clamp(160.0, PROMPT_MEASURE);
+        let per_row = ((available + step::GAP_S) / (160.0 + step::GAP_S))
+            .floor()
+            .max(1.0) as usize;
+        let rows = count.div_ceil(per_row).max(1);
+        rows as f32 * ATTACHMENT_CHIP + rows.saturating_sub(1) as f32 * step::GAP_S
+    }
+
+    /// The snapshot indices of consecutive attached files in a prompt group.
+    pub(super) fn turn_attached_file_indices(turn: &turn::Turn, part: TurnPart) -> &[usize] {
+        let TurnPart::AttachedFiles { start, len } = part else {
+            return &[];
+        };
+        &turn.prompt[start..start + len]
+    }
+
+    /// The attached file items a prompt chip group draws, in order.
+    pub(super) fn turn_attached_files<'a>(
+        &'a self,
+        turn: &turn::Turn,
+        part: TurnPart,
+    ) -> Vec<&'a chat::Item> {
+        let items = &self.snapshot.items;
+        Self::turn_attached_file_indices(turn, part)
+            .iter()
+            .filter_map(|&index| items.get(index).map(|item| &**item))
+            .collect()
     }
 
     /// About how tall a gallery row of `turn` is in a column `content_width`
@@ -2148,6 +2250,25 @@ impl Runtime {
         .into()
     }
 
+    fn attached_file_chip(
+        &self,
+        item: &chat::Item,
+        name: String,
+        path: String,
+    ) -> Element<'static, Message> {
+        let open = crate::interaction::a11y_target(
+            widget::button::custom(file_chip_face(&name, step::GAP_S))
+                .name(name)
+                .class(crate::ui_controls::sunken_control_style())
+                .padding(0)
+                .on_press(action(Action::OpenAttachedFile(
+                    self.target,
+                    self.row_target(item),
+                ))),
+        );
+        crate::interaction::tooltip(crate::ui_controls::owned(self.row_target(item), open), path)
+    }
+
     /// A file the reader attached that the provider was handed by its path,
     /// as its chip, where the reader's own messages are; its path shows on
     /// hover. The chip opens the file with the application the system
@@ -2158,20 +2279,7 @@ impl Runtime {
         name: String,
         path: String,
     ) -> Element<'static, Message> {
-        let open = crate::interaction::a11y_target(
-            widget::button::custom(file_chip_face(&name, step::GAP_S))
-                .name(name.clone())
-                .class(crate::ui_controls::sunken_control_style())
-                .padding(0)
-                .on_press(action(Action::OpenAttachedFile(
-                    self.target,
-                    self.row_target(item),
-                ))),
-        );
-        let chip = crate::interaction::tooltip(
-            crate::ui_controls::owned(self.row_target(item), open),
-            path,
-        );
+        let chip = self.attached_file_chip(item, name, path);
         widget::container(message_actions(
             chip,
             self.message_copy(item),
@@ -2181,6 +2289,35 @@ impl Runtime {
         .align_x(Alignment::End)
         .width(Length::Fill)
         .into()
+    }
+
+    /// Consecutive files the reader attached to one message, laid out in a
+    /// wrapping grid like the composer's so many files stay compact while each
+    /// chip remains a button that opens its file.
+    pub(super) fn attached_files_group(&self, files: &[&chat::Item]) -> Element<'static, Message> {
+        let chips: Vec<_> = files
+            .iter()
+            .filter_map(|item| {
+                let path = item.content.attached_file()?;
+                let name = Path::new(path).file_name().map_or_else(
+                    || path.to_owned(),
+                    |name| name.to_string_lossy().into_owned(),
+                );
+                Some(self.attached_file_chip(item, name, path.to_owned()))
+            })
+            .collect();
+        let grid = widget::container(
+            widget::row::with_children(chips)
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(step::GAP_S),
+        )
+        .max_width(PROMPT_MEASURE);
+        widget::container(grid)
+            .align_x(Alignment::End)
+            .width(Length::Fill)
+            .into()
     }
 
     /// A delivery's heading as the person reads it, which its row, tooltip
