@@ -233,7 +233,7 @@ fn install(
             if state.chats.contains_key(&id) {
                 return Ok(());
             }
-            if state.shutting_down
+            if state.shutting_down()
                 || state.chat_spawning.contains_key(&id)
                 || state.native_closing.contains_key(&id)
                 || state.native_actor_startups.contains_key(&id)
@@ -259,7 +259,7 @@ fn install(
             move |update| changed(&weak, id, update),
         )?;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if state.shutting_down()
             || state.chats.contains_key(&id)
             || !admission
                 .as_ref()
@@ -329,7 +329,7 @@ pub(super) fn prepare_resume(
         .clone();
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if state.shutting_down()
             || state.chat_spawning.contains_key(&source.id)
             || state.native_closing.contains_key(&source.id)
             || state.chats.values().any(|record| {

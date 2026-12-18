@@ -193,8 +193,8 @@ fn assert_empty(host: &SharedHost) {
 fn state_stamp(host: &SharedHost) -> (bool, bool, usize, u64, bool) {
     let state = host.lock().unwrap();
     (
-        state.shutting_down,
-        state.shutdown_requested,
+        state.shutting_down(),
+        state.is_shutting_down(),
         state.shutdown_capabilities.len(),
         state.inventory_generation,
         state.upgrade.is_some(),

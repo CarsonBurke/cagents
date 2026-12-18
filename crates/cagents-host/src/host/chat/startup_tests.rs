@@ -254,7 +254,7 @@ fn daemon_upgrade_keeps_the_unpublished_startup_cleanup_owner() {
     let error = super::super::state::prepare_upgrade(&host, capability, false).unwrap_err();
     assert_eq!(error.message, LOCAL_STARTUP_CLEANUP_MESSAGE);
     let state = host.lock().unwrap();
-    assert!(!state.shutting_down);
+    assert!(!state.shutting_down());
     assert!(state.native_actor_startups.contains_key(&source.id));
     drop(state);
     assert!(

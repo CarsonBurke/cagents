@@ -516,7 +516,7 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
                 // the real request_shutdown transition may commit.
                 state.request_shutdown();
             }
-            assert!(state.shutting_down);
+            assert!(state.shutting_down());
         }
         for request in [
             ClientRequest::ChatList,
@@ -549,7 +549,7 @@ fn recovery_chat_requests_preserve_ordinary_exit_and_committed_shutdown_fences()
                 }
             );
             let state = host.lock().unwrap();
-            assert!(state.shutting_down);
+            assert!(state.shutting_down());
             assert_eq!(state.ordinary_exit_cleanup_pending(), ordinary_exit);
             assert_eq!(
                 state.startup_recovery(),
@@ -1093,7 +1093,7 @@ fn a_dropped_exclusive_client_releases_the_queue_even_with_buffered_input() {
         requests.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Disconnected)
     );
-    assert!(!host.lock().unwrap().shutting_down);
+    assert!(!host.lock().unwrap().shutting_down());
 }
 
 #[test]
@@ -1740,7 +1740,7 @@ fn notification_presence_reservation_fences_durable_pins_and_shutdown() {
         .failure = Some("retained exact owner".into());
     let error = process_request(&host, 1, ClientRequest::Shutdown).unwrap_err();
     assert!(error.retryable && error.message.contains("unconfirmed"));
-    assert!(!host.lock().unwrap().shutting_down);
+    assert!(!host.lock().unwrap().shutting_down());
     // Failed cleanup remains conservatively claimable for presentation;
     // only the in-flight cleanup reservation refuses a new saved claim.
     process_request(
@@ -3587,7 +3587,7 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
     ));
     let error = upgrade.join().unwrap().unwrap_err();
     assert!(error.message.contains("inventory changed"));
-    assert!(!host.lock().unwrap().shutting_down);
+    assert!(!host.lock().unwrap().shutting_down());
     assert!(!host.lock().unwrap().chats.contains_key(&chat_id));
 
     // A successful exclusive shutdown commits the same admission fence,
@@ -5648,7 +5648,7 @@ fn capability_hello_answers_only_clients_that_offered_capabilities() {
 
     let (proof, host) = panic_test_host("capability-hello");
     let device_id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
-    host.lock().unwrap().device_id = Some(device_id);
+    host.set_device_id(Some(device_id));
     for offer in [
         None,
         Some(Capabilities::default()),
@@ -5705,7 +5705,7 @@ fn device_identity_hello_refuses_a_different_device_before_resuming() {
 
     let (_, host) = panic_test_host("device-identity-hello");
     let device_id = "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
-    host.lock().unwrap().device_id = Some(device_id);
+    host.set_device_id(Some(device_id));
     // A nonempty resume needs the shared gate. The refusal must come first.
     let gate = control_gate(&host);
     let exclusive = gate.exclusive();
@@ -6526,7 +6526,7 @@ fn a_pending_answer_is_admitted_as_the_persons_request_on_one_conversation() {
 
     // Nor is an answer taken while the daemon shuts down.
     let (mut client, daemon) = connect(3);
-    host.lock().unwrap().shutting_down = true;
+    host.lock().unwrap().set_shutting_down(true);
     let refused = answer(&mut client);
     assert_ne!(refused, ProtocolErrorCode::TerminalNotFound);
     assert_eq!(
@@ -6680,7 +6680,7 @@ fn pending_requests_are_read_as_the_session_listing_is() {
 
     // Refused while the daemon shuts down, as the listing is.
     let (mut client, wire, daemon) = connect(2);
-    host.lock().unwrap().shutting_down = true;
+    host.lock().unwrap().set_shutting_down(true);
     let code = |result: Result<_, ControlError>| match result {
         Err(ControlError::Remote { code, .. }) => code,
         other => panic!("expected a refusal, got {other:?}"),

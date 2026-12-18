@@ -165,7 +165,7 @@ fn close_retained_inner(
     }
     let (proof, pending, actor, named, archived_source) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if state.shutting_down()
             || if let Some(closing) = closing {
                 !closing.holds(&state, source.id)
             } else {
@@ -252,7 +252,7 @@ fn close_retained_inner(
             }
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if state.proof() != &proof
-                || state.shutting_down
+                || state.shutting_down()
                 || !state.chats.get(&source.id).is_some_and(|record| {
                     actor.as_ref().is_some_and(|actor| actor.matches(record))
                         && record.current_session() == observed

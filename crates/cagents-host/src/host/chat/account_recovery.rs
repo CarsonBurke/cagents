@@ -425,7 +425,7 @@ pub(in crate::host) fn resume_direct(
         validate_proof(source.proof.as_ref(), state.proof())?;
         let changed =
             || retryable_unavailable("The original conversation changed. Reopen it from Resume.");
-        if state.shutting_down
+        if state.shutting_down()
             || state.chat_handoffs.contains_key(&source.id)
             || state.chat_spawning.contains_key(&source.id)
             || state.native_closing.contains_key(&source.id)
@@ -546,7 +546,10 @@ pub(super) fn confirm_reopened_conversation(
 ) -> Result<(), ProtocolError> {
     let cancelled = || {
         crate::daemon::termination_requested()
-            || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+            || host
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shutting_down()
     };
     let deadline = Instant::now() + Duration::from_secs(15);
     if let Some(expected) = session.launch.session_id.as_deref() {

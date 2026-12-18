@@ -311,7 +311,10 @@ fn retry(host: &SharedHost) {
                 return service::Next::Stop;
             }
         }
-        let shutting_down = host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down;
+        let shutting_down = host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shutting_down();
         let sources = {
             let mut pending = host.native_execution_observations().lock();
             if shutting_down || pending.queues.is_empty() {

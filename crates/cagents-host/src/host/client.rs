@@ -462,9 +462,14 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             {
                 fixture_peer = pid;
             }
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_client_peer(client_id, pid, requires_session_authority, presenter);
+            if host.watchers().contains_client(client_id) {
+                host.client_standing().record_peer(
+                    client_id,
+                    pid,
+                    requires_session_authority,
+                    presenter,
+                );
+            }
             older = older_client(envelope.version).filter(|_| pid.is_some_and(peer_runs_cli));
             if let Some(client) = older {
                 delivery.speak_older(client);
@@ -546,7 +551,7 @@ fn serve_connection_inner<R: Into<crate::terminal_ipc::PreparedResponse>>(
             };
             let device_id = capabilities
                 .filter(|capabilities| capabilities.contains(Capability::DeviceIdentity))
-                .and_then(|_| host.lock().unwrap_or_else(|p| p.into_inner()).device_id);
+                .and_then(|_| host.device_id());
             if let Some(expected) = expected_device
                 && device_id != Some(expected)
             {
@@ -799,7 +804,7 @@ pub(super) fn control_gate(host: &SharedHost) -> Arc<ControlGate> {
 }
 
 pub(super) fn ensure_control_open(host: &SharedHost) -> Result<(), ProtocolError> {
-    if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+    if host.shutting_down() {
         return Err(ProtocolError::daemon_shutdown_committed());
     }
     Ok(())
@@ -862,13 +867,13 @@ pub(super) fn ensure_open(
     host: &SharedHost,
     request: Option<&ClientRequest>,
 ) -> Result<(), ProtocolError> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if !state.shutting_down
-        || (state.ordinary_exit_admitted() && request.is_some_and(exit_inspection_request))
+    let lifecycle = host.lifecycle().snapshot();
+    if !lifecycle.shutting_down()
+        || (lifecycle.ordinary_exit_admitted() && request.is_some_and(exit_inspection_request))
     {
         return Ok(());
     }
-    if !state.ordinary_exit_cleanup_pending() {
+    if !lifecycle.ordinary_exit_cleanup_pending() {
         let mut failure = ProtocolError::daemon_shutdown_committed();
         // This refused startup admitted no provider work. The same card may
         // reconnect after shutdown finishes.
@@ -888,7 +893,7 @@ pub(super) fn ensure_open(
                 | ClientRequest::CloseTerminalChecked { .. }
                 | ClientRequest::CloseTerminalSource { .. }
         )
-    ) || (state.ordinary_exit_cleanup_failed() && request.is_some_and(exit_retry_request))
+    ) || (lifecycle.ordinary_exit_cleanup_failed() && request.is_some_and(exit_retry_request))
     {
         return Ok(());
     }
@@ -926,7 +931,8 @@ fn disconnect_client(host: &SharedHost, client_id: ClientId) {
         let control = gate.shared_or_exit();
         let (handles, held_followups) = {
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if control.is_none() || (state.shutting_down && !state.ordinary_exit_cleanup_pending())
+            if control.is_none()
+                || (state.shutting_down() && !state.ordinary_exit_cleanup_pending())
             {
                 // Shutdown owns the remaining session state. Removing delivery is
                 // safe, but unregistering would enqueue visibility/redraw effects
@@ -1011,8 +1017,7 @@ fn resident_in_one_reply(
 }
 
 fn ensure_terminal_close_open(host: &SharedHost) -> Result<(), ProtocolError> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.terminal_close_admission_open() {
+    if host.lifecycle().snapshot().terminal_close_admission_open() {
         return Ok(());
     }
     Err(ProtocolError::new(
@@ -1694,7 +1699,7 @@ fn hosted_native_provider(
     };
     let provider = crate::daemon::holder_registry::Process { pid, start };
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    !state.shutting_down
+    !state.shutting_down()
         && state.startup_state() == crate::terminal_ipc::StartupState::Ready
         && state.chats.values().any(|record| {
             record.session.id != terminal
@@ -2283,10 +2288,10 @@ fn prepare_resume(
         Some(gate.shared())
     };
     {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let allowed_during_exit = state.ordinary_exit_cleanup_pending()
-            || (cursors.is_empty() && state.ordinary_exit_admitted());
-        if state.shutting_down && !allowed_during_exit {
+        let lifecycle = host.lifecycle().snapshot();
+        let allowed_during_exit = lifecycle.ordinary_exit_cleanup_pending()
+            || (cursors.is_empty() && lifecycle.ordinary_exit_admitted());
+        if lifecycle.shutting_down() && !allowed_during_exit {
             // A refused Connect has admitted no mutations or uncertain writes.
             // The exact proof validation retains its permanent identity refusal.
             let mut failure = ProtocolError::daemon_shutdown_committed();

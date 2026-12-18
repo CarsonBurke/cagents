@@ -320,7 +320,7 @@ fn restore_with_policy_for_start(
     let (proof, predecessor) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         require_unreserved_terminals(&state, source)?;
-        if state.shutting_down
+        if state.shutting_down()
             || (state.chat_spawning.contains_key(&source.id) && admission.is_none())
             || state.native_closing.contains_key(&source.id)
             || retained_actor::local_startup_conflicts(&state, source, None)
@@ -602,7 +602,10 @@ fn restore_authenticated(
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if crate::daemon::termination_requested()
-                || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                || host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .shutting_down()
             {
                 return Err(SetupError::Unavailable(
                     "Daemon shutdown interrupted native adoption".into(),
@@ -650,7 +653,7 @@ fn restore_authenticated(
     }
     let paired = (|| {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return Err(SetupError::Unavailable(
                 "Daemon shutdown interrupted native adoption".into(),
             ));
@@ -708,7 +711,7 @@ fn restore_authenticated(
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_unchanged =
         pair_projection_is_current(&state, session.terminal.as_deref(), paired.as_ref());
-    if state.shutting_down
+    if state.shutting_down()
         || !pair_unchanged
         || require_unreserved_terminals(&state, &session).is_err()
     {
@@ -767,7 +770,7 @@ fn restore_authenticated(
         record.paired_terminal.as_ref(),
     );
     let current = state.chats.get(&id);
-    if state.shutting_down
+    if state.shutting_down()
         || require_unreserved_terminals(&state, &record.session).is_err()
         || state.proof() != proof
         || current.map(|current| current.execution_instance) != predecessor
@@ -870,7 +873,7 @@ pub(in crate::host) fn reconcile_reopened_authority(host: &SharedHost) -> Result
         };
         let owner = {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down {
+            if state.shutting_down() {
                 break;
             }
             state

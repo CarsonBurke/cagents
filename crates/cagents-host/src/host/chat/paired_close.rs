@@ -66,7 +66,7 @@ impl Owners {
         state: &HostState,
         closing: &capacity::Reservation,
     ) -> Result<(), ProtocolError> {
-        if state.shutting_down
+        if state.shutting_down()
             || state.proof() != &self.proof
             || !closing.holds(state, self.target.source.id)
             || state.chat_handoffs.contains_key(&self.target.source.id)

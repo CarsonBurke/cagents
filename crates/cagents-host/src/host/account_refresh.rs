@@ -120,7 +120,7 @@ fn admits_refresh(host: &SharedHost) -> bool {
     // This optional work can wait for any account operation. A path-specific
     // check would have to resolve homes and their ancestors across filesystems.
     !crate::daemon::termination_requested()
-        && !state.shutting_down
+        && !state.shutting_down()
         && state.startup_ready_from_state()
         && state
             .account_lifecycle
@@ -326,7 +326,7 @@ mod tests {
                     .expect("registry I/O is outside admission");
                 loads.set(loads.get() + 1);
                 if loads.get() == 2 {
-                    host.lock().unwrap().shutting_down = true;
+                    host.lock().unwrap().set_shutting_down(true);
                 }
                 store.try_load()
             },
@@ -335,7 +335,7 @@ mod tests {
         .unwrap();
         assert_eq!(loads.get(), 2);
         assert_eq!(next, start + 2 * INTERVAL);
-        host.lock().unwrap().shutting_down = false;
+        host.lock().unwrap().set_shutting_down(false);
 
         host.lock().unwrap().chats.remove(&id);
         assert!(tick(start + 2 * INTERVAL, &mut next).is_empty());

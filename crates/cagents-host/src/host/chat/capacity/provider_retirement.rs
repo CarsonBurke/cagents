@@ -18,7 +18,11 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
         let Some(host) = host.upgrade() else {
             return service::Next::Stop;
         };
-        if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+        if host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shutting_down()
+        {
             return service::Next::Stop;
         }
         sweep.collect(&host, agent_execution::now());
@@ -156,7 +160,7 @@ impl Candidate {
 }
 
 fn serving(state: &HostState) -> bool {
-    !state.shutting_down && state.startup_state() == crate::terminal_ipc::StartupState::Ready
+    !state.shutting_down() && state.startup_state() == crate::terminal_ipc::StartupState::Ready
 }
 
 #[derive(Default)]

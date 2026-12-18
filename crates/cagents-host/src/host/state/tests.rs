@@ -2201,7 +2201,7 @@ pub(super) fn upgrade_rejects_stale_inventory_and_pending_reservations_without_s
     state.cancel_spawn(id);
     let current = state.shutdown_preflight(now).unwrap().capability;
     assert!(state.validate_upgrade_capability(&current, now).is_ok());
-    assert!(!state.shutting_down);
+    assert!(!state.shutting_down());
 }
 
 #[test]
@@ -3310,7 +3310,7 @@ fn a_stop_refused_for_native_work_names_confirmation_unless_emptiness_was_demand
             ),
             expected
         );
-        assert!(!state.shutting_down);
+        assert!(!state.shutting_down());
     }
 }
 
@@ -3974,7 +3974,7 @@ fn shutdown_reservations_and_spawn_fence_are_atomic() {
                 current_count: count
             }
         );
-        assert!(!state.shutting_down);
+        assert!(!state.shutting_down());
     }
 }
 
@@ -4339,7 +4339,7 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         state.shutdown(ShutdownOperation::Confirm { capability }, now),
         ShutdownOutcome::InventoryChanged { current_count: 1 }
     );
-    assert!(!state.shutting_down);
+    assert!(!state.shutting_down());
     let capability = state.shutdown_preflight(now).unwrap().capability;
     assert_eq!(
         state.shutdown(ShutdownOperation::Confirm { capability }, now),
@@ -4983,4 +4983,64 @@ fn model_and_terminal_watcher_broadcasts_do_not_block_on_host_mutex() {
         terminal_delivery.pop().unwrap().into_message(),
         ServerMessage::TerminalCreated { terminal } if terminal.session.id == created.session.id
     ));
+}
+
+#[test]
+fn request_gates_and_handshake_metadata_do_not_block_on_host_mutex() {
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let _delivery = host.lock().unwrap().register_client(1);
+    let device_id: crate::device::DeviceId =
+        "b6fee368-3b3e-415a-b33b-5c271ed98ba6".parse().unwrap();
+    host.set_device_id(Some(device_id));
+
+    // Hold HostMutex<HostState> on this thread while a worker thread runs
+    // handshake peer/device checks and request-admission gates off HostMutex.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let handle = std::thread::spawn(move || {
+        assert_eq!(worker_host.device_id(), Some(device_id));
+        assert!(!worker_host.shutting_down());
+        assert!(!worker_host.is_shutting_down());
+        assert!(worker_host.watchers().contains_client(1));
+        worker_host
+            .client_standing()
+            .record_peer(1, Some(42), false, None);
+        assert_eq!(worker_host.client_standing().peer_pid(1), Some(42));
+        assert!(crate::host::client::ensure_control_open(&worker_host).is_ok());
+        assert!(
+            crate::host::client::ensure_open(
+                &worker_host,
+                Some(&crate::terminal_ipc::ClientRequest::List),
+            )
+            .is_ok()
+        );
+        assert!(
+            worker_host
+                .lifecycle()
+                .snapshot()
+                .terminal_close_admission_open()
+        );
+    });
+    handle.join().unwrap();
+    drop(guard);
+
+    host.lock().unwrap().begin_ordinary_exit_control();
+    assert!(host.shutting_down());
+    assert!(host.is_shutting_down());
+    assert!(crate::host::client::ensure_control_open(&host).is_err());
+    assert!(
+        crate::host::client::ensure_open(
+            &host,
+            Some(&crate::terminal_ipc::ClientRequest::StartupState),
+        )
+        .is_ok()
+    );
+    assert!(
+        crate::host::client::ensure_open(
+            &host,
+            Some(&crate::terminal_ipc::ClientRequest::WatchWork),
+        )
+        .is_err()
+    );
+    assert!(crate::host::client::ensure_open(&host, None).is_err());
 }

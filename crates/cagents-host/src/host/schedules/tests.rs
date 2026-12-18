@@ -721,9 +721,9 @@ mod service {
         until("the turn never settled", || chat.handle.is_idle());
 
         // Refused while cagents takes no new work, and backed off...
-        fixture.host.lock().unwrap().shutting_down = true;
+        fixture.host.lock().unwrap().set_shutting_down(true);
         fixture.tick();
-        fixture.host.lock().unwrap().shutting_down = false;
+        fixture.host.lock().unwrap().set_shutting_down(false);
         assert_eq!(chat.provided.runs(), ["first"]);
         assert!(fixture.service.work().run_refused.contains_key(&chat.id));
         assert!(fixture.service.work().firing.is_empty());

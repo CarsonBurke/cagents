@@ -1487,9 +1487,12 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             || paths.directory.clone(),
             |dirs| dirs.data_dir().to_path_buf(),
         );
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut state = HostState::new(proof);
     if saved_state_claim.is_some() {
-        state.device_id = Some(crate::device::load_or_create_id(&receipt_root)?);
+        state
+            .device_id
+            .set(Some(crate::device::load_or_create_id(&receipt_root)?));
     }
     state
         .exited_queue_archive
@@ -2051,10 +2054,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
         let progress_epoch = ordinary_exit_drain
             .as_ref()
             .map(|drain| drain.progress_epoch());
-        let exit_requested = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_shutting_down();
+        let exit_requested = host.is_shutting_down();
         if exit_requested {
             drop(account_refresh.take());
         }
@@ -2192,12 +2192,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .into_iter()
             .chain(cleanup_retries.retry_at)
             .min();
-        if !exit_requested
-            && host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .is_shutting_down()
-        {
+        if !exit_requested && host.is_shutting_down() {
             #[cfg(all(test, target_os = "linux"))]
             exit_drain_tests::lifecycle_retention_tests::observe_lifecycle_idle_shutdown();
             // A newly requested idle exit must try the writer before waiting

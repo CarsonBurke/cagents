@@ -936,7 +936,7 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
             || !crate::host::chat::retained_actor::broker_running(&host),
             "background broker did not stop before confirmation",
         );
-        assert!(host.lock().unwrap().shutting_down);
+        assert!(host.lock().unwrap().shutting_down());
         if home != ProviderHome::Original {
             std::fs::rename(root.join("home/.claude"), root.join("home/original-claude")).unwrap();
             if home == ProviderHome::Replaced {

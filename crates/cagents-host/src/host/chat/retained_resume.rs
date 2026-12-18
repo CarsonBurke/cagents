@@ -205,7 +205,7 @@ fn current_admission(
     expected: &HostSessionProof,
 ) -> Result<(), SetupError> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down
+    if state.shutting_down()
         || state.proof() != expected
         || state.native_closing.contains_key(&source.id)
         || state.native_actor_startups.contains_key(&source.id)

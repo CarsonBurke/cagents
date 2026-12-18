@@ -1784,7 +1784,9 @@ fn dispatch(
             run: accepted.run.id,
         };
         await_provider_ready_until(&handle, Instant::now() + Duration::from_secs(30), || {
-            host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+            host.lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .shutting_down()
         })
     };
     let mut dispatch = gate.lock().unwrap_or_else(|p| p.into_inner());

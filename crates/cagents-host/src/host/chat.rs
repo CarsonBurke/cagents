@@ -173,7 +173,7 @@ pub(super) fn hosted_transcript_sessions(
     // Eviction rechecks under the session's storage lock. Defer if host work
     // already owns the roster, since it could be waiting on that session.
     let state = host.try_lock()?;
-    if state.shutting_down
+    if state.shutting_down()
         || state.startup_state() != crate::terminal_ipc::StartupState::Ready
         || state.transcript_handoffs != 0
     {
@@ -1146,7 +1146,7 @@ fn current_session_snapshot(
 ) -> Result<ServerResponse, ProtocolError> {
     let response = session_snapshot(&session, &handle).map_err(retryable_unavailable)?;
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down
+    if state.shutting_down()
         || state.chats.get(&session.id).is_none_or(|current| {
             current.session != session
                 || current.execution_instance != execution_instance
@@ -1175,7 +1175,7 @@ fn announce_exited_queues_after_attach(
     resident: uuid::Uuid,
 ) {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down || attached.proof.as_ref() != Some(state.proof()) {
+    if state.shutting_down() || attached.proof.as_ref() != Some(state.proof()) {
         return;
     }
     let Some(record) = state.chats.get(&attached.id).filter(|record| {
@@ -1714,7 +1714,7 @@ fn reserve_unhosted_allocation(
         let held = |id: &TerminalId| {
             state.chats.contains_key(id) || terminal_claim_pending(&state, *id) || state.is_live(id)
         };
-        if state.shutting_down || held(&session.id) || terminals.iter().any(held) {
+        if state.shutting_down() || held(&session.id) || terminals.iter().any(held) {
             return Err(());
         }
         capacity::Reservation::closing(host, &mut state, session).map_err(|_| ())?
@@ -2217,7 +2217,7 @@ fn publication_refusal(
     replacing_login: Option<&CloseTarget>,
 ) -> Option<ProtocolError> {
     const MESSAGE: &str = "Native startup ownership changed before attachment publication";
-    let transient = state.shutting_down
+    let transient = state.shutting_down()
         || require_unreserved_terminals(state, session).is_err()
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
@@ -2828,7 +2828,10 @@ impl RetainedStart {
             Instant::now() + Duration::from_secs(15),
             || {
                 crate::daemon::termination_requested()
-                    || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                    || host
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .shutting_down()
             },
         );
         self.finish(host, ready)
@@ -3216,7 +3219,7 @@ pub(super) struct CloseTarget {
 
 impl CloseTarget {
     fn capture(state: &HostState, record: &Record) -> Result<Self, ProtocolError> {
-        if state.shutting_down || state.chat_handoffs.contains_key(&record.session.id) {
+        if state.shutting_down() || state.chat_handoffs.contains_key(&record.session.id) {
             return Err(unavailable(
                 "Native ownership is shutting down or returning to terminal",
             ));
@@ -3284,7 +3287,7 @@ impl CloseTarget {
 
     fn require_current(&self, host: &SharedHost) -> Result<(), ProtocolError> {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down
+        if state.shutting_down()
             || state.chat_handoffs.contains_key(&self.source.id)
             || !state
                 .chats

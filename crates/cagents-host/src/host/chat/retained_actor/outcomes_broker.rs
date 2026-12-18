@@ -81,7 +81,11 @@ pub(in crate::host) fn wake(host: &SharedHost, id: TerminalId) {
         broker.0.push(id);
         return;
     }
-    if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+    if host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .shutting_down()
+    {
         return;
     }
     let Some(broker) = slot.get_or_spawn(host) else {
@@ -131,7 +135,11 @@ impl<D: FnMut(&SharedHost, TerminalId) -> Result<bool, String>> Outcomes<D> {
         let Some(host) = self.host.upgrade() else {
             return Next::Stop;
         };
-        if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+        if host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .shutting_down()
+        {
             return Next::Stop;
         }
         for id in work {
@@ -276,7 +284,7 @@ mod outcome_broker_tests {
         assert_eq!(rest, BTreeSet::from([failing, later]));
         assert!(!broker.is_finished());
 
-        host.lock().unwrap().shutting_down = true;
+        host.lock().unwrap().set_shutting_down(true);
         inbox.wake.notify_one();
         broker.join().expect("the broker stops only for shutdown");
     }
@@ -343,7 +351,7 @@ mod outcomes_broker_tests {
         );
         drop(_guard);
 
-        host.lock().unwrap().shutting_down = true;
+        host.lock().unwrap().set_shutting_down(true);
         wake(&host, TerminalId::new());
     }
 }

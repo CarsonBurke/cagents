@@ -93,17 +93,13 @@ pub(super) fn snapshot(
     host: &SharedHost,
     watcher: Option<ClientId>,
 ) -> Result<WorkspaceModel, ProtocolError> {
-    let writer = {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let writer = state
-            .services
-            .workspace_registry()
-            .ok_or_else(|| unavailable("The workspace model writer is unavailable"))?;
-        if let Some(watcher) = watcher {
-            state.subscribe_model(watcher);
-        }
-        writer
-    };
+    let writer = host
+        .services()
+        .workspace_registry()
+        .ok_or_else(|| unavailable("The workspace model writer is unavailable"))?;
+    if let Some(watcher) = watcher {
+        host.watchers().subscribe_model(watcher);
+    }
     let registry = writer.lock().unwrap_or_else(|p| p.into_inner());
     registry.model().map_err(unavailable)
 }

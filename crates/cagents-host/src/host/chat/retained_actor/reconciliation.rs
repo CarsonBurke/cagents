@@ -254,7 +254,7 @@ pub(in crate::host) fn reconcile_previous_boot_history(host: &SharedHost) -> Res
             }
             let current = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                !state.shutting_down
+                !state.shutting_down()
                     && state.proof() == &proof
                     && !state.chats.contains_key(&ownership.source().id)
             };
@@ -312,7 +312,8 @@ pub(in crate::host) fn collect_ended_actors(
 ) -> Result<usize, String> {
     let (proof, evidence) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down || state.startup_state() != crate::terminal_ipc::StartupState::Ready
+        if state.shutting_down()
+            || state.startup_state() != crate::terminal_ipc::StartupState::Ready
         {
             return Ok(0);
         }
@@ -385,7 +386,7 @@ pub(in crate::host) fn collect_ended_actors(
 pub(in crate::host) fn compact_retired_receipts(host: &SharedHost) -> Result<u64, String> {
     let proof = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return Ok(0);
         }
         state.proof().clone()
@@ -437,7 +438,7 @@ pub(in crate::host) fn compact_retired_receipts(host: &SharedHost) -> Result<u64
 pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(), String> {
     let proof = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return Err("Daemon shutdown interrupted retained retirement reconciliation".into());
         }
         state.proof().clone()
@@ -536,7 +537,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                         != std::process::id()
                         || {
                             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                            state.shutting_down || state.proof() != &proof
+                            state.shutting_down() || state.proof() != &proof
                         }
                     {
                         return Err(
@@ -573,7 +574,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
             }
             {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                if state.shutting_down
+                if state.shutting_down()
                     || state.proof() != &proof
                     || state.chats.values().any(|record| {
                         record

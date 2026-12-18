@@ -34,7 +34,7 @@ fn a_busy_or_unready_host_has_no_transcript_roster() {
 
     let mut state = host.lock().unwrap();
     state.publishing_startup = false;
-    state.shutting_down = true;
+    state.set_shutting_down(true);
     drop(state);
     assert!(hosted_transcript_sessions(&host).is_none());
 }

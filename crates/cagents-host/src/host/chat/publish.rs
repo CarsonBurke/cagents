@@ -384,7 +384,7 @@ pub(super) fn start_publishing(
     // that proven source back is an attachment, never a second daemon writer.
     if source.is_some() && !terminate_source && session.launch.provider == Provider::Codex {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down {
+        if state.shutting_down() {
             return Err(retryable_unavailable("Daemon is shutting down"));
         }
         validate_proof(source.as_ref(), state.proof())?;
@@ -788,7 +788,7 @@ pub(super) fn start_publishing(
     let (source_handle, replacing) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         require_unreserved_terminals(&state, &session)?;
-        if state.shutting_down {
+        if state.shutting_down() {
             return Err(retryable_unavailable("Daemon is shutting down"));
         }
         if let Some(receipt) = state.chat_handoffs.get(&session.id) {
@@ -1057,7 +1057,7 @@ pub(super) fn start_publishing(
         }
         {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down {
+            if state.shutting_down() {
                 return Err(retryable_unavailable(
                     "Daemon shutdown cancelled chat start; exact source/session evidence remains recoverable",
                 ));
@@ -1222,7 +1222,7 @@ pub(super) fn start_publishing(
                 .clone()
                 .ok_or_else(|| unavailable("Retained startup lost its pinned execution context"))?;
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            if state.shutting_down {
+            if state.shutting_down() {
                 return Err(retryable_unavailable(
                     "Daemon shutdown cancelled chat start",
                 ));
@@ -1304,7 +1304,10 @@ pub(super) fn start_publishing(
                 Instant::now() + crate::upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
                 || {
                     crate::daemon::termination_requested()
-                        || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                        || host
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .shutting_down()
                 },
             );
             let confirmed = confirmed.and_then(|()| {
@@ -1332,7 +1335,10 @@ pub(super) fn start_publishing(
                 Instant::now() + Duration::from_secs(15),
                 || {
                     crate::daemon::termination_requested()
-                        || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                        || host
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .shutting_down()
                 },
             )
         {
@@ -1346,11 +1352,18 @@ pub(super) fn start_publishing(
                 Instant::now() + Duration::from_secs(10),
                 || {
                     crate::daemon::termination_requested()
-                        || host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down
+                        || host
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .shutting_down()
                 },
             )
             .and_then(|()| {
-                if host.lock().unwrap_or_else(|p| p.into_inner()).shutting_down {
+                if host
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .shutting_down()
+                {
                     return Err(retryable_unavailable(
                         "Daemon shutdown cancelled fresh chat handoff",
                     ));
@@ -1450,8 +1463,8 @@ pub(super) fn start_publishing(
             .map_or(execution_instance, |identity| identity.instance);
         let _ = owner_instance.set(execution_instance);
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down || require_unreserved_terminals(&state, &session).is_err() {
-            let retain = state.shutting_down && remote && !state.has_committed_upgrade();
+        if state.shutting_down() || require_unreserved_terminals(&state, &session).is_err() {
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
             if !retain {
                 let _ = handle.close();
@@ -1533,7 +1546,7 @@ pub(super) fn start_publishing(
             &reservation,
             replacing_login,
         ) {
-            let retain = state.shutting_down && remote && !state.has_committed_upgrade();
+            let retain = state.shutting_down() && remote && !state.has_committed_upgrade();
             drop(state);
             drop(publication_store);
             if !retain {
