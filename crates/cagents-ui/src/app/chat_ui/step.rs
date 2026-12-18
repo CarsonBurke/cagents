@@ -1296,6 +1296,49 @@ impl Runtime {
             .into()
     }
 
+    /// Cheap emptiness predicate matching [`Self::raw_detail`] for command and
+    /// tool items so folded call sections do not build view elements just to
+    /// test whether they are non-empty.
+    pub(super) fn has_raw_detail(&self, item: &chat::Item, cached: &CachedItem) -> bool {
+        match &item.content {
+            ItemContent::Command { .. } => true,
+            ItemContent::Tool {
+                name,
+                input,
+                output,
+                ..
+            } => {
+                let entered =
+                    name == ENTER_PLAN_MODE && item.content.status() == Some(ToolStatus::Succeeded);
+                if entered {
+                    return true;
+                }
+                let plan = cached
+                    .coordination
+                    .as_deref()
+                    .and_then(Coordinated::only)
+                    .and_then(|step| match &step.reading.kind {
+                        chat::coordination::Kind::Plan(plan) => Some(plan),
+                        _ => None,
+                    });
+                if let Some(plan) = plan {
+                    return plan.answer.is_none()
+                        && item.content.status() != Some(ToolStatus::Succeeded)
+                        && !output.is_empty();
+                }
+                let repeated = super::tool_title::asks_the_reader(name)
+                    && super::tool_title::output_repeats_questions(input, output);
+                let has_input = !chat::readable::is_empty(input) && !repeated;
+                let has_output = !cached
+                    .coordination
+                    .as_deref()
+                    .is_some_and(Coordinated::output_is_agent_states);
+                has_input || has_output
+            }
+            _ => false,
+        }
+    }
+
     /// What a step ran and what came back, as its provider recorded them:
     /// the command or the tool's input, and its output. A coordination card
     /// keeps these folded beneath what its steps said, which they repeat.

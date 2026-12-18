@@ -803,21 +803,28 @@ fn printed(
 ) -> Vec<std::ops::Range<usize>> {
     let count = invoked.len();
     let opens = |at: usize, line: &str| prints[at].headed() && opens(&invoked[at].0, line);
-    // An answered ask prints only its answers, each headed by who sent it.
-    // Such a header begins the ask only straight after a send or reply,
-    // which prints no messages of its own; after an inbox, a launch or
-    // another ask, it is one of theirs.
-    let answers = |at: usize, next: usize, line: &str| {
+    let lines: Vec<&str> = output.split_inclusive('\n').collect();
+    // An answered ask prints only its answers, each headed by who sent it,
+    // optionally preceded by a cold-wake notice separated from the replies by a
+    // blank line. Such a line begins the ask only straight after a send or
+    // reply, which prints no messages of its own and never puts a blank line
+    // after its own delivery notes; after an inbox, a launch or another ask,
+    // it is one of theirs.
+    let answers = |at: usize, next: usize, line_index: usize, line: &str| {
         next == at + 1
             && prints[at] == Prints::Line
             && prints[next].headed()
             && matches!(&invoked[next].0, Kind::Message(message) if message.waits)
-            && !crate::control::transcript_output::read_messages(line).is_empty()
+            && (!crate::control::transcript_output::read_messages(line).is_empty()
+                || (line.starts_with("Session ")
+                    && lines
+                        .get(line_index + 1)
+                        .is_some_and(|after| after.trim().is_empty())))
     };
     let mut starts = vec![output.len(); count];
     starts[0] = 0;
     let (mut at, mut opened, mut offset) = (0, false, 0);
-    for line in output.split_inclusive('\n') {
+    for (line_index, line) in lines.iter().copied().enumerate() {
         let text = line.trim_end_matches(['\n', '\r']);
         // The CLI's notices about its own diagnostics say nothing of an
         // invocation.
@@ -827,15 +834,20 @@ fn printed(
             let begun = || {
                 (at + 1..count)
                     .find(|&next| opens(next, text) || prints[next].headed())
-                    .filter(|&next| opens(next, text) || answers(at, next, text))
+                    .filter(|&next| opens(next, text) || answers(at, next, line_index, text))
             };
+            let next_is_blank = lines
+                .get(line_index + 1)
+                .is_some_and(|after| after.trim().is_empty());
             let next = match (prints[at], opened) {
                 // Notes may follow a receipt; the next invocation's line
                 // ends them, or else the line after it begins one that has
-                // no line of its own to know it by.
+                // no line of its own to know it by. A "Session ..." line
+                // followed by a blank line is an `ask` cold-wake preamble, not
+                // a `send` delivery note.
                 (Prints::Line, true) => begun().or_else(|| {
                     Some(at + 1).filter(|&next| {
-                        !sent_note(text)
+                        !(sent_note(text) && !(text.starts_with("Session ") && next_is_blank))
                             && matches!(prints.get(next), Some(Prints::Free | Prints::Trimmed))
                     })
                 }),
@@ -2134,6 +2146,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             [ToolStatus::Failed, ToolStatus::Succeeded]
         );
+    }
+
+    /// #8220: an ask that woke a cold recipient prints a "Session ..."
+    /// notice followed by a blank line before its reply; after a send,
+    /// `sent_note` must not absorb that wake-up notice into the send.
+    #[test]
+    fn ask_cold_wake_notice_after_send_belongs_to_the_ask() {
+        let cold_ask = "Session bbbbbbbb's prompt cache had likely expired, so its provider reads all 1.2M tokens of its context again.\n\nab12  from session bbbbbbbb\n  Ready.\n";
+        let output = format!("{SENT_A}{cold_ask}");
+        let read = steps("cagents send a hi; cagents ask b 'ready?'", &output);
+        assert_eq!(printed_by(&read, &output), [SENT_A, cold_ask]);
+        assert!(read[0].outcome.receipt.is_some());
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        // When both the send and the ask wake cold recipients, only the
+        // send's own line (without a trailing blank line) stays with the send.
+        let cold_send = "Session aaaaaaaa's prompt cache had likely expired, so its provider reads all 200k tokens of its context again.\n";
+        let both = format!("{SENT_A}{cold_send}{cold_ask}");
+        let read = steps("cagents send a hi; cagents ask b 'ready?'", &both);
+        assert_eq!(
+            printed_by(&read, &both),
+            [format!("{SENT_A}{cold_send}"), cold_ask.to_owned()]
+        );
+        assert!(read[0].outcome.receipt.is_some());
+        assert_eq!(read[1].outcome.messages.len(), 1);
     }
 
     /// An invocation that prints nothing to know it by keeps its first

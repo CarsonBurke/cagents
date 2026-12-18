@@ -2957,49 +2957,12 @@ impl Cagents {
                         runtime.prepare_transcript_cache(&snapshot);
                         return Task::none();
                     }
-                    if holds_report && open {
+                    let detail_open = runtime.row_expanded(&item);
+                    if holds_report && detail_open {
                         let snapshot = runtime.snapshot.clone();
                         runtime.prepare_transcript_cache(&snapshot);
                     }
-                    if CachedItem::prose(&item.content).is_none()
-                        || runtime.coordination_for(&item).is_some()
-                    {
-                        // A collapsed item can still be awaiting authenticated
-                        // bookmark-prefix verification. Opening it must not
-                        // replace that owner with an unverified cold reader;
-                        // completion installs using the current disclosure.
-                        let key = runtime.cache_key(&item).to_owned();
-                        if runtime
-                            .presentation_cache()
-                            .get(&key)
-                            .is_some_and(|cached| {
-                                cached.preparing
-                                    || cached
-                                        .item
-                                        .as_ref()
-                                        .is_some_and(|owner| !Arc::ptr_eq(owner, &item))
-                            })
-                        {
-                            return Task::none();
-                        }
-                        if runtime.selected_subagent.is_none() {
-                            runtime.ensure_cache_synced();
-                        }
-                        let previous = runtime.presentation_cache_mut().remove(&key);
-                        let mut cached = CachedItem::updated(
-                            &item.content,
-                            runtime.syntax_theme,
-                            previous,
-                            open,
-                            false,
-                            None,
-                        );
-                        cached.item = Some(item);
-                        runtime.presentation_cache_mut().insert(key, cached);
-                        if runtime.selected_subagent.is_none() {
-                            runtime.mark_cache_synced();
-                        }
-                    }
+                    refresh_item_detail_cache(runtime, item, detail_open);
                 }
             }
             Action::ToggleTurn(target, key) => {
@@ -3233,6 +3196,7 @@ impl Cagents {
                 if let Some(runtime) = self.chat_runtime_mut(target)
                     && let Some(item) = runtime.action_item(&row)
                 {
+                    let step_part_toggled = coordination::is_step_open_part(&part);
                     if requires_row_identity(&runtime.colliding_row_ids, &item.id) {
                         let choice = (runtime.row_target(item), part);
                         let item = item.clone();
@@ -3246,8 +3210,16 @@ impl Cagents {
                             runtime.row_unfolded.edit().insert(choice);
                         }
                         runtime.note_disclosure_item(&item);
-                        if runtime.steps_open_differ(&item) {
-                            return self.handle_chat_ui(Action::Toggle(target, row));
+                        if step_part_toggled {
+                            let detail_open = runtime.row_expanded(&item);
+                            if runtime.selected_subagent.is_none()
+                                && runtime.reports.contains_key(&item.id)
+                                && detail_open
+                            {
+                                let snapshot = runtime.snapshot.clone();
+                                runtime.prepare_transcript_cache(&snapshot);
+                            }
+                            refresh_item_detail_cache(runtime, item, detail_open);
                         }
                         return Task::none();
                     }
@@ -3270,8 +3242,16 @@ impl Cagents {
                         unfolded.insert(key);
                     }
                     runtime.note_disclosure_item(&item);
-                    if runtime.steps_open_differ(&item) {
-                        return self.handle_chat_ui(Action::Toggle(target, row));
+                    if step_part_toggled {
+                        let detail_open = runtime.row_expanded(&item);
+                        if runtime.selected_subagent.is_none() {
+                            runtime.follow_lone_step(&item.id, detail_open);
+                            if runtime.reports.contains_key(&item.id) && detail_open {
+                                let snapshot = runtime.snapshot.clone();
+                                runtime.prepare_transcript_cache(&snapshot);
+                            }
+                        }
+                        refresh_item_detail_cache(runtime, item, detail_open);
                     }
                 }
             }
@@ -4364,5 +4344,47 @@ impl<T: 'static> iced::advanced::widget::Operation<T> for FocusNearest {
             .and_then(|rank| self.candidates.get(rank))
             .unwrap_or(&self.fallback);
         Outcome::Chain(Box::new(focusable::focus(target.clone())))
+    }
+}
+
+/// Rebuilds the cached detail for `item` to match `open` without discarding a
+/// placeholder that is still being prepared in the background.
+fn refresh_item_detail_cache(runtime: &mut Runtime, item: Arc<chat::Item>, open: bool) {
+    if CachedItem::prose(&item.content).is_none() || runtime.coordination_for(&item).is_some() {
+        // A collapsed item can still be awaiting authenticated
+        // bookmark-prefix verification. Opening it must not
+        // replace that owner with an unverified cold reader;
+        // completion installs using the current disclosure.
+        let key = runtime.cache_key(&item).to_owned();
+        if runtime
+            .presentation_cache()
+            .get(&key)
+            .is_some_and(|cached| {
+                cached.preparing
+                    || cached
+                        .item
+                        .as_ref()
+                        .is_some_and(|owner| !Arc::ptr_eq(owner, &item))
+            })
+        {
+            return;
+        }
+        if runtime.selected_subagent.is_none() {
+            runtime.ensure_cache_synced();
+        }
+        let previous = runtime.presentation_cache_mut().remove(&key);
+        let mut cached = CachedItem::updated(
+            &item.content,
+            runtime.syntax_theme,
+            previous,
+            open,
+            false,
+            None,
+        );
+        cached.item = Some(item);
+        runtime.presentation_cache_mut().insert(key, cached);
+        if runtime.selected_subagent.is_none() {
+            runtime.mark_cache_synced();
+        }
     }
 }
