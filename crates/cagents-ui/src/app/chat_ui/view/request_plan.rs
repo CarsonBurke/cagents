@@ -323,13 +323,21 @@ pub(super) fn plan_card<'a>(plan: &'a [chat::PlanStep], working: bool) -> Elemen
             })))
             .into()
     };
+    let progress_label = format!(
+        "{done} of {} {} done",
+        plan.len(),
+        if plan.len() == 1 { "step" } else { "steps" }
+    );
     let heading = widget::row::with_children(vec![
         tinted(Icon::Plan, design::muted_icon_color),
         design::body("Plan")
             .font(design::transcript_name_font())
             .width(Length::Fill)
             .into(),
-        design::caption(format!("{done} of {}", plan.len())).into(),
+        crate::ui_controls::labelled(
+            design::caption(format!("{done} of {}", plan.len())),
+            progress_label,
+        ),
     ])
     .spacing(step::GAP_S)
     .align_y(Alignment::Center);
@@ -371,6 +379,11 @@ pub(super) fn plan_card<'a>(plan: &'a [chat::PlanStep], working: bool) -> Elemen
                 .ellipsize(iced::advanced::text::Ellipsize::End(lines))
                 .width(Length::Fill)
                 .into()
+        };
+        let text = if entry.text.chars().count() > 48 || entry.text.contains('\n') {
+            crate::interaction::tooltip(text, entry.text.as_str())
+        } else {
+            text
         };
         widget::row::with_children(vec![
             // The marker sits on the step's first line, not its middle.
