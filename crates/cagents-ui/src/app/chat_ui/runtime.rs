@@ -2818,6 +2818,9 @@ impl Runtime {
         for plan in self.plans.values_mut() {
             plan.fences.sync(theme, [&plan.items]);
         }
+        if let Some(thread) = &mut self.side_question {
+            thread.sync_syntax_theme(theme);
+        }
         for cached in self
             .cache
             .edit()
