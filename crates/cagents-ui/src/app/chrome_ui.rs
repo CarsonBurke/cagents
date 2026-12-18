@@ -2364,40 +2364,20 @@ impl Cagents {
         if available <= 0.0 {
             return Task::none();
         }
-        // The trailing "new tab" control shares the scrollable row, so a tab
-        // revealed flush against the viewport edge would sit underneath it.
-        let pitch = width + crate::tab_strip::SPACING;
-        let content = self.workspace.shown().count() as f32 * pitch
-            + design::PRIMARY_CONTROL_SIZE
-            + 2.0 * crate::tab_strip::EDGE_INSET;
-        // The strip is `available` and the new tab control.
-        let max_offset = (content - available - design::PRIMARY_CONTROL_SIZE).max(0.0);
-        if max_offset <= 0.0 {
-            // Everything fits; any offset at all would be wrong, except that
-            // a strip under the pointer keeps its room until the pointer
-            // leaves, and then settles by itself.
-            return if self.chrome_ui.tabs_offset > 0.0 && !self.tabs_held() {
-                workspace_widget::scroll_to(widget::Id::new("workspace.tabs"), 0.0)
-                    .map(cosmic::Action::App)
-            } else {
-                Task::none()
-            };
-        }
-        let leading = crate::tab_strip::EDGE_INSET + index as f32 * pitch;
-        let trailing = leading + width;
-        let offset = self.chrome_ui.tabs_offset;
-        let target = if leading < offset {
-            leading
-        } else if trailing > offset + available {
-            trailing - available
-        } else {
+        // The strip's viewport is `available` plus the trailing "new tab"
+        // control that shares the scrollable row.
+        let Some(offset) = crate::tab_strip::reveal_offset(
+            index,
+            self.workspace.shown().count(),
+            width,
+            design::PRIMARY_CONTROL_SIZE,
+            available + design::PRIMARY_CONTROL_SIZE,
+            self.chrome_ui.tabs_offset,
+        ) else {
             return Task::none();
         };
-        workspace_widget::scroll_to(
-            widget::Id::new("workspace.tabs"),
-            target.clamp(0.0, max_offset),
-        )
-        .map(cosmic::Action::App)
+        workspace_widget::scroll_to(widget::Id::new("workspace.tabs"), offset)
+            .map(cosmic::Action::App)
     }
 
     /// One compact navigation strip, independent of pane widths and camera offset.
