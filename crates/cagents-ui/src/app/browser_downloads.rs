@@ -60,6 +60,9 @@ enum Stage {
         total: Option<u64>,
         /// Why it stopped part way, until it goes on.
         interrupted: Option<String>,
+        /// The person asked to resume an interruption and Chromium has not yet
+        /// reported progress or another interruption (#8120).
+        resuming: bool,
     },
     /// Written, and being checked and moved into Downloads.
     Saving,
@@ -273,6 +276,7 @@ impl Cagents {
                             received: now,
                             total: expected,
                             interrupted,
+                            resuming,
                             ..
                         },
                     ..
@@ -281,16 +285,23 @@ impl Cagents {
                     *now = received;
                     *expected = total.or(*expected);
                     *interrupted = None;
+                    *resuming = false;
                 }
                 Task::none()
             }
             DownloadUpdate::Interrupted { reason } => {
                 if let Some(Download {
-                    stage: Stage::Receiving { interrupted, .. },
+                    stage:
+                        Stage::Receiving {
+                            interrupted,
+                            resuming,
+                            ..
+                        },
                     ..
                 }) = downloads.get_mut(id)
                 {
                     *interrupted = Some(reason);
+                    *resuming = false;
                 }
                 Task::none()
             }
@@ -373,6 +384,7 @@ impl Cagents {
                             received: 0,
                             total,
                             interrupted: None,
+                            resuming: false,
                         };
                         self.decide_browser_download(card, id, DownloadDecision::Accept(path));
                     }
@@ -437,9 +449,12 @@ impl Cagents {
                 };
                 match &mut download.stage {
                     Stage::Receiving {
-                        interrupted: Some(_),
+                        interrupted,
+                        resuming,
                         ..
-                    } => {
+                    } if interrupted.is_some() => {
+                        *interrupted = None;
+                        *resuming = true;
                         self.decide_browser_download(card, id, DownloadDecision::Resume);
                         Task::none()
                     }
@@ -572,11 +587,26 @@ fn download_row<'a>(card: CardId, download: &'a Download) -> Element<'a, Message
             "The page wants to download another file".to_owned(),
             glyph(Icon::Download),
         ),
+        Stage::Receiving {
+            received,
+            total,
+            interrupted: None,
+            resuming: true,
+            ..
+        } => (
+            if *received > 0 {
+                format!("Resuming · {}", so_far(*received, *total))
+            } else {
+                "Resuming".to_owned()
+            },
+            glyph(Icon::Download),
+        ),
         Stage::Reserving { total }
         | Stage::Receiving {
             total,
             received: 0,
             interrupted: None,
+            resuming: false,
             ..
         } => (
             total.map_or_else(
@@ -851,6 +881,17 @@ mod tests {
         ));
         drop(app.update_browser_download(card, Action::Retry(id)));
         assert_eq!(sent(&app, card), [(id, DownloadDecision::Resume)]);
+        assert!(
+            matches!(
+                stage(&mut app, card, id),
+                Stage::Receiving {
+                    interrupted: None,
+                    resuming: true,
+                    ..
+                }
+            ),
+            "clicking Resume should show resuming state immediately before Progress arrives"
+        );
         // Chromium goes on with it.
         drop(app.browser_download_updated(
             card,
@@ -864,6 +905,7 @@ mod tests {
             stage(&mut app, card, id),
             Stage::Receiving {
                 interrupted: None,
+                resuming: false,
                 received: 2,
                 ..
             }
@@ -952,5 +994,76 @@ mod tests {
         let notice = app.status.as_ref().expect("status notice");
         assert!(notice.message.contains("__bad.exe"), "{}", notice.message);
         assert!(!notice.message.contains('\u{202E}'));
+    }
+
+    #[tokio::test]
+    async fn opening_a_saved_row_while_a_same_named_download_is_saving_keeps_both_distinct() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Downloads");
+        let (mut app, card) = app_with_browser();
+
+        // First download completes and is saved into Downloads as `report.zip`.
+        let first = DownloadId::fixture(210);
+        drop(started(&mut app, card, first, false));
+        let first_cache = accepted(&mut app, card, first, root.path());
+        std::fs::write(&first_cache, b"one").unwrap();
+        let first_saved = {
+            let Stage::Receiving {
+                reserved: Some(reserved),
+                ..
+            } = stage(&mut app, card, first)
+            else {
+                panic!("receiving");
+            };
+            let file = reserved.clone().received(&first_cache, 3).unwrap();
+            save_into(&file, &folder, Placement::Move).unwrap()
+        };
+        drop(app.browser_download_updated(
+            card,
+            first,
+            DownloadUpdate::Finished {
+                path: first_cache,
+                bytes: 3,
+            },
+        ));
+        drop(app.update_browser_download(card, Action::Saved(first, Ok(first_saved.clone()))));
+        assert!(matches!(stage(&mut app, card, first), Stage::Saved(at) if at == &first_saved));
+
+        // Second download of the exact same suggested name enters `Stage::Saving`.
+        let second = DownloadId::fixture(211);
+        drop(started(&mut app, card, second, false));
+        let second_cache = accepted(&mut app, card, second, root.path());
+        std::fs::write(&second_cache, b"two").unwrap();
+        let second_file = {
+            let Stage::Receiving {
+                reserved: Some(reserved),
+                ..
+            } = stage(&mut app, card, second)
+            else {
+                panic!("receiving");
+            };
+            reserved.clone().received(&second_cache, 3).unwrap()
+        };
+        drop(app.browser_download_updated(
+            card,
+            second,
+            DownloadUpdate::Finished {
+                path: second_cache,
+                bytes: 3,
+            },
+        ));
+        assert!(matches!(stage(&mut app, card, second), Stage::Saving));
+
+        // Opening the first saved row while the second is still saving sees
+        // the already-saved file, and completing the second save picks a
+        // distinct filename without overwriting or disturbing the first.
+        let second_saved = save_into(&second_file, &folder, Placement::Move).unwrap();
+        drop(second_file);
+        assert_ne!(first_saved, second_saved);
+        assert_eq!(std::fs::read(&first_saved).unwrap(), b"one");
+        assert_eq!(std::fs::read(&second_saved).unwrap(), b"two");
+        drop(app.update_browser_download(card, Action::Saved(second, Ok(second_saved.clone()))));
+        assert!(matches!(stage(&mut app, card, first), Stage::Saved(at) if at == &first_saved));
+        assert!(matches!(stage(&mut app, card, second), Stage::Saved(at) if at == &second_saved));
     }
 }

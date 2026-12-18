@@ -31,9 +31,10 @@ enum Stage {
     /// unrun cancels the download.
     Asked {
         callback: BeforeDownloadCallback,
-        /// The download interrupted before the UI answered, remembered so
-        /// [`DownloadDecision::Accept`] reports it once the UI is receiving.
-        interrupted: Option<(String, Option<DownloadItemCallback>)>,
+        /// The download interrupted before the UI answered, remembered as
+        /// `(reason, resumable, callback)` so [`DownloadDecision::Accept`]
+        /// reports it once the UI is receiving.
+        interrupted: Option<(String, bool, Option<DownloadItemCallback>)>,
     },
     /// Accepted, and being written.
     Writing {
@@ -189,21 +190,47 @@ fn interrupted_because(reason: DownloadInterruptReason) -> &'static str {
     }
 }
 
+/// Whether Chromium can resume a download stopped for `reason`. Permanent
+/// failures transition straight to [`DownloadState::Failed`] so the UI offers
+/// "Try again" and releases the [`MAX_DOWNLOADS`] slot rather than leaving a
+/// no-op "Resume" row (#8120).
+fn is_resumable_interruption(reason: DownloadInterruptReason) -> bool {
+    type Reason = DownloadInterruptReason;
+    !matches!(
+        reason,
+        Reason::SERVER_FORBIDDEN
+            | Reason::SERVER_BAD_CONTENT
+            | Reason::SERVER_UNAUTHORIZED
+            | Reason::SERVER_CERT_PROBLEM
+            | Reason::FILE_BLOCKED
+            | Reason::FILE_VIRUS_INFECTED
+            | Reason::FILE_SECURITY_CHECK_FAILED
+            | Reason::NETWORK_INVALID_REQUEST
+            | Reason::SERVER_CROSS_ORIGIN_REDIRECT
+            | Reason::USER_CANCELED
+            | Reason::USER_SHUTDOWN
+            | Reason::CRASH
+    )
+}
+
 /// Chromium updated a download of `pane`'s: progress is passed on at most
 /// every [`PROGRESS_INTERVAL`], and its interruption and end at once.
 ///
-/// An interruption isn't its end. Chromium keeps what it has and goes on by
-/// itself after a transient network or file error, a few times, and the
-/// person may resume it after any other, so it stays the pane's until it
-/// completes or is cancelled.
+/// A resumable interruption isn't its end: Chromium keeps what it has and goes
+/// on by itself after a transient network or file error, a few times, and the
+/// person may resume it, so it stays the pane's until it completes or is
+/// cancelled. Permanent failures end immediately as [`DownloadState::Failed`].
 pub fn updated(pane: PaneId, item: &DownloadItem, callback: Option<DownloadItemCallback>) {
     let id = item.id();
     let ended = item.is_complete() == 1 || item.is_canceled() == 1;
     let interrupted = item.is_interrupted() == 1;
+    let reason = interrupted.then(|| item.interrupt_reason());
+    let resumable = reason.is_some_and(is_resumable_interruption);
     enum Next {
         Nothing,
         Progress,
         Interrupted,
+        Failed(String, Option<DownloadItemCallback>),
         Cancel(DownloadItemCallback),
         Ended,
     }
@@ -229,11 +256,8 @@ pub fn updated(pane: PaneId, item: &DownloadItem, callback: Option<DownloadItemC
                 ..
             } = stage
             {
-                if interrupted {
-                    *recorded = Some((
-                        interrupted_because(item.interrupt_reason()).to_owned(),
-                        callback,
-                    ));
+                if let Some(reason) = reason {
+                    *recorded = Some((interrupted_because(reason).to_owned(), resumable, callback));
                 } else {
                     *recorded = None;
                 }
@@ -246,7 +270,14 @@ pub fn updated(pane: PaneId, item: &DownloadItem, callback: Option<DownloadItemC
             }
             *kept = Some(callback);
         }
-        if interrupted {
+        if let Some(reason) = reason {
+            if !resumable {
+                let callback = match downloads.remove(&(pane, id)) {
+                    Some(Stage::Writing { callback, .. }) => callback,
+                    _ => None,
+                };
+                return Next::Failed(interrupted_because(reason).to_owned(), callback);
+            }
             return if std::mem::replace(was_interrupted, true) {
                 Next::Nothing
             } else {
@@ -275,6 +306,12 @@ pub fn updated(pane: PaneId, item: &DownloadItem, callback: Option<DownloadItemC
         Next::Interrupted => DownloadState::Interrupted {
             reason: interrupted_because(item.interrupt_reason()).to_owned(),
         },
+        Next::Failed(reason, callback) => {
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            DownloadState::Failed { reason }
+        }
         Next::Ended if item.is_complete() == 1 => DownloadState::Done {
             path: text(&item.full_path()),
             bytes: received(item),
@@ -318,7 +355,15 @@ pub fn decide(pane: PaneId, id: u32, decision: DownloadDecision) {
                 return;
             }
             let (reason, item_callback) = match pre_interrupted {
-                Some((reason, item_callback)) => (Some(reason), item_callback),
+                Some((reason, false, item_callback)) => {
+                    drop(callback);
+                    if let Some(item_callback) = item_callback {
+                        item_callback.cancel();
+                    }
+                    report(pane, id, DownloadState::Failed { reason });
+                    return;
+                }
+                Some((reason, true, item_callback)) => (Some(reason), item_callback),
                 None => (None, None),
             };
             with_downloads(|downloads| {
@@ -451,4 +496,48 @@ pub fn stop() {
     let stages: Vec<Stage> =
         with_downloads(|downloads| downloads.drain().map(|(_, s)| s).collect());
     drop(stages);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permanent_interruptions_are_not_resumable_and_transient_ones_are() {
+        type Reason = DownloadInterruptReason;
+        for permanent in [
+            Reason::SERVER_FORBIDDEN,
+            Reason::SERVER_BAD_CONTENT,
+            Reason::SERVER_UNAUTHORIZED,
+            Reason::SERVER_CERT_PROBLEM,
+            Reason::FILE_BLOCKED,
+            Reason::FILE_VIRUS_INFECTED,
+            Reason::FILE_SECURITY_CHECK_FAILED,
+            Reason::NETWORK_INVALID_REQUEST,
+            Reason::SERVER_CROSS_ORIGIN_REDIRECT,
+            Reason::USER_CANCELED,
+            Reason::USER_SHUTDOWN,
+            Reason::CRASH,
+        ] {
+            assert!(
+                !is_resumable_interruption(permanent),
+                "{permanent:?} should fail directly instead of offering Resume"
+            );
+        }
+        for resumable in [
+            Reason::NETWORK_TIMEOUT,
+            Reason::NETWORK_DISCONNECTED,
+            Reason::NETWORK_FAILED,
+            Reason::NETWORK_SERVER_DOWN,
+            Reason::FILE_NO_SPACE,
+            Reason::FILE_TRANSIENT_ERROR,
+            Reason::FILE_TOO_SHORT,
+            Reason::SERVER_CONTENT_LENGTH_MISMATCH,
+        ] {
+            assert!(
+                is_resumable_interruption(resumable),
+                "{resumable:?} should remain resumable"
+            );
+        }
+    }
 }

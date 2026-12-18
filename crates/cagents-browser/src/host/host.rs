@@ -587,6 +587,13 @@ pub fn handle(request: Option<Request>) {
                 );
                 return;
             }
+            // Pasting or entering a direct download URL in the address bar is
+            // an explicit user request (#8120).
+            with_host(|host| {
+                if let Some(state) = host.panes.get_mut(&pane) {
+                    state.download_asked = Some(Instant::now());
+                }
+            });
             match frame {
                 Some(frame) if fresh => {
                     let leaving = page_origin(&CefString::from(&frame.url()).to_string());
@@ -721,7 +728,9 @@ pub fn handle(request: Option<Request>) {
             let Some(translated) = with_host(|host| {
                 let state = host.panes.get_mut(&pane)?;
                 if pressed {
-                    state.last_press = Some(Instant::now());
+                    let now = Instant::now();
+                    state.last_press = Some(now);
+                    state.download_asked = Some(now);
                 }
                 let input = &mut state.input;
                 let modifiers = keys::held_after(&key, pressed, modifiers);
@@ -1341,8 +1350,10 @@ fn pointer(pane: PaneId, x: f32, y: f32, action: Pointer) {
     let Some(event) = with_host(|host| {
         let state = host.panes.get_mut(&pane)?;
         if matches!(action, Pointer::Press { .. }) {
-            state.last_press = Some(Instant::now());
+            let now = Instant::now();
+            state.last_press = Some(now);
             state.last_focus_input = state.last_press;
+            state.download_asked = Some(now);
         }
         let (x, y) = view_point(state, x, y);
         let input = &mut state.input;
@@ -1432,9 +1443,11 @@ fn touch(pane: PaneId, id: i32, x: f32, y: f32, action: Touch) {
             }
         };
         if action == Touch::Press {
+            let now = Instant::now();
             state.input.pressed_at = Some((x, y));
-            state.last_press = Some(Instant::now());
+            state.last_press = Some(now);
             state.last_focus_input = state.last_press;
+            state.download_asked = Some(now);
         }
         let event = touch_event(
             id,
@@ -2408,7 +2421,9 @@ fn context_menu_command(pane: PaneId, id: u64, command: MenuCommand) {
             forget_old_paste_keys(&mut state.paste_keys);
             state.paste_keys.push_back(Instant::now());
         }
-        state.last_press = Some(Instant::now());
+        let now = Instant::now();
+        state.last_press = Some(now);
+        state.download_asked = Some(now);
         Some(())
     });
     match work {
