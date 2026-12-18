@@ -47,6 +47,7 @@ impl ProfileState {
         self.password_store = choice.pin;
         let lost = choice.pin.is_some_and(|pin| pin != choice.store);
         match self.import_offered {
+            None if lost => Some(ImportOffer::KeyringLost),
             None => Some(ImportOffer::New),
             Some(offered) if lost && offered != choice.store => Some(ImportOffer::KeyringLost),
             Some(_) if lost => None,
@@ -173,6 +174,26 @@ mod tests {
                 pin: None
             }),
             Some(ImportOffer::New)
+        );
+        // A profile pinned before import offers were recorded whose keyring is
+        // now lost gets KeyringLost, not New (#8093).
+        let mut pinned_unoffered = ProfileState {
+            password_store: Some(Libsecret),
+            import_offered: None,
+            unsandboxed: None,
+        };
+        assert_eq!(
+            launch(&mut pinned_unoffered, Basic, Some(Libsecret)),
+            Some(ImportOffer::KeyringLost)
+        );
+        assert_eq!(launch(&mut pinned_unoffered, Basic, Some(Libsecret)), None);
+        assert_eq!(
+            launch(&mut pinned_unoffered, Libsecret, Some(Libsecret)),
+            None
+        );
+        assert_eq!(
+            launch(&mut pinned_unoffered, Basic, Some(Libsecret)),
+            Some(ImportOffer::KeyringLost)
         );
     }
 
