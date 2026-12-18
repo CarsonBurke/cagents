@@ -201,6 +201,12 @@ pub(super) fn can_label_links(list: &ConversationPullRequests) -> bool {
 }
 
 impl Memory {
+    /// Coarse global revision and entry count so update postludes can detect
+    /// any remembered-list change in O(1) without querying per chat.
+    pub(in crate::app) fn global_revision(&self) -> (u64, usize) {
+        (self.revision, self.lists.len())
+    }
+
     /// The shared store in the data directory, read later by [`Self::load`].
     pub(in crate::app) fn opening() -> Self {
         let Some(dirs) = instance::project_dirs() else {

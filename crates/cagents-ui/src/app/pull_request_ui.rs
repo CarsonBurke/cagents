@@ -33,6 +33,23 @@ pub(super) enum ListedWatched {
     Heap(HashSet<TerminalId>),
 }
 
+impl PartialEq for ListedWatched {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Inline { ids: a, len: a_len }, Self::Inline { ids: b, len: b_len }) => {
+                a_len == b_len && a[..*a_len].iter().all(|id| b[..*b_len].contains(id))
+            }
+            (Self::Heap(a), Self::Heap(b)) => a == b,
+            (Self::Inline { ids, len }, Self::Heap(set))
+            | (Self::Heap(set), Self::Inline { ids, len }) => {
+                *len == set.len() && ids[..*len].iter().all(|id| set.contains(id))
+            }
+        }
+    }
+}
+
+impl Eq for ListedWatched {}
+
 impl Default for ListedWatched {
     fn default() -> Self {
         Self::Inline {
@@ -2673,5 +2690,32 @@ mod workload {
         app.sync_pull_request_labels();
         let after_listed = app.refresh_ui.board_refresh_cache.expect("cache refreshed");
         assert_ne!(after_listed.1, after_github.1);
+    }
+
+    #[test]
+    fn sync_pull_request_labels_skips_card_scan_on_steady_state_updates() {
+        let (mut app, panes) = super::tests::conversation_app();
+        app.sync_pull_request_labels();
+        let scans_after_initial = app.refresh_ui.labels_card_scans;
+        assert_eq!(scans_after_initial, 1);
+
+        // Steady-state postlude calls skip scanning `self.cards` entirely.
+        app.sync_pull_request_labels();
+        app.sync_pull_request_labels();
+        assert_eq!(
+            app.refresh_ui.labels_card_scans, scans_after_initial,
+            "unchanged inputs must skip per-chat label scanning in O(1)"
+        );
+
+        // Marking a chat for relabel invalidates the scan cache immediately.
+        if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&panes.chat) {
+            runtime.relabel_pull_requests();
+        }
+        app.sync_pull_request_labels();
+        assert_eq!(app.refresh_ui.labels_card_scans, scans_after_initial + 1);
+
+        // Next steady-state call is cached again.
+        app.sync_pull_request_labels();
+        assert_eq!(app.refresh_ui.labels_card_scans, scans_after_initial + 1);
     }
 }

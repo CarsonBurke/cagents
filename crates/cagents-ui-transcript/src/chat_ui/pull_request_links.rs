@@ -75,8 +75,14 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
+
+static GLOBAL_TOOLED_REVISION: AtomicU64 = AtomicU64::new(0);
+static GLOBAL_INSPECTED_REVISION: AtomicU64 = AtomicU64::new(0);
 use unicode_segmentation::UnicodeSegmentation;
 
 mod card;
@@ -315,6 +321,7 @@ impl Tooled {
         }
         if changed {
             self.revision += 1;
+            GLOBAL_TOOLED_REVISION.fetch_add(1, Ordering::Relaxed);
         }
         changed
     }
@@ -387,6 +394,13 @@ impl Tooled {
     /// them can tell they are stale.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// Monotonic counter incremented whenever any [`Tooled`] instance changes
+    /// its [`Self::revision`], letting update postludes skip scanning all chats
+    /// when no tool-named pull requests moved.
+    pub fn global_revision() -> u64 {
+        GLOBAL_TOOLED_REVISION.load(Ordering::Relaxed)
     }
 
     /// What the calls name for a chat of `own` repository. A pull request
@@ -909,19 +923,31 @@ impl Inspected {
         self.list = Some(list.clone());
         let repository = list.repository.as_ref().map(Repository::of);
         let facts = Facts::of_conversation(list, now);
-        self.lapses_at = lapses_at(list, now);
+        let next_lapses_at = lapses_at(list, now);
+        let lapses_changed = self.lapses_at != next_lapses_at;
+        self.lapses_at = next_lapses_at;
         let numbered = Numbered::of_conversation(list);
         if !another
             && self.repository == repository
             && *self.facts == facts
             && *self.numbered == numbered
         {
+            if lapses_changed {
+                GLOBAL_INSPECTED_REVISION.fetch_add(1, Ordering::Relaxed);
+            }
             return false;
         }
         self.repository = repository;
         self.facts = Arc::new(facts);
         self.numbered = Arc::new(numbered);
+        GLOBAL_INSPECTED_REVISION.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Monotonic counter incremented whenever any [`Inspected`] instance
+    /// accepts a different list or lapses.
+    pub fn global_revision() -> u64 {
+        GLOBAL_INSPECTED_REVISION.load(Ordering::Relaxed)
     }
 
     /// When the next state the list holds stops showing.
@@ -939,6 +965,7 @@ impl Inspected {
         };
         self.facts = Arc::new(Facts::of_conversation(list, now));
         self.lapses_at = lapses_at(list, now);
+        GLOBAL_INSPECTED_REVISION.fetch_add(1, Ordering::Relaxed);
     }
 }
 

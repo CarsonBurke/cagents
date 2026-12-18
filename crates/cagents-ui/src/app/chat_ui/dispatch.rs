@@ -244,8 +244,11 @@ impl Cagents {
     }
 
     pub(in crate::app) fn reconcile_chat_failure_presentations(&mut self) {
-        for card in self.cards.values_mut() {
-            if let CardRuntime::Chat(runtime) = card
+        for (card, visibility) in self.workspace.mounted_visibility() {
+            if visibility != VisibilityClass::Visible {
+                continue;
+            }
+            if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
                 && runtime.visible.load(Ordering::Relaxed)
             {
                 runtime.reconcile_failure_ui();

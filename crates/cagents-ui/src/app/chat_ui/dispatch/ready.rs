@@ -808,7 +808,7 @@ impl Cagents {
                 let source = account_source.expect("checked account switch source");
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) {
                     runtime.refresh();
-                    runtime.session = source.clone();
+                    runtime.set_session(source.clone());
                     runtime.resume_failed = true;
                     runtime.error = Some(failure.message);
                 }

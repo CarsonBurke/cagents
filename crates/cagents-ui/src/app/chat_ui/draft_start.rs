@@ -1526,7 +1526,7 @@ impl Cagents {
         runtime.view_refused = None;
         runtime.model_picker = None;
         runtime.close_account_picker();
-        runtime.session = pending.candidate.clone();
+        runtime.set_session(pending.candidate.clone());
         // The checkpoint saves the candidate here. Only the host's reservation
         // publishes it to the shared pane, together with its draft lineage.
         self.commit_chat_session(target.card, pending.candidate.clone());
@@ -2229,7 +2229,7 @@ impl Cagents {
             Connection::Live(handle) => Some(handle),
             Connection::Draft | Connection::AwaitingAdmission | Connection::Connecting => None,
         };
-        runtime.session = draft.clone();
+        runtime.set_session(draft.clone());
         runtime.snapshot = Arc::new(snapshot);
         runtime.forget_transcript();
         let unsent = runtime.commands.abandon();
@@ -2294,7 +2294,7 @@ impl Cagents {
         let Some(runtime) = self.chat_card_runtime_mut(target) else {
             return Task::none();
         };
-        runtime.session = source;
+        runtime.set_session(source);
         self.replace_chat_conversation(target.card, canonical.clone());
         self.adopt_shared_draft_session(target.card, &canonical)
     }

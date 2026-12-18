@@ -1,5 +1,8 @@
 use super::*;
 
+static GLOBAL_CHAT_LABEL_REVISION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 mod lifecycle;
 mod snapshot_install;
 
@@ -1643,6 +1646,7 @@ impl Runtime {
                 PermissionPreview::Known(mode) => mode,
                 PermissionPreview::ReadConfig => None,
             };
+        Self::bump_global_label_revision();
         let mut runtime = Self {
             preparation: preparation::State::default(),
             draft_permission: DraftPermissionPreview::default(),
@@ -2587,9 +2591,25 @@ impl Runtime {
         matches!(self.connection, Connection::Draft)
     }
 
+    pub(in crate::app) fn bump_global_label_revision() {
+        GLOBAL_CHAT_LABEL_REVISION.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(in crate::app) fn global_label_revision() -> u64 {
+        GLOBAL_CHAT_LABEL_REVISION.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::app) fn set_session(&mut self, session: chat::Session) {
+        if self.session.id != session.id {
+            Self::bump_global_label_revision();
+        }
+        self.session = session;
+    }
+
     /// Has the chat's pull request links labeled again after this update.
     pub(in crate::app) fn relabel_pull_requests(&mut self) {
         self.pull_request_labels_built_from = None;
+        Self::bump_global_label_revision();
     }
 
     /// Whether the daemon's refusal of a new chat is still what this pane
