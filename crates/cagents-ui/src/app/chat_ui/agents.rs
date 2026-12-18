@@ -79,17 +79,21 @@ fn rank(child: &chat::Subagent) -> u8 {
 const FINISHED: u8 = 3;
 const EARLIER: u8 = 4;
 
+fn child_usage_limit(child: &chat::Subagent, provider: Provider) -> bool {
+    matches!(
+        child.status,
+        chat::ToolStatus::Failed | chat::ToolStatus::Running
+    ) && chat::failure::Failure::parse(provider, &child.detail)
+        .is_some_and(|failure| failure.kind == chat::failure::FailureKind::AccountLimit)
+}
+
 fn child_icon(child: &chat::Subagent, provider: Provider) -> Icon {
     if child.unloaded().is_some() {
         return Icon::History;
     }
     // Stopped by a usage limit, whether it failed on it or waits it out: the
     // limit's own mark, as its conversation's tab and its transcript say.
-    if (child.status == chat::ToolStatus::Failed
-        || (child.status == chat::ToolStatus::Running && child.waiting))
-        && chat::failure::Failure::parse(provider, &child.detail)
-            .is_some_and(|failure| failure.kind == chat::failure::FailureKind::AccountLimit)
-    {
+    if child_usage_limit(child, provider) {
         return Icon::UsageLimit;
     }
     match child.status {
@@ -1247,7 +1251,9 @@ impl Runtime {
     /// limit), or how it ended; and whether that asks something of the
     /// reader, which the bar marks in the warning ink.
     pub(super) fn subagent_state(&self, child: &chat::Subagent) -> (String, bool) {
-        if child.is_running() && child.waiting {
+        if child.is_running()
+            && (child.waiting || child_usage_limit(child, self.session.launch.provider))
+        {
             let detail = child.detail.trim();
             let words = match chat::failure::Failure::parse(self.session.launch.provider, detail) {
                 Some(failure) if !detail.is_empty() => failure.summary,
@@ -1261,6 +1267,9 @@ impl Runtime {
                 chat::failure::summary(self.session.launch.provider, error).into_owned(),
                 false,
             );
+        }
+        if child.is_running() {
+            return (view::items_activity(&child.items).to_owned(), false);
         }
         if child.is_live() {
             return (self.native_child_status(child).to_owned(), false);
@@ -1307,6 +1316,7 @@ impl Runtime {
         let description = self.child_description(child, &label);
         let parent = self.parent_tab_state();
         let fit = BarFit::for_width(width);
+        let child_glyph = child_icon(child, self.session.launch.provider);
         let (state, asks) = self.subagent_state(child);
         // While the subagent waits on the reader, what it waits for takes
         // the room its time would.
@@ -1329,7 +1339,12 @@ impl Runtime {
             .wrapping(iced::widget::text::Wrapping::None)
             .into(),
         );
-        if let Some((glyph, _)) = &parent {
+        // Show at most one spinner on the bar: when both the conversation and
+        // the open subagent are working, keep only the subagent's spinner and
+        // still show non-working attention marks (waiting, error, limit) on Back.
+        if let Some((glyph, _)) = &parent
+            && !(*glyph == Icon::AgentWorking && child_glyph == Icon::AgentWorking)
+        {
             back.push(crate::sidebar::status_glyph(
                 *glyph,
                 design::COMPACT_ICON_SIZE,
@@ -1391,10 +1406,7 @@ impl Runtime {
             None => state.into(),
         };
         let named = widget::row![
-            crate::sidebar::status_glyph(
-                child_icon(child, self.session.launch.provider),
-                design::COMPACT_ICON_SIZE,
-            ),
+            crate::sidebar::status_glyph(child_glyph, design::COMPACT_ICON_SIZE),
             crate::ui_controls::trailing_keeping(
                 crate::ui_controls::FadeText::heading(label.clone()),
                 status,

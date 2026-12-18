@@ -1184,3 +1184,137 @@ fn a_new_listing_of_started_agents_is_read_once() {
         Some((1, true, "1 agent running, 1 needs attention".to_owned()))
     );
 }
+
+/// #8247: Stop on the subagent bar carries an accessible description saying
+/// that the main conversation and its other subagents carry on.
+#[test]
+fn subagent_bar_stop_button_describes_that_conversation_carries_on() {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    let (mut runtime, _handle) = runtime_with(vec![named("scout", "Scout", Running, false)]);
+    Arc::make_mut(&mut runtime.snapshot)
+        .capabilities
+        .stop_subagent = true;
+    runtime.selected_subagent = Some("scout".into());
+    let renderer = crate::app::tests::headless_renderer();
+    let mut element = runtime
+        .subagent_bar_at(700.0, true)
+        .expect("subagent bar renders for selected subagent");
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(
+            iced::Size::ZERO,
+            iced::Size::new(700.0, design::DENSE_ROW_HEIGHT),
+        ),
+    );
+    let accessible =
+        element
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
+    let stop = a11y_nodes(&accessible)
+        .find(|node| {
+            node.node().role() == iced_accessibility::accesskit::Role::Button
+                && node.node().label() == Some("Stop Scout")
+        })
+        .expect("Stop Scout button is exposed in accessibility tree");
+    assert_eq!(
+        stop.node().description(),
+        Some("The conversation and its other subagents carry on")
+    );
+}
+
+/// #8247: a running subagent blocked by a usage limit is treated as waiting
+/// (warning colour, usage-limit icon instead of a spinner), and a running
+/// subagent's bar state matches the transcript's own activity words.
+#[test]
+fn subagent_bar_limit_is_waiting_and_activity_matches_transcript() {
+    let mut limited = named("limited", "Scout", Running, false);
+    limited.detail = "You've hit your limit · resets 3pm (UTC)".into();
+    let mut responding = named("responding", "Responder", Running, false);
+    responding.items.push(Arc::new(chat::Item {
+        id: "reply".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Text {
+            text: "Writing the summary".into(),
+            thinking: false,
+            phase: chat::Phase::default(),
+        },
+        started_at: None,
+        at: None,
+    }));
+    let (runtime, _handle) = runtime_with(vec![limited, responding]);
+    let limited = &runtime.snapshot.subagents[0];
+    assert_eq!(
+        child_icon(limited, runtime.session.launch.provider),
+        Icon::UsageLimit
+    );
+    let (state, asks) = runtime.subagent_state(limited);
+    assert!(asks, "usage limit must be treated as waiting: {state}");
+    assert!(
+        state.to_ascii_lowercase().contains("limit"),
+        "expected usage-limit summary, got: {state}"
+    );
+
+    let responding = &runtime.snapshot.subagents[1];
+    assert_eq!(
+        runtime.subagent_state(responding),
+        ("Responding".to_owned(), false)
+    );
+}
+
+/// #8247: a main-conversation approval card shown above the subagent bar
+/// labels itself as belonging to the main conversation, while the normal
+/// transcript surface does not repeat that label.
+#[test]
+fn approval_card_above_subagent_bar_labels_main_conversation_ownership() {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    let (runtime, _handle) = runtime_with(vec![named("scout", "Scout", Running, false)]);
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "req-1".into(),
+        title: "Allow running git status?".into(),
+        description: "git status".into(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+    };
+    let answers = view::Answers::default();
+    let texts_for = |surface: view::RequestSurface| -> Vec<String> {
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = view::request_view(
+            runtime.target,
+            &request,
+            &answers,
+            None,
+            true,
+            surface,
+            None,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 400.0)),
+        );
+        let accessible = element.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            iced::mouse::Cursor::Unavailable,
+        );
+        a11y_nodes(&accessible)
+            .filter_map(|node| node.node().label().map(str::to_owned))
+            .collect()
+    };
+    let over_subagent = texts_for(view::RequestSurface::TranscriptOverSubagent);
+    assert!(
+        over_subagent.iter().any(|text| text == "Main conversation"),
+        "expected ownership label above subagent bar: {over_subagent:?}"
+    );
+    let main_transcript = texts_for(view::RequestSurface::Transcript);
+    assert!(
+        !main_transcript
+            .iter()
+            .any(|text| text == "Main conversation"),
+        "normal transcript card should not repeat main-conversation label: {main_transcript:?}"
+    );
+}

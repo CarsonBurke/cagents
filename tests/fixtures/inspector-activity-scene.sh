@@ -129,7 +129,7 @@ if ! "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
 fi
 shot activity-chat
 
-press 'Profile the render loop'
+press 'Profile the render loop · '
 wait_for 'frame_times' 10
 shot activity-subagent
 "$ne" nested niri msg action set-column-width "$narrow_width" >/dev/null 2>&1 ||
@@ -141,14 +141,9 @@ shot activity-narrow
 sleep 2
 
 # Back in the conversation, the inspector, still open, lists what is
-# scheduled. Before the inspector listed subagents, the way back was the strip's Main
-# tab.
-if [ "${SIDE:-}" = before ]; then
-    press 'Main conversation'
-else
-    "$ne" drive key Escape >/dev/null 2>&1
-    sleep 1
-fi
+# scheduled.
+"$ne" drive key Escape >/dev/null 2>&1
+sleep 1
 if ! "$ne" drive observe 2>/dev/null | grep -q 'Source control'; then
     "$ne" drive key alt+i >/dev/null 2>&1
     sleep 2

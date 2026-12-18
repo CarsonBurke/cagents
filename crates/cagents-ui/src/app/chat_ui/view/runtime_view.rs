@@ -467,8 +467,18 @@ impl Runtime {
                 if agent.waiting {
                     (Icon::AgentWaiting, "Waiting".to_owned())
                 } else if let Some(error) = self.child_error(agent) {
+                    let glyph =
+                        if chat::failure::Failure::parse(self.session.launch.provider, error)
+                            .is_some_and(|failure| {
+                                failure.kind == chat::failure::FailureKind::AccountLimit
+                            })
+                        {
+                            Icon::UsageLimit
+                        } else {
+                            Icon::AgentWorking
+                        };
                     (
-                        Icon::AgentWorking,
+                        glyph,
                         chat::failure::summary(self.session.launch.provider, error).into_owned(),
                     )
                 } else {
@@ -2743,6 +2753,11 @@ impl Runtime {
                                     let document = Some(
                                         self.session.launch.recipe.working_directory.join(".chat"),
                                     );
+                                    let surface = if self.selected_child().is_some() {
+                                        RequestSurface::TranscriptOverSubagent
+                                    } else {
+                                        RequestSurface::Transcript
+                                    };
                                     request_view(
                                         self.target,
                                         request,
@@ -2755,7 +2770,7 @@ impl Runtime {
                                             enter_sends,
                                         }),
                                         available,
-                                        RequestSurface::Transcript,
+                                        surface,
                                         prompt_answering
                                             .as_ref()
                                             .map(|review| review.note(&request.id)),
@@ -2793,10 +2808,19 @@ impl Runtime {
         // its provider's: between the conversation and the composer, and
         // past the same height they scroll.
         if !app_requests.is_empty() {
+            let mut request_rows: Vec<Element<'_, Message>> = Vec::new();
+            if self.selected_child().is_some() {
+                request_rows.push(
+                    design::caption("Main conversation")
+                        .class(cosmic::theme::Text::Custom(design::muted_text))
+                        .into(),
+                );
+            }
+            request_rows.extend(app_requests);
             content.push(
                 widget::container(crate::interaction::overflow_fade_y(
                     widget::scrollable(
-                        widget::column::with_children(app_requests)
+                        widget::column::with_children(request_rows)
                             .spacing(step::GAP_M)
                             .padding(design::with_vertical_rail(iced::Padding::ZERO)),
                     )
