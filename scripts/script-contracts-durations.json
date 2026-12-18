@@ -93,5 +93,13 @@
   "update rehearsal retry": 1,
   "update rehearsal startup bind fixture": 2,
   "update rehearsal Codex peer": 1,
-  "account usage history fixture": 1
+  "account usage history fixture": 1,
+  "synthetic Claude task receipts": 6,
+  "Codex tool rows fixture": 1,
+  "terminal escape fixture": 1,
+  "checkout cache git environment": 1,
+  "publish release git environment": 1,
+  "Linux installer desktop entries": 5,
+  "ceditor artifact scripts": 6,
+  "redraw latency runner": 4
 }

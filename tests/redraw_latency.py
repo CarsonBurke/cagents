@@ -141,7 +141,8 @@ with Path(os.environ['MOCK_CALLS']).open('a') as output:
         for name, selection in (
                 ("cagents", ["--no-default-features", "-p", "cagents-cli", "--features", "development"]),
                 ("cagentsd", ["--no-default-features", "-p", "cagents-host", "--features", "development"]),
-                ("cagents-ui", ["-p", "cagents-ui", "--features", "development,latency-harness"])):
+                ("cagents-ui", ["--no-default-features", "-p", "cagents-ui",
+                                "--features", "development,latency-harness"])):
             expected.append(["build", "--locked", "--release", *selection, "--bin", name,
                              "--message-format=json-render-diagnostics"])
         self.assertEqual(self.builds(), expected)
