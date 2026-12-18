@@ -161,36 +161,10 @@ impl Editor {
         let Some((card, generation, original)) = dialog.review_owner.as_ref() else {
             return dialog.target.pull_request.is_none();
         };
-        let Some(tab) = self.tab(*card) else {
-            return false;
-        };
-        let Some(current) = tab.review.target() else {
-            return false;
-        };
-        *generation == tab.review.selection_generation()
-            && original.repository.same_repository(&current.repository)
-            && original.worktree == current.worktree
-            && current.worktree == dialog.target.repository
-            && original.pull_request.id == current.pull_request.id
-            && original.pull_request.number == current.pull_request.number
-            && current.pull_request.number == dialog.target.number
-            && original.pull_request.head_ref_name == current.pull_request.head_ref_name
-            && current.pull_request.head_ref_name == dialog.target.head_ref_name
-            && original.pull_request.head_ref_oid == current.pull_request.head_ref_oid
-            && current.pull_request.head_ref_oid == dialog.target.head.as_str()
-            && tab
-                .review
-                .range()
-                .is_some_and(|range| range.head == dialog.target.head)
-            && original
-                .pull_request
-                .head_repository_key()
-                .zip(current.pull_request.head_repository_key())
-                .is_some_and(|(original, current)| original.same_repository(&current))
-            && dialog.target.pull_request.as_ref().is_some_and(|key| {
-                key.repository.same_repository(&current.repository)
-                    && key.number == current.pull_request.number
-            })
+        self.tab(*card).is_some_and(|tab| {
+            tab.review
+                .checkout_origin_is_current(*generation, original, &dialog.target)
+        })
     }
 
     fn checkout_plan_is_current(
@@ -201,21 +175,14 @@ impl Editor {
             return false;
         }
         let dialog = self.checkout_dialog.as_ref().unwrap();
-        prepared.repository == dialog.target.repository
-            && prepared.reconciliation.as_ref().is_none_or(|plan| {
-                let request = plan.request();
-                request.expected_head == dialog.target.head
-                    && request.repository == dialog.target.repository
-                    && request.head_branch.as_str() == dialog.target.head_ref_name
-                    && dialog
-                        .review_owner
-                        .as_ref()
-                        .is_some_and(|(_, _, original)| {
-                            original
-                                .pull_request
-                                .belongs_to_head(&request.head_repository)
-                        })
-            })
+        let Some((card, _, _)) = dialog.review_owner.as_ref() else {
+            return prepared.repository == dialog.target.repository
+                && prepared.reconciliation.is_none();
+        };
+        self.tab(*card).is_some_and(|tab| {
+            tab.review
+                .prepared_checkout_is_current(&dialog.target, prepared)
+        })
     }
 
     pub(super) fn invalidate_stale_checkout(&mut self) {
