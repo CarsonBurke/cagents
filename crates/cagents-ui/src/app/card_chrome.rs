@@ -866,6 +866,9 @@ impl Cagents {
         if card.kind == CardKind::Work && self.work_ui.shows_candidates() {
             return "Candidates";
         }
+        if card.kind == CardKind::Work && self.work_ui.shows_agents() {
+            return "Agents";
+        }
         // So is the Automations pane while it shows Commands.
         if card.kind == CardKind::Automations && self.commands.shown() {
             return "Commands";

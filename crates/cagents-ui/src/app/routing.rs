@@ -342,6 +342,12 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                         | crate::candidates_ui::Action::RefreshPage
                 )
         }
+        Message::AgentsUi(action) => !matches!(
+            action,
+            crate::agents_ui::Action::Loaded { .. }
+                | crate::agents_ui::Action::Refresh
+                | crate::agents_ui::Action::Tick(_)
+        ),
         Message::UpdateUi(update_ui::Action::Apply) => true,
         Message::PullRequestUi(action) => !action.allowed_while_modal(),
         Message::PullRequestReview { action, .. } => !action.allowed_while_modal(),

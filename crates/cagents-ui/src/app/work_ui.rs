@@ -46,6 +46,9 @@ impl Cagents {
         if reopened || !self.work_ui.shows_worktrees() {
             self.worktrees_ui.fold_filter();
         }
+        if reopened || !self.work_ui.shows_agents() {
+            self.agents_ui.fold_filter();
+        }
     }
 
     pub(super) fn update_work_ui(&mut self, action: Action) -> Task<Message> {
@@ -59,16 +62,21 @@ impl Cagents {
         self.fold_worktrees_filter(false);
         // The candidates are read as they or the checkouts, which link to
         // them, come on screen; the poll keeps them fresh after.
-        let candidates = if shown != self.work_ui.layout() && self.work_ui.shows_other() {
+        let layout_changed = shown != self.work_ui.layout();
+        let follow_up = if layout_changed && self.work_ui.shows_agents() {
+            self.agents_shown()
+        } else if layout_changed
+            && (self.work_ui.shows_worktrees() || self.work_ui.shows_candidates())
+        {
             self.candidates_shown()
         } else {
             Task::none()
         };
         let Some(effect) = effect else {
-            return candidates;
+            return follow_up;
         };
         let effect = self.work_effect(effect);
-        Task::batch([candidates, effect])
+        Task::batch([follow_up, effect])
     }
 
     fn work_effect(&mut self, effect: Effect) -> Task<Message> {

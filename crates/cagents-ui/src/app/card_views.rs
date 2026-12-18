@@ -630,6 +630,10 @@ impl Cagents {
                 .candidates_ui
                 .view(self.modal_is_open(), &self.settings.keyboard_shortcuts)
                 .map(Message::CandidatesUi),
+            Some(CardRuntime::Work) if self.work_ui.shows_agents() => self
+                .agents_ui
+                .view(self.modal_is_open(), &self.settings.keyboard_shortcuts)
+                .map(Message::AgentsUi),
             Some(CardRuntime::Work) => self
                 .work_ui
                 .view(&self.settings.keyboard_shortcuts)
