@@ -537,106 +537,57 @@ impl Cagents {
         // land on, and diagnostics arrive on every recheck, so this is a map
         // rather than a scan of the open cards.
         let &card = self.lsp_documents.get(&doc)?;
-        self.reconcile_completion_intent(card);
         let state = self.lsp_contexts.get_mut(&card)?;
-        let update = state.context.attachment.apply_event(&self.lsp, event, || {
-            match self.cards.get(&card) {
-                Some(CardRuntime::Repository(runtime)) => runtime.cursor_position(),
-                _ => None,
-            }
-        });
-        let event = match update? {
-            DocumentUpdate::Diagnostics => {
-                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                    runtime.set_editor_diagnostics(
-                        state.context.attachment.results.diagnostics.clone(),
-                    );
-                }
-                return None;
-            }
-            DocumentUpdate::Completions(items) => {
-                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                    state
-                        .context
-                        .attachment
-                        .apply_completions_for_runtime(card, items, true, runtime);
-                }
-                return None;
-            }
-            DocumentUpdate::Other(event) => event,
+        let runtime = match self.cards.get_mut(&card) {
+            Some(CardRuntime::Repository(runtime)) => Some(runtime.as_mut()),
+            _ => None,
         };
-        match event {
-            LspEvent::RootDiscovered { .. }
-            | LspEvent::Diagnostics { .. }
-            | LspEvent::Completion { .. } => unreachable!("handled by editor assistance"),
-            LspEvent::Resources { .. } => {}
-            LspEvent::Hover {
-                request, markdown, ..
-            } => {
-                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                    state.context.attachment.apply_hover_for_runtime(
-                        request,
-                        markdown.as_deref(),
-                        false,
-                        runtime,
-                    );
-                }
+        let outcome = state.context.attachment.apply_runtime_event(
+            card,
+            &mut self.lsp,
+            event,
+            RuntimeEventPolicy {
+                inline_completion_popup: true,
+                hover_requires_caret_match: false,
+            },
+            runtime,
+        );
+        match outcome {
+            RuntimeEventOutcome::DiagnosticsUpdated { .. }
+            | RuntimeEventOutcome::CompletionsApplied
+            | RuntimeEventOutcome::HoverApplied
+            | RuntimeEventOutcome::Ignored => None,
+            RuntimeEventOutcome::Locations {
+                definition_jump, ..
+            } => definition_jump.map(|items| (card, items)),
+            RuntimeEventOutcome::Status(status) => {
+                state.context.set_status(status);
+                None
             }
-            LspEvent::Locations {
-                kind,
-                items,
-                request,
-                ..
-            } => {
-                let navigation = (kind == crate::lsp::LocationKind::Definition
-                    && state.context.attachment.accept_navigation(request))
-                .then(|| (card, items.clone()));
-                state.context.attachment.results.locations = Some((kind, items));
-                return navigation;
-            }
-            LspEvent::Status { status, .. } => state.context.set_status(status),
-            LspEvent::Progress { progress, .. } => {
+            RuntimeEventOutcome::Progress(label) => {
                 // Progress is transient by definition, so it is shown in the
                 // notice slot the surface already has and cleared on `done`
                 // rather than accumulating a log nobody dismisses.
-                state.progress = (!progress.done).then(|| {
-                    let detail = progress
-                        .title
-                        .or(progress.message)
-                        .unwrap_or_else(|| progress.token.clone());
-                    match progress.percentage {
-                        Some(percent) => format!("{detail} ({percent}%)"),
-                        None => detail,
-                    }
-                });
+                state.progress = label;
                 state.refresh_notice();
+                None
             }
-            LspEvent::RequestFailed { error, .. } => {
-                // A superseded request is the ordinary result of typing while
-                // one is in flight, and reporting it would put a warning on
-                // screen for every keystroke.
-                if !matches!(error, LspError::Cancelled) {
-                    state.failure = Some(error.to_string());
-                    state.refresh_notice();
-                }
+            RuntimeEventOutcome::RequestFailed(error) => {
+                state.failure = Some(error.to_string());
+                state.refresh_notice();
+                None
             }
-            LspEvent::DocumentDesynced { error, .. } => {
+            RuntimeEventOutcome::Desynced(error) => {
                 // The buffer is intact and the manager has already resent it;
                 // what is gone is every answer and diagnostic computed against
                 // the text the two sides disagreed about.
-                if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) {
-                    state.context.attachment.apply_desync_for_runtime(runtime);
-                } else {
-                    state.context.attachment.invalidate_answers();
-                    state.context.attachment.clear_diagnostics();
-                }
                 state.failure = Some(format!(
                     "resynchronised with the language server after {error}"
                 ));
                 state.refresh_notice();
+                None
             }
         }
-        None
     }
 
     /// The LSP results to render beside `card`, if it is showing any.

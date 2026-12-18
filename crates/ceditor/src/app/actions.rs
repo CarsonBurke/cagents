@@ -1342,59 +1342,36 @@ impl Editor {
         else {
             return;
         };
-        self.reconcile_completion_intent(id);
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
             return;
         };
-        let update = tab
-            .attachment
-            .apply_event(&self.lsp, event, || tab.runtime.cursor_position());
-        match update {
-            Some(DocumentUpdate::Diagnostics) => {
-                tab.problems_shown |= !tab.attachment.results.diagnostics.is_empty();
-                tab.refresh_editor_diagnostics();
-            }
-            Some(DocumentUpdate::Completions(items)) => {
-                tab.attachment.apply_completions_for_runtime(
-                    tab.id,
-                    items,
-                    false,
-                    &mut tab.runtime,
-                );
-            }
-            Some(DocumentUpdate::Other(event)) => match event {
-                // Rendered beside the caret it describes, as Markdown, until
-                // Escape, a caret move or its close button dismisses it.
-                LspEvent::Hover {
-                    request, markdown, ..
-                } => {
-                    // Only while the caret it describes is still on screen
-                    // and still there: a late answer must not open over a
-                    // moved caret, or on the next return from Preview.
-                    tab.attachment.apply_hover_for_runtime(
-                        request,
-                        markdown.as_deref(),
-                        true,
-                        &mut tab.runtime,
-                    );
-                }
-                LspEvent::Status { status, .. } => {
-                    if let Some(error) = language_server_failure(status) {
-                        tab.lsp_error = Some(error);
-                    }
-                }
-                LspEvent::RequestFailed { error, .. }
-                    if !matches!(error, cagents_ui_kit::lsp::LspError::Cancelled) =>
-                {
-                    tab.lsp_error = Some(error.to_string())
-                }
-                LspEvent::DocumentDesynced { error, .. } => {
-                    tab.attachment.apply_desync_for_runtime(&mut tab.runtime);
-                    tab.lsp_error = Some(error.to_string());
-                }
-                _ => {}
+        let outcome = tab.attachment.apply_runtime_event(
+            tab.id,
+            &mut self.lsp,
+            event,
+            RuntimeEventPolicy {
+                inline_completion_popup: false,
+                hover_requires_caret_match: true,
             },
-            None => {}
+            Some(&mut tab.runtime),
+        );
+        match outcome {
+            RuntimeEventOutcome::DiagnosticsUpdated { has_diagnostics } => {
+                tab.problems_shown |= has_diagnostics;
+            }
+            RuntimeEventOutcome::Status(status) => {
+                if let Some(error) = language_server_failure(status) {
+                    tab.lsp_error = Some(error);
+                }
+            }
+            RuntimeEventOutcome::RequestFailed(error) | RuntimeEventOutcome::Desynced(error) => {
+                tab.lsp_error = Some(error.to_string());
+            }
+            RuntimeEventOutcome::CompletionsApplied
+            | RuntimeEventOutcome::HoverApplied
+            | RuntimeEventOutcome::Locations { .. }
+            | RuntimeEventOutcome::Progress(_)
+            | RuntimeEventOutcome::Ignored => {}
         }
     }
 

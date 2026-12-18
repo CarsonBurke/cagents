@@ -272,3 +272,156 @@ fn runtime_hover_desync_and_completion_share_one_guarded_contract() {
     );
     assert!(state.results.completions.is_empty());
 }
+
+#[test]
+fn apply_runtime_event_unifies_progress_failures_locations_and_desync() {
+    use crate::lsp::{LspError, LspProgress};
+    use std::path::PathBuf;
+
+    let card = CardId::new();
+    let doc = LspDocumentId(7);
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "lib.rs", "fn main() {}\n");
+    runtime.set_lsp_document(Some(doc));
+    let mut manager = LspManager::new(Default::default());
+    let mut state = standing_diagnostics();
+    state.document = Some(doc);
+    let policy = RuntimeEventPolicy {
+        inline_completion_popup: true,
+        hover_requires_caret_match: false,
+    };
+
+    // Unmatched document is ignored cleanly.
+    assert_eq!(
+        state.apply_runtime_event(
+            card,
+            &mut manager,
+            LspEvent::RequestFailed {
+                doc: LspDocumentId(99),
+                request: LspRequestId(1),
+                error: LspError::NoServer,
+            },
+            policy,
+            Some(&mut runtime),
+        ),
+        RuntimeEventOutcome::Ignored
+    );
+
+    // Cancelled requests are suppressed, while real failures surface.
+    assert_eq!(
+        state.apply_runtime_event(
+            card,
+            &mut manager,
+            LspEvent::RequestFailed {
+                doc,
+                request: LspRequestId(2),
+                error: LspError::Cancelled,
+            },
+            policy,
+            Some(&mut runtime),
+        ),
+        RuntimeEventOutcome::Ignored
+    );
+    assert!(matches!(
+        state.apply_runtime_event(
+            card,
+            &mut manager,
+            LspEvent::RequestFailed {
+                doc,
+                request: LspRequestId(3),
+                error: LspError::NoServer,
+            },
+            policy,
+            Some(&mut runtime),
+        ),
+        RuntimeEventOutcome::RequestFailed(LspError::NoServer)
+    ));
+
+    // Progress formats title + percentage and clears on done.
+    let delivery = crate::lsp::LspDelivery::active_for_test();
+    assert_eq!(
+        state.apply_runtime_event(
+            card,
+            &mut manager,
+            LspEvent::Progress {
+                doc,
+                progress: LspProgress {
+                    token: "tok".into(),
+                    title: Some("Indexing".into()),
+                    message: None,
+                    percentage: Some(42),
+                    done: false,
+                },
+                delivery: delivery.clone(),
+            },
+            policy,
+            Some(&mut runtime),
+        ),
+        RuntimeEventOutcome::Progress(Some("Indexing (42%)".into()))
+    );
+    assert_eq!(
+        state.apply_runtime_event(
+            card,
+            &mut manager,
+            LspEvent::Progress {
+                doc,
+                progress: LspProgress {
+                    token: "tok".into(),
+                    title: Some("Indexing".into()),
+                    message: None,
+                    percentage: Some(100),
+                    done: true,
+                },
+                delivery,
+            },
+            policy,
+            Some(&mut runtime),
+        ),
+        RuntimeEventOutcome::Progress(None)
+    );
+
+    // Definition locations trigger navigation only for the active request.
+    let loc = LspLocation {
+        target: crate::lsp::LspTarget::Workspace {
+            path: PathBuf::from("/tmp/lib.rs"),
+        },
+        range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 2)),
+        coordinates: crate::lsp::LspCoordinates::Utf16,
+    };
+    state.navigation_requested(LspRequestId(4));
+    assert_eq!(
+        state.apply_runtime_event(
+            card,
+            &mut manager,
+            LspEvent::Locations {
+                doc,
+                request: LspRequestId(4),
+                kind: LocationKind::Definition,
+                items: vec![loc.clone()],
+            },
+            policy,
+            Some(&mut runtime),
+        ),
+        RuntimeEventOutcome::Locations {
+            kind: LocationKind::Definition,
+            definition_jump: Some(vec![loc]),
+        }
+    );
+
+    // Desync clears diagnostics and standing answers atomically.
+    assert!(matches!(
+        state.apply_runtime_event(
+            card,
+            &mut manager,
+            LspEvent::DocumentDesynced {
+                doc,
+                version: 1,
+                error: LspError::InconsistentEdits,
+            },
+            policy,
+            Some(&mut runtime),
+        ),
+        RuntimeEventOutcome::Desynced(LspError::InconsistentEdits)
+    ));
+    assert!(state.results.diagnostics.is_empty());
+    assert!(state.results.locations.is_none());
+}
