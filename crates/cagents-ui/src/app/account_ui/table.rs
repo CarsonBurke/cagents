@@ -1957,10 +1957,11 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
         detail.push('…');
     }
     let refreshing = account.schedule().in_flight(now) || account.queued.is_some();
-    let figures = figures(account).is_some();
+    let snapshot = figures(account);
+    let has_figures = snapshot.is_some();
     // Where the figures' place already says "Couldn't check usage", the
     // line beneath gives only the reason.
-    let mut parts = vec![if figures || refreshing {
+    let mut parts = vec![if has_figures || refreshing {
         format!("Check failed: {detail}")
     } else {
         let mut first = detail.chars();
@@ -1969,8 +1970,19 @@ fn failure_caption(account: &AccountState, now: Millis) -> Option<String> {
             .map(|c| c.to_uppercase().chain(first).collect())
             .unwrap_or_default()
     }];
-    if figures {
-        parts.push("showing the last figures".to_owned());
+    if let Some(snapshot) = snapshot {
+        parts.push(
+            match crate::ui_controls::recorded_ms(snapshot.observed_at) {
+                Some(observed) => {
+                    let ago = crate::ui_controls::Calendar::at_unix_ms(now)
+                        .recent(observed)
+                        .in_sentence();
+                    let when = ago.strip_prefix("on ").unwrap_or(&ago);
+                    format!("showing figures from {when}")
+                }
+                None => "showing the last figures".to_owned(),
+            },
+        );
     }
     if refreshing {
         parts.push("checking again…".to_owned());
@@ -3382,6 +3394,7 @@ pub(in crate::app) mod tests {
                 ticket.answered(outcome, false),
             ))));
         };
+        app.account_ui.now_ms = snapshot.observed_at;
         probe(
             &mut app,
             &id,
@@ -3417,6 +3430,7 @@ pub(in crate::app) mod tests {
         }));
         let failure = "Codex did not answer within 30 seconds";
         probe(&mut app, &id, Outcome::Failed(failure.into()));
+        app.account_ui.now_ms = snapshot.observed_at + 2 * 60 * 60 * 1_000;
         assert_eq!(
             app.account_ui
                 .account(&id)
@@ -3426,8 +3440,7 @@ pub(in crate::app) mod tests {
                 .as_ref(),
             Some(&snapshot)
         );
-        let caption =
-            "Check failed: Codex did not answer within 30 seconds · showing the last figures";
+        let caption = "Check failed: Codex did not answer within 30 seconds · showing figures from 2 hours ago";
         let mut wide_caption_height = None;
         for (index, width) in widths.into_iter().enumerate() {
             let (texts, size, controls) = measure(&app, &id, width);
@@ -3470,6 +3483,7 @@ pub(in crate::app) mod tests {
                 );
             }
         }
+        app.account_ui.now_ms = snapshot.observed_at;
         probe(
             &mut app,
             &id,
@@ -3519,7 +3533,7 @@ pub(in crate::app) mod tests {
         assert_eq!(state.usage().snapshot.as_ref(), Some(&snapshot));
         // The caption's tooltip carries the whole failure.
         let expected = format!(
-            "Check failed: {}… · showing the last figures",
+            "Check failed: {}… · showing figures from just now",
             "界🙂é ".repeat(30).trim_end(),
         );
         let (texts, size, controls) = measure(&app, &id, 360.0);
@@ -3542,7 +3556,7 @@ pub(in crate::app) mod tests {
         );
         let (texts, _, _) = measure(&app, &id, 520.0);
         assert!(texts.iter().any(|(text, _)| text
-            == "Check failed: Codex could not read usage just now · showing the last figures"));
+            == "Check failed: Codex could not read usage just now · showing figures from just now"));
         // A first failed check explains the failure without claiming cached figures.
         let unchecked = app.account_ui.add_managed_fixture(Provider::Codex, 1168);
         probe(&mut app, &unchecked, Outcome::Failed(failure.into()));
@@ -3552,7 +3566,11 @@ pub(in crate::app) mod tests {
                 .iter()
                 .any(|(text, _)| text == "Codex did not answer within 30 seconds")
         );
-        assert!(!texts.iter().any(|(text, _)| text.contains("last figures")));
+        assert!(
+            !texts
+                .iter()
+                .any(|(text, _)| text.contains("showing figures") || text.contains("last figures"))
+        );
     }
 
     fn rendered_texts(mut element: Element<'_, Message>, width: f32) -> Vec<String> {
@@ -4299,12 +4317,38 @@ pub(in crate::app) mod tests {
         ));
 
         // Figures are figures, even beside a failed check: the caption
-        // beneath says they are the last ones.
+        // beneath says how old the kept figures are.
         let resets_at = unix_seconds(now) + 3_600;
         let mut account = account_with(Provider::Codex, 1, Some((0.4, resets_at)));
         assert!(problem_of(&account).is_none());
         account.usage_for_test().failure = Some("Codex did not answer".into());
         assert!(problem_of(&account).is_none());
+        let observed = account
+            .usage_for_test()
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .observed_at;
+        assert_eq!(
+            failure_caption(&account, observed).unwrap(),
+            "Check failed: Codex did not answer · showing figures from just now"
+        );
+        assert_eq!(
+            failure_caption(&account, observed + 2 * 60 * 60 * 1_000).unwrap(),
+            "Check failed: Codex did not answer · showing figures from 2 hours ago"
+        );
+        let older = failure_caption(&account, observed + 10 * 24 * 60 * 60 * 1_000).unwrap();
+        assert!(
+            older.starts_with("Check failed: Codex did not answer · showing figures from ")
+                && !older.contains("from on "),
+            "{older}"
+        );
+        account
+            .usage_for_test()
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .observed_at = 0;
         assert_eq!(
             failure_caption(&account, now).unwrap(),
             "Check failed: Codex did not answer · showing the last figures"
