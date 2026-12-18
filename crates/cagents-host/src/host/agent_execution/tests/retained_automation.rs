@@ -241,10 +241,11 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
 
     let idle = handle.snapshot(None).unwrap();
     assert!(idle.ready && !idle.busy && !idle.waiting && idle.requests.is_empty());
-    assert!(
-        !handle
+    assert_eq!(
+        handle
             .try_close_if_idle(idle.generation.wrapping_add(1))
             .unwrap(),
+        crate::chat::runtime::IdleCloseOutcome::Changed,
         "a typed stale-generation response must retain this exact idle owner",
     );
     assert!(!handle.is_completed());
@@ -763,7 +764,8 @@ fn a_stopped_agent_reopens_only_in_the_directory_it_was_accepted_in() {
                     && !idle.busy
                     && !idle.waiting
                     && idle.requests.is_empty()
-                    && handle.try_close_if_idle(idle.generation).unwrap_or(false)
+                    && handle.try_close_if_idle(idle.generation).ok()
+                        == Some(crate::chat::runtime::IdleCloseOutcome::Granted)
             })
         },
         "the idle provider did not stop",

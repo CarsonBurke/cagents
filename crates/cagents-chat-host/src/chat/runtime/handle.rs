@@ -2,8 +2,8 @@
 use super::retained_actor::journal::OutboxEntry;
 use super::retained_actor::transport::{ActorIdentity, RemoteActor, WeakRemote};
 use super::{
-    CourierEntry, LocalHandle, Rejection, Store, TitleUnavailable, Update, UpdateReadiness,
-    UpgradeRestoreQueueBudget,
+    CourierEntry, IdleCloseOutcome, LocalHandle, Rejection, Store, TitleUnavailable, Update,
+    UpdateReadiness, UpgradeRestoreQueueBudget,
 };
 use crate::chat::{
     self, Command, Snapshot,
@@ -609,14 +609,15 @@ impl Handle {
             Owner::Remote(remote) => remote.close_if_idle_for_resume(generation, detached),
         }
     }
-    /// As [`Self::close_if_idle_for_resume`], with false proving the actor
-    /// was idle at a newer generation and nothing closed. The caller may take
-    /// a new snapshot and retry.
+    /// As [`Self::close_if_idle_for_resume`], returning [`IdleCloseOutcome`]
+    /// so generation drift and transient unreadiness are distinguishable from
+    /// busy refusals and close nothing. The caller may take a new snapshot and
+    /// retry.
     pub fn try_close_if_idle_for_resume(
         &self,
         generation: u64,
         detached: crate::daemon::owned_children::DetachedWork,
-    ) -> Result<bool, String> {
+    ) -> Result<IdleCloseOutcome, String> {
         match &self.0 {
             Owner::Local(local) => local.try_close_if_idle_for_resume(generation, detached),
             Owner::Remote(remote) => remote.try_close_if_idle_for_resume(generation, detached),
@@ -780,7 +781,7 @@ impl Handle {
             Owner::Remote(remote) => remote.state().generation,
         }
     }
-    pub fn try_close_if_idle(&self, generation: u64) -> Result<bool, String> {
+    pub fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
         match &self.0 {
             Owner::Local(local) => local.try_close_if_idle(generation),
             Owner::Remote(remote) => remote.try_close_if_idle(generation),

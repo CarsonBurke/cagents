@@ -2624,7 +2624,7 @@ fn retirement_is_visible_when_close_publication_is_missing() {
     let actor = &fixture.server.actor;
     let generation = actor.snapshot(None).unwrap().generation;
     let expires_at = crate::process::clock::since_boot().unwrap() + TIMEOUT;
-    assert!(
+    assert_eq!(
         actor
             .claim_idle_close(
                 generation,
@@ -2633,7 +2633,8 @@ fn retirement_is_visible_when_close_publication_is_missing() {
                     expires_at,
                 },
             )
-            .unwrap()
+            .unwrap(),
+        IdleCloseOutcome::Granted
     );
     actor.close().unwrap();
     assert!(fixture.server.closed_snapshot.is_none());

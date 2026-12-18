@@ -1105,23 +1105,29 @@ impl RemoteActor {
         }
     }
 
-    /// As [`Self::close_if_idle_for_resume`], with false proving the helper's
-    /// actor was idle at a newer generation and nothing closed. Helpers report
-    /// that refusal as [`IDLE_CLOSE_CHANGED`], whatever their version.
+    /// As [`Self::close_if_idle_for_resume`], returning [`IdleCloseOutcome`]
+    /// so generation drift ([`IDLE_CLOSE_CHANGED`]) and transient unreadiness
+    /// ([`IDLE_CLOSE_UNREADY`]) remain distinguishable across helper versions.
     pub fn try_close_if_idle_for_resume(
         &self,
         generation: u64,
         detached: DetachedWork,
-    ) -> Result<bool, String> {
+    ) -> Result<IdleCloseOutcome, String> {
         match self.close_if_idle_for_resume(generation, detached) {
-            Ok(()) => Ok(true),
-            Err(error) if error == IDLE_CLOSE_CHANGED => Ok(false),
+            Ok(()) => Ok(IdleCloseOutcome::Granted),
+            Err(error) if error == IDLE_CLOSE_CHANGED => Ok(IdleCloseOutcome::Changed),
+            Err(error) if error == IDLE_CLOSE_UNREADY => Ok(IdleCloseOutcome::Unready),
             Err(error) => Err(error),
         }
     }
 
-    pub fn try_close_if_idle(&self, generation: u64) -> Result<bool, String> {
-        self.try_close_if_idle_with(json!([generation]))
+    pub fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
+        match self.try_close_if_idle_with(json!([generation])) {
+            Ok(true) => Ok(IdleCloseOutcome::Granted),
+            Ok(false) => Ok(IdleCloseOutcome::Changed),
+            Err(error) if error == IDLE_CLOSE_UNREADY => Ok(IdleCloseOutcome::Unready),
+            Err(error) => Err(error),
+        }
     }
     /// As [`Self::try_close_if_idle`], with `detached` deciding what the
     /// provider leaves running. A helper from before this refuses, closing

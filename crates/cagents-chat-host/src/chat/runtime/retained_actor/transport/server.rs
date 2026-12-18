@@ -1464,15 +1464,24 @@ impl Server {
                 }
             }
             let closed = match mode {
-                IdleClose::Default => self.actor.try_close_if_idle(generation)?,
+                IdleClose::Default => match self.actor.try_close_if_idle(generation)? {
+                    IdleCloseOutcome::Granted => true,
+                    IdleCloseOutcome::Changed => false,
+                    IdleCloseOutcome::Unready => return Err(IDLE_CLOSE_UNREADY.into()),
+                },
                 IdleClose::Capacity(detached) => {
                     self.actor.try_stop_if_idle(generation, detached)?
                 }
-                IdleClose::AccountSwitch(detached) => self
+                IdleClose::AccountSwitch(detached) => match self
                     .actor
-                    .try_close_if_idle_for_resume(generation, detached)?,
+                    .try_close_if_idle_for_resume(generation, detached)?
+                {
+                    IdleCloseOutcome::Granted => true,
+                    IdleCloseOutcome::Changed => false,
+                    IdleCloseOutcome::Unready => return Err(IDLE_CLOSE_UNREADY.into()),
+                },
                 IdleClose::Retirement { .. } => {
-                    if !self.actor.claim_idle_close(generation, mode)? {
+                    if self.actor.claim_idle_close(generation, mode)? != IdleCloseOutcome::Granted {
                         return Ok(ConditionalClosePublication::Changed);
                     }
                     self.changed.fetch_add(1, Ordering::Release);

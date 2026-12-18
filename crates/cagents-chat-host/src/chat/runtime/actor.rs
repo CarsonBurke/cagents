@@ -1560,7 +1560,7 @@ impl Actor {
         // ungranted close rather than an error.
         let decline = |reason: String| {
             if retirement {
-                Ok(false)
+                Ok(IdleCloseOutcome::Changed)
             } else {
                 Err(Rejection::Refused(reason))
             }
@@ -1568,6 +1568,8 @@ impl Actor {
         let readiness = self.update_readiness(&state);
         let result = if closing || self.stop.load(Ordering::Acquire) {
             Err(Rejection::Refused("Chat is closing".into()))
+        } else if readiness == UpdateReadiness::Unready {
+            Ok(IdleCloseOutcome::Unready)
         } else if readiness != UpdateReadiness::Idle {
             decline(idle_close_refusal(readiness, &state))
         } else if retirement
@@ -1606,11 +1608,17 @@ impl Actor {
             && self.native_holder.is_some()
         {
             codex_parked = self.codex_park_proof(&state, request.mode);
-            Ok(codex_parked.is_some())
+            Ok(if codex_parked.is_some() {
+                IdleCloseOutcome::Granted
+            } else {
+                IdleCloseOutcome::Changed
+            })
+        } else if state.generation == request.generation {
+            Ok(IdleCloseOutcome::Granted)
         } else {
-            Ok(state.generation == request.generation)
+            Ok(IdleCloseOutcome::Changed)
         };
-        let granted = matches!(result, Ok(true));
+        let granted = matches!(result, Ok(IdleCloseOutcome::Granted));
         let _guard = request
             .acknowledgement
             .lock()

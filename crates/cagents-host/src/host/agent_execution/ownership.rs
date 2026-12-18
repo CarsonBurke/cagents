@@ -428,8 +428,12 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                     DeliberateClose::record(host, source.id, CloseReason::AutomationRelease)?;
                 let stopped = handle.try_close_if_idle_for_resume(generation, detached);
                 drop(stopping);
-                if !stopped? {
-                    return Ok(Reconciliation::Busy);
+                match stopped? {
+                    crate::chat::runtime::IdleCloseOutcome::Granted => {}
+                    crate::chat::runtime::IdleCloseOutcome::Changed
+                    | crate::chat::runtime::IdleCloseOutcome::Unready => {
+                        return Ok(Reconciliation::Busy);
+                    }
                 }
             }
             super::super::chat::settle_fresh_automation(
@@ -460,8 +464,12 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
         if let Some(generation) = idle_generation {
             // An automation nobody took part in leaves nothing running.
             handle.decide_detached_work(super::detached_work_on_close(host, source.id));
-            if !handle.try_close_if_idle(generation)? {
-                return Ok(Reconciliation::Busy);
+            match handle.try_close_if_idle(generation)? {
+                crate::chat::runtime::IdleCloseOutcome::Granted => {}
+                crate::chat::runtime::IdleCloseOutcome::Changed
+                | crate::chat::runtime::IdleCloseOutcome::Unready => {
+                    return Ok(Reconciliation::Busy);
+                }
             }
         }
         let closed = super::super::chat::process(

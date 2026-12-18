@@ -1185,7 +1185,7 @@ impl LocalHandle {
         &self,
         generation: u64,
         mode: IdleClose,
-    ) -> Result<bool, String> {
+    ) -> Result<IdleCloseOutcome, String> {
         let (reply, response) = crossbeam_channel::bounded(1);
         let acknowledgement = Arc::new(Mutex::new(()));
         let deadline = Instant::now() + OWNERSHIP_ACKNOWLEDGEMENT;
@@ -1211,15 +1211,18 @@ impl LocalHandle {
         }
     }
 
-    /// False proves the actor was idle but its generation changed. No close
-    /// occurred; the caller may take a new snapshot and retry its exact owner.
-    /// Nonidle state and uncertain acknowledgement remain errors.
-    pub(crate) fn try_close_if_idle(&self, generation: u64) -> Result<bool, String> {
-        if !self.claim_idle_close(generation, IdleClose::Default)? {
-            return Ok(false);
+    /// [`IdleCloseOutcome::Changed`] proves the actor was idle but its
+    /// generation changed; [`IdleCloseOutcome::Unready`] proves transient work
+    /// (such as a partial output frame) was still in flight. Neither closes
+    /// anything, so the caller may take a new snapshot and retry its exact
+    /// owner. Busy refusals, permission requests and uncertain acknowledgement
+    /// remain errors.
+    pub(crate) fn try_close_if_idle(&self, generation: u64) -> Result<IdleCloseOutcome, String> {
+        let outcome = self.claim_idle_close(generation, IdleClose::Default)?;
+        if outcome == IdleCloseOutcome::Granted {
+            self.close()?;
         }
-        self.close()?;
-        Ok(true)
+        Ok(outcome)
     }
 
     /// As [`Self::try_close_if_idle`], with `detached` deciding what the
@@ -1232,11 +1235,14 @@ impl LocalHandle {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<bool, String> {
-        if !self.claim_idle_close(generation, IdleClose::Capacity(detached))? {
-            return Ok(false);
+        match self.claim_idle_close(generation, IdleClose::Capacity(detached))? {
+            IdleCloseOutcome::Granted => {
+                self.close()?;
+                Ok(true)
+            }
+            IdleCloseOutcome::Changed => Ok(false),
+            IdleCloseOutcome::Unready => Err(IDLE_CLOSE_UNREADY.into()),
         }
-        self.close()?;
-        Ok(true)
     }
 
     pub(super) fn try_retire_idle_provider(
@@ -1246,13 +1252,14 @@ impl LocalHandle {
     ) -> Result<bool, String> {
         let expires_at = crate::process::clock::since_boot().map_err(|error| error.to_string())?
             + OWNERSHIP_ACKNOWLEDGEMENT;
-        if !self.claim_idle_close(
+        if self.claim_idle_close(
             generation,
             IdleClose::Retirement {
                 detached,
                 expires_at,
             },
-        )? {
+        )? != IdleCloseOutcome::Granted
+        {
             return Ok(false);
         }
         self.close()?;
@@ -1264,25 +1271,26 @@ impl LocalHandle {
         generation: u64,
         detached: DetachedWork,
     ) -> Result<(), String> {
-        if !self.try_close_if_idle_for_resume(generation, detached)? {
-            return Err(IDLE_CLOSE_CHANGED.into());
+        match self.try_close_if_idle_for_resume(generation, detached)? {
+            IdleCloseOutcome::Granted => Ok(()),
+            IdleCloseOutcome::Changed => Err(IDLE_CLOSE_CHANGED.into()),
+            IdleCloseOutcome::Unready => Err(IDLE_CLOSE_UNREADY.into()),
         }
-        Ok(())
     }
 
-    /// As [`Self::close_if_idle_for_resume`], with false proving the actor
-    /// was idle at a newer generation and nothing closed, as
-    /// [`Self::try_close_if_idle`] reports it.
+    /// As [`Self::close_if_idle_for_resume`], returning [`IdleCloseOutcome`]
+    /// so generation drift and transient unreadiness are distinguishable from
+    /// busy refusals and close nothing.
     pub(crate) fn try_close_if_idle_for_resume(
         &self,
         generation: u64,
         detached: DetachedWork,
-    ) -> Result<bool, String> {
-        if !self.claim_idle_close(generation, IdleClose::AccountSwitch(detached))? {
-            return Ok(false);
+    ) -> Result<IdleCloseOutcome, String> {
+        let outcome = self.claim_idle_close(generation, IdleClose::AccountSwitch(detached))?;
+        if outcome == IdleCloseOutcome::Granted {
+            self.close()?;
         }
-        self.close()?;
-        Ok(true)
+        Ok(outcome)
     }
 
     /// Checks readiness on the actor after all previously queued commands.
