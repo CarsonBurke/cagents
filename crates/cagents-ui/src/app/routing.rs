@@ -443,6 +443,8 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::WorktreeBaseChanged(_)
                 | Message::WorktreeDestinationChanged(_)
                 | Message::ToggleWorktreeAdvanced
+                | Message::ToggleWorktreeSetupSkip
+                | Message::TrustWorktreeSetup
                 | Message::SubmitWorktree
                 | Message::PullRequestBaseChanged(_)
                 | Message::PullRequestHeadChanged(_)
