@@ -3608,7 +3608,7 @@ fn a_child_on_a_usage_limit_says_so_without_the_conversation_waiting_on_the_read
     assert!(summary.contains("weekly limit reached"), "{summary}");
     assert_eq!(
         runtime.timeline_activity(false, Some(&child)),
-        Some((Icon::AgentWorking, summary.clone()))
+        Some((Icon::UsageLimit, summary.clone()))
     );
     assert!(
         runtime
