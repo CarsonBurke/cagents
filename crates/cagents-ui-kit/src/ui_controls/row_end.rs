@@ -398,8 +398,9 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         }
         if let Some((region, _)) = &self.reveal {
             // A press over the row that nothing in it takes presses the
-            // row's button, which the region spans.
-            let row = !shell.is_event_captured() && region.hovered();
+            // row's button, which the region spans. A non-button filled_region
+            // keeps its hover fill during a press, so its action cover must too.
+            let row = !shell.is_event_captured() && region.hovered() && region.pressable();
             track_press(tree.state.downcast_mut(), event, row);
         }
     }
@@ -482,7 +483,7 @@ impl<Message> Widget<Message, Theme, Renderer> for RowEndWidget<'_, Message> {
         // A layer of its own draws the fill over the title's text, which a
         // quad in the title's layer would go beneath. Actions shown only for
         // keyboard focus are on the row's resting fill.
-        let pressed = tree.state.downcast_ref::<State>().pressed;
+        let pressed = region.pressable() && tree.state.downcast_ref::<State>().pressed;
         renderer.with_layer(clip, |renderer| {
             let color = fill.color(theme, region.hovered(), pressed);
             let lead_width = LEAD.min(cover.width);
@@ -874,5 +875,87 @@ mod tests {
         );
         assert_eq!(title_plain.width, WIDTH - inset);
         assert_eq!(actions_plain.x + actions_plain.width, WIDTH);
+    }
+
+    /// Pressing a `filled_region` row with hover-revealed actions keeps the
+    /// row background and the action cover in the exact same fill colour
+    /// instead of darkening only the action strip.
+    #[test]
+    fn pressing_a_filled_region_row_keeps_row_and_action_cover_in_one_fill() {
+        use cosmic::iced::advanced::{Renderer as _, clipboard};
+
+        let theme = Theme::dark();
+        let fill = RowFill {
+            ground: |_| Color::BLACK,
+            selected: false,
+        };
+        let region = Region::new();
+        let mut element: Element<'_, ()> = super::super::hover_reveal::filled_region(
+            row_end(fixed(40.0, 12.0), None)
+                .height(Length::Fill)
+                .actions(fixed(48.0, 28.0), &region, fill),
+            &region,
+            fill,
+            0.0,
+        );
+        let mut renderer = super::super::accessibility_probe::headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let extent = Rectangle::with_size(Size::new(WIDTH, 40.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(extent.size(), extent.size()),
+        );
+        let layout = Layout::new(&node);
+        let pointer = mouse::Cursor::Available(Point::new(20.0, 20.0));
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        let mut clipboard = clipboard::Null;
+        // Hover then press on the non-action part of the row.
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(20.0, 20.0),
+            }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                layout,
+                pointer,
+                &renderer,
+                &mut clipboard,
+                &mut shell,
+                &extent,
+            );
+        }
+        renderer.reset(extent);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            pointer,
+            &extent,
+        );
+        let size = Size::new(WIDTH as u32, 40);
+        use cosmic::iced::advanced::renderer::Headless;
+        let pixels = renderer.screenshot(size, 1.0, Color::BLACK);
+        let pixel_at = |x: u32, y: u32| -> [u8; 4] {
+            let offset = ((y * size.width + x) * 4) as usize;
+            pixels[offset..offset + 4].try_into().unwrap()
+        };
+        let row_fill = pixel_at(10, 20);
+        let action_cover = pixel_at(size.width - 10, 20);
+        assert_ne!(
+            row_fill[..3],
+            [0, 0, 0],
+            "hovered filled_region row must paint over black ground"
+        );
+        assert_eq!(
+            row_fill, action_cover,
+            "row fill and action cover must match while a press is held"
+        );
     }
 }

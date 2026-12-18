@@ -21,11 +21,26 @@ use cosmic::iced::advanced::{
 use cosmic::iced::{Event, Length, Rectangle, Size, Vector, mouse};
 use cosmic::{Element, Renderer, Theme};
 
+#[derive(Default)]
+struct RegionFlags {
+    hovered: Cell<bool>,
+    pressable: Cell<bool>,
+}
+
 /// Whether the pointer is over a row, shared by the row's [`region`] and
 /// the [`row_end`](super::row_end) inside it. The region writes it before its content sees
 /// each event and each draw, so the reveal reads it in the same pass.
-#[derive(Clone, Default)]
-pub struct Region(Rc<Cell<bool>>);
+#[derive(Clone)]
+pub struct Region(Rc<RegionFlags>);
+
+impl Default for Region {
+    fn default() -> Self {
+        Self(Rc::new(RegionFlags {
+            hovered: Cell::new(false),
+            pressable: Cell::new(true),
+        }))
+    }
+}
 
 impl Region {
     pub fn new() -> Self {
@@ -34,7 +49,13 @@ impl Region {
 
     /// Whether the pointer was over the region at its last event or draw.
     pub(super) fn hovered(&self) -> bool {
-        self.0.get()
+        self.0.hovered.get()
+    }
+
+    /// Whether the row itself presses like a button (`region`) rather than
+    /// keeping a flat hover fill (`filled_region`).
+    pub(super) fn pressable(&self) -> bool {
+        self.0.pressable.get()
     }
 }
 
@@ -44,6 +65,7 @@ pub fn region<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     region: &Region,
 ) -> Element<'a, Message> {
+    region.0.pressable.set(true);
     Element::new(HoverRegion {
         content: content.into(),
         hovered: region.clone(),
@@ -62,6 +84,7 @@ pub fn filled_region<'a, Message: 'a>(
     fill: super::RowFill,
     radius: f32,
 ) -> Element<'a, Message> {
+    region.0.pressable.set(false);
     Element::new(HoverRegion {
         content: content.into(),
         hovered: region.clone(),
@@ -83,7 +106,8 @@ struct RegionState {
 impl<Message> HoverRegion<'_, Message> {
     fn track(&self, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle) -> bool {
         let hovered = cursor.is_over(layout.bounds()) && cursor.is_over(*viewport);
-        self.hovered.0.set(hovered);
+        self.hovered.0.hovered.set(hovered);
+        self.hovered.0.pressable.set(self.fill.is_none());
         hovered
     }
 }
@@ -673,7 +697,7 @@ mod tests {
                 &mut shell,
                 &viewport,
             );
-            assert_eq!(shared.0.get(), over, "{position:?}");
+            assert_eq!(shared.hovered(), over, "{position:?}");
         }
     }
 }
