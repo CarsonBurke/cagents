@@ -534,23 +534,13 @@ impl Cagents {
         // keystroke. Global shortcuts below are deliberately exempt:
         // `WorkspaceSurface` captures those chords itself, before any
         // child sees them, and relies on this message to act on them.
-        // A form dialog on top answers Escape before anything under
-        // it, such as a find bar or picker, and even when its focused
-        // field captured the key to blur itself: otherwise closing it
-        // would take a second press.
-        if is_escape_press(&event) && self.form_dialog_on_top() {
-            return (self.cancel_form_dialog(), Projection::Full);
-        }
-        // A close question opens over the composer or terminal it asks
-        // about, which keeps its focus and captures Escape under the
-        // dialog. The question answers it all the same.
-        if is_escape_press(&event) && self.update_ui.confirmation.is_none() {
-            if self.terminal_close_dialog_visible() {
-                return (self.cancel_terminal_close(), Projection::Full);
-            }
-            if self.chat_close_dialog_visible() {
-                return (self.dispatch(Message::CancelChatClose), Projection::Full);
-            }
+        // Modal dismissal follows `ModalLayer::ALL` mount precedence via
+        // `dismiss_top_modal_on_escape` so what is painted on top is always
+        // what answers Escape.
+        if is_escape_press(&event)
+            && let Some(answer) = self.dismiss_top_modal_on_escape(captured)
+        {
+            return answer;
         }
         if self.form_dialog_on_top()
             && let Some(task) = self.resume_key_event(&event)
@@ -587,97 +577,15 @@ impl Cagents {
                 Projection::Full,
             );
         }
-        if self.settings_reset_on_top() && is_escape_press(&event) {
-            return (self.close_settings_reset(), Projection::Full);
-        }
-        if is_escape_press(&event) && !captured {
-            if self.transient_work_close.is_some() {
-                return (
-                    self.dispatch(Message::CancelTransientWorkClose),
-                    Projection::Full,
-                );
-            }
-            if let Some(action) = self.automation_ui.keep_draft_action() {
-                return (self.update_automation_ui(action), Projection::Full);
-            }
-            if let Some((card, _)) = &self.terminal_paste {
-                return (
-                    self.handle_terminal_find(terminal_ui::Action::ConfirmPaste(*card, false)),
-                    Projection::Full,
-                );
-            }
-            if self.update_ui.confirmation.is_some() {
-                return (
-                    self.update_update_ui(update_ui::Action::CancelApply),
-                    Projection::Full,
-                );
-            }
-            if self.terminal_close_dialog_visible() {
-                return (self.cancel_terminal_close(), Projection::Full);
-            }
-            if self.chat_close_dialog_visible() {
-                return (self.dispatch(Message::CancelChatClose), Projection::Full);
-            }
-            if self.sidebar_state.pending_discard().is_some() {
-                return (
-                    self.dispatch(Message::Sidebar(SidebarAction::CancelDiscard)),
-                    Projection::Full,
-                );
-            }
-            if self.sidebar_state.pending_git_confirmation().is_some() {
-                return (
-                    self.dispatch(Message::Sidebar(SidebarAction::CancelGitConfirmation)),
-                    Projection::Full,
-                );
-            }
-            if self.project_ui.modal_open() {
-                return (
-                    self.handle_project_action(project_ui::Action::Dismiss),
-                    Projection::Full,
-                );
-            }
-            if self.channel_ui.modal_open() {
-                return (
-                    self.handle_channel_ui(channel_ui::Action::Dismiss),
-                    Projection::Full,
-                );
-            }
-            if self.sidebar_selection_ui.dialog.is_some() {
-                return (
-                    self.update_sidebar_selection(sidebar_selection_ui::Action::Dismiss),
-                    Projection::Full,
-                );
-            }
-            if self.candidates_selection_ui.dialog.is_some() {
-                return (
-                    self.update_candidates_selection(candidates_selection_ui::Action::Dismiss),
-                    Projection::Full,
-                );
-            }
-            if self.dirty_repository_close.is_some() {
-                if self.dirty_repository_close.as_ref().is_some_and(|close| {
-                    self.cards
-                        .get(&close.card)
-                        .is_some_and(CardRuntime::is_saving)
-                }) {
-                    return (Task::none(), Projection::Unchanged);
-                }
-                return (
-                    self.dispatch(Message::CancelRepositoryClose),
-                    Projection::Full,
-                );
-            }
+        if is_escape_press(&event) && !captured && !self.modal_is_open() {
             // Ahead of the inspector and the sidebar because the find
             // bar is the innermost thing the user is looking at, and
-            // behind the confirmations above because those are modal.
+            // behind any open modal layer above.
             if let Some(card) = self.focused_repository_card_with_find() {
                 return (
                     self.dispatch(Message::Repository(RepositoryAction::CloseFind { card })),
                     Projection::Full,
                 );
-            }
-            if self.worktree_dialog.is_some() || self.pull_request_dialog.is_some() {
-                return (self.cancel_form_dialog(), Projection::Full);
             }
             if self.sidebar_state.controls_expanded() {
                 return (

@@ -919,25 +919,6 @@ impl Cagents {
         Task::batch(tasks)
     }
 
-    pub(super) fn settings_reset_on_top(&self) -> bool {
-        #[cfg(target_os = "linux")]
-        if self.browser_import.open() {
-            return false;
-        }
-        self.settings_reset_confirm
-            && !self.automation_approval_open()
-            && self.transient_work_close.is_none()
-            && !self.automation_ui.draft_dialog_open()
-            && !self.device_ui.open
-            && self.chat_ui.image_dialog.is_none()
-            && self.terminal_paste.is_none()
-            && !self.session_recovery.open()
-            && !self.daemon_health_ui.confirmation
-            && self.update_ui.confirmation.is_none()
-            && !self.terminal_close_dialog_visible()
-            && !self.chat_close_dialog_visible()
-    }
-
     pub(super) fn close_settings_reset(&mut self) -> Task<Message> {
         if !std::mem::take(&mut self.settings_reset_confirm) {
             return Task::none();
