@@ -997,6 +997,10 @@ enum TurnPart {
         start: usize,
         len: usize,
     },
+    /// Attached files one after another in a prompt, drawn as one wrapping
+    /// group of chips: `len` of them from position `start` of the exchange's
+    /// prompt.
+    AttachedFiles { start: usize, len: usize },
 }
 
 /// Where one item of an exchange is drawn.

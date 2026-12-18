@@ -625,6 +625,17 @@ impl Runtime {
                     }
                     (None, 0.0)
                 }
+                TurnPart::AttachedFiles { .. } => {
+                    for &index in Self::turn_attached_file_indices(turn, part) {
+                        if let Some(item) = items.get(index) {
+                            aliases.push(scroll::item_id(&item.id));
+                            let file_cached =
+                                self.cache.get(row_cache_key(&self.parent_cache_keys, item));
+                            inspect_item(index, None, file_cached);
+                        }
+                    }
+                    (None, 0.0)
+                }
             };
             let rhythm = match part {
                 TurnPart::Prompt(index)
@@ -639,7 +650,9 @@ impl Runtime {
                 _ if rows == 0 && !turn.prompt.is_empty() => Rhythm::Opening,
                 TurnPart::Prompt(_) => Rhythm::Block,
                 TurnPart::Steps | TurnPart::Card(_) => Rhythm::Line,
-                TurnPart::Gallery { .. } | TurnPart::Edits => Rhythm::Block,
+                TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
+                    Rhythm::Block
+                }
                 TurnPart::Prose(prose) => {
                     let placed = &turn.prose[prose];
                     self.prose_layout
@@ -654,6 +667,9 @@ impl Runtime {
             };
             let estimate = match (part, item) {
                 (TurnPart::Gallery { .. }, _) => self.gallery_estimate(turn, part, content_width),
+                (TurnPart::AttachedFiles { .. }, _) => {
+                    self.attached_files_estimate(turn, part, content_width)
+                }
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Card(_), Some(_)) => {
                     let rows = cached
