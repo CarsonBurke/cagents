@@ -36,9 +36,8 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
                 }
             }
         })?;
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    state.history_retirement = Some(signal);
-    state.recheck_history_readers();
+    host.history_retirement().set(Some(signal));
+    host.recheck_history_readers();
     Ok(())
 }
 
@@ -92,9 +91,7 @@ pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
             // before another request can claim it.
             let _exclusive = gate.exclusive_when_free();
             if model.saved_session_inventory_sequence()? != sequence {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .recheck_history_readers();
+                host.recheck_history_readers();
                 return Ok(());
             }
             let still_eligible = {

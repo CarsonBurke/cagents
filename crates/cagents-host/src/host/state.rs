@@ -81,7 +81,7 @@ use crate::{
     workspace_model::{ModelEdit, views::CapturedTerminalSource},
 };
 
-use super::delivery::{DEFAULT_CLIENT_QUEUE_CAPACITY, DeliveryQueue, Outbound, publish};
+use super::delivery::{DEFAULT_CLIENT_QUEUE_CAPACITY, DeliveryQueue, Outbound};
 pub(super) mod update;
 
 const EVENT_REPLAY_CAPACITY: usize = 256;
@@ -212,6 +212,76 @@ impl SharedHeldFollowups {
     }
 }
 
+/// Leaf-locked wakeup sender for the background history-reader retirement
+/// worker, shared between [`HostLock`] and [`HostState`] so callers never
+/// acquire `HostMutex<HostState>` merely to nudge history retirement.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedHistoryRetirement(
+    Arc<Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+);
+
+impl SharedHistoryRetirement {
+    pub(in crate::host) fn set(&self, sender: Option<std::sync::mpsc::SyncSender<()>>) {
+        *self.0.lock().unwrap_or_else(|p| p.into_inner()) = sender;
+    }
+
+    pub(in crate::host) fn recheck(&self) {
+        if let Some(worker) = self.0.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            let _ = worker.try_send(());
+        }
+    }
+}
+
+fn announce_model_edit_parts(
+    watchers: &watchers::SharedWatchers,
+    history_retirement: &SharedHistoryRetirement,
+    services: &services::ServiceHandles,
+    origin: ClientId,
+    sequence: u64,
+    edit: &ModelEdit,
+    effects: &crate::workspace_model::delta::EditEffects,
+) {
+    watchers.mobile_sessions_changed();
+    if !effects.views.is_empty() || !effects.agents.is_empty() || !effects.removed_agents.is_empty()
+    {
+        history_retirement.recheck();
+    }
+    // A pane opened, closed or handed over, or a session ended: who may
+    // drive which browser pane is read again, off this lock.
+    if let Some(bridge) = services.browser_cdp()
+        && (effects.browser_agents.is_some()
+            || !effects.views.is_empty()
+            || !effects.agents.is_empty()
+            || !effects.removed_agents.is_empty())
+    {
+        bridge.owners_changed();
+    }
+    if let Some(work) = services.work()
+        && !(effects.projects.is_empty() && effects.removed_projects.is_empty())
+    {
+        work.projects_changed();
+    }
+    let edit = edit.committed();
+    watchers.publish_model_edit(origin, sequence, edit.as_ref(), effects);
+    if let Some(titles) = services.channel_titles() {
+        for view in &effects.views {
+            if let crate::workspace_model::views::Scope::Channel(id) = view.scope
+                && view.after.is_some()
+            {
+                titles.offer(super::workspace::titles::Target::Channel(id));
+            }
+        }
+        // Clearing a name may reveal the automatic title, which the
+        // titler stops refreshing while a name shows.
+        if let ModelEdit::RetitleChannel { id, title }
+        | ModelEdit::AgentRetitleChannel { id, title } = edit.as_ref()
+            && title.is_empty()
+        {
+            titles.offer(super::workspace::titles::Target::Channel(*id));
+        }
+    }
+}
+
 /// The host handle shared across client workers, chat actors, and services.
 ///
 /// [`Self::state`] carries the global [`HostMutex`](super::lock::HostMutex) for
@@ -246,6 +316,7 @@ pub(crate) struct HostLock {
     chat_inventory_transfers: super::chat::inventory::SharedTransfers,
     held_followups: SharedHeldFollowups,
     watchers_state: watchers::SharedWatchers,
+    history_retirement: SharedHistoryRetirement,
 }
 
 impl HostLock {
@@ -276,6 +347,7 @@ impl HostLock {
         let chat_inventory_transfers = state.chat_inventory_transfers.clone();
         let held_followups = state.held_followups.clone();
         let watchers_state = state.watchers_state.clone();
+        let history_retirement = state.history_retirement.clone();
         Self {
             state: Arc::new(super::lock::HostMutex::new(state)),
             proof,
@@ -304,6 +376,7 @@ impl HostLock {
             chat_inventory_transfers,
             held_followups,
             watchers_state,
+            history_retirement,
         }
     }
 
@@ -442,6 +515,34 @@ impl HostLock {
 
     pub(in crate::host) fn watchers(&self) -> &watchers::SharedWatchers {
         &self.watchers_state
+    }
+
+    pub(in crate::host) fn history_retirement(&self) -> &SharedHistoryRetirement {
+        &self.history_retirement
+    }
+
+    pub(in crate::host) fn recheck_history_readers(&self) {
+        self.history_retirement.recheck();
+    }
+
+    /// Tells every model watcher except `origin` about an applied edit without
+    /// acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn announce_model_edit(
+        &self,
+        origin: ClientId,
+        sequence: u64,
+        edit: &ModelEdit,
+        effects: &crate::workspace_model::delta::EditEffects,
+    ) {
+        announce_model_edit_parts(
+            &self.watchers_state,
+            &self.history_retirement,
+            &self.services,
+            origin,
+            sequence,
+            edit,
+            effects,
+        );
     }
 
     pub(in crate::host) fn notification_snapshot(&self) -> crate::notifications::Snapshot {
@@ -845,10 +946,6 @@ pub(crate) struct HostState {
     /// Covers the interval before a login's live TerminalRecord exists.
     browser_logins_spawning: BTreeSet<TerminalId>,
     pub(super) clients: BTreeMap<ClientId, Arc<DeliveryQueue>>,
-    /// Connections that asked for terminal-inventory edges. A client that never
-    /// asked receives none, which is what keeps every strict request/response
-    /// client free of unsolicited frames.
-    watchers: BTreeSet<ClientId>,
     /// The durable shared sidebar model, installed by the daemon's entry point.
     ///
     /// `None` when its store could not be opened, and deliberately not an empty
@@ -909,11 +1006,6 @@ pub(crate) struct HostState {
             Arc<crate::chat::protocol::ExecutionContext>,
         ),
     >,
-    /// Connections that asked for shared-model edges, kept separately from
-    /// `watchers` because watching terminals and watching the model are
-    /// independent subscriptions with independent clients - the CLI reads the
-    /// model without subscribing at all.
-    model_watchers: BTreeSet<ClientId>,
     /// Observers reading the last committed registry while its writer opens.
     /// They reconnect for a baseline that includes startup reconciliation.
     #[cfg(target_os = "linux")]
@@ -989,7 +1081,7 @@ pub(crate) struct HostState {
     pub(super) unconfirmed_deliberate_closes: BTreeMap<TerminalId, (uuid::Uuid, u64)>,
     pub(super) upgrade_chats: BTreeMap<TerminalId, Vec<crate::upgrade::handoff::ChatSource>>,
     pub(super) chat_resolutions: BTreeMap<ClientId, super::chat::upgrade_resolution::Attempt>,
-    pub(super) history_retirement: Option<std::sync::mpsc::SyncSender<()>>,
+    pub(super) history_retirement: SharedHistoryRetirement,
     pub(super) exited_queue_transfers: super::chat::queue_transfer::SharedTransfers,
     pub(super) chat_inventory_transfers: super::chat::inventory::SharedTransfers,
     pub(super) exited_queue_archive: super::chat::queue_transfer::SharedArchive,
@@ -1125,9 +1217,7 @@ impl HostState {
     }
 
     pub(super) fn recheck_history_readers(&self) {
-        if let Some(worker) = &self.history_retirement {
-            let _ = worker.try_send(());
-        }
+        self.history_retirement.recheck();
     }
 
     /// Clear the exact transition token and wake an orphan it could have
@@ -1196,7 +1286,6 @@ impl HostState {
             test_checkpoint_failure_at: None,
             browser_logins_spawning: BTreeSet::new(),
             clients: BTreeMap::new(),
-            watchers: BTreeSet::new(),
             model: None,
             #[cfg(target_os = "linux")]
             workspace_reopening: false,
@@ -1219,7 +1308,6 @@ impl HostState {
             retiring_providers: BTreeMap::new(),
             terminal_hooks: BTreeMap::new(),
             execution_startups: BTreeMap::new(),
-            model_watchers: BTreeSet::new(),
             #[cfg(target_os = "linux")]
             reopening_model_watchers: BTreeMap::new(),
             notification_closed: BTreeSet::new(),
@@ -1268,7 +1356,7 @@ impl HostState {
             unconfirmed_deliberate_closes: BTreeMap::new(),
             upgrade_chats: BTreeMap::new(),
             chat_resolutions: BTreeMap::new(),
-            history_retirement: None,
+            history_retirement: SharedHistoryRetirement::default(),
             exited_queue_transfers: Default::default(),
             chat_inventory_transfers: Default::default(),
             exited_queue_archive: Default::default(),
@@ -1319,8 +1407,9 @@ impl HostState {
     /// Subscribes `client_id` to terminal-inventory edges. Repeating it is
     /// harmless, so a reconnecting observer never has to track whether its
     /// previous subscription survived.
+    #[cfg(test)]
     pub(crate) fn watch_terminals(&mut self, client_id: ClientId) {
-        self.watchers.insert(client_id);
+        self.watchers_state.watch_terminals(client_id);
     }
 
     /// Drops a departing client's delivery identity without unregistering its
@@ -1337,8 +1426,6 @@ impl HostState {
             notifications.presence(client_id, None);
         }
         self.clients.remove(&client_id);
-        self.watchers.remove(&client_id);
-        self.model_watchers.remove(&client_id);
         #[cfg(target_os = "linux")]
         self.forget_reopening_model(client_id);
         self.client_standing.disconnect(client_id);
@@ -1579,7 +1666,7 @@ impl HostState {
     }
 
     pub(super) fn subscribe_model(&mut self, client_id: ClientId) {
-        self.model_watchers.insert(client_id);
+        self.watchers_state.subscribe_model(client_id);
     }
 
     #[cfg(target_os = "linux")]
@@ -1635,7 +1722,7 @@ impl HostState {
         client_id: ClientId,
     ) -> Result<WorkspaceModel, ProtocolError> {
         let model = self.registry()?.model().map_err(model_unavailable)?;
-        self.model_watchers.insert(client_id);
+        self.watchers_state.subscribe_model(client_id);
         Ok(model)
     }
 
@@ -1823,58 +1910,15 @@ impl HostState {
         edit: &ModelEdit,
         effects: &crate::workspace_model::delta::EditEffects,
     ) {
-        self.mobile_sessions_changed();
-        if !effects.views.is_empty()
-            || !effects.agents.is_empty()
-            || !effects.removed_agents.is_empty()
-        {
-            self.recheck_history_readers();
-        }
-        // A pane opened, closed or handed over, or a session ended: who may
-        // drive which browser pane is read again, off this lock.
-        if let Some(bridge) = self.services.browser_cdp()
-            && (effects.browser_agents.is_some()
-                || !effects.views.is_empty()
-                || !effects.agents.is_empty()
-                || !effects.removed_agents.is_empty())
-        {
-            bridge.owners_changed();
-        }
-        if let Some(work) = self.services.work()
-            && !(effects.projects.is_empty() && effects.removed_projects.is_empty())
-        {
-            work.projects_changed();
-        }
-        let edit = edit.committed();
-        let deliveries = self
-            .model_watchers
-            .iter()
-            .filter(|&&client| client != origin)
-            .filter_map(|client| self.clients.get(client).map(Arc::as_ref));
-        publish(&self.proof, deliveries, || {
-            ServerMessage::WorkspaceModelEdited {
-                sequence,
-                edit: edit.as_ref().clone(),
-                effects: effects.clone(),
-            }
-        });
-        if let Some(titles) = self.services.channel_titles() {
-            for view in &effects.views {
-                if let crate::workspace_model::views::Scope::Channel(id) = view.scope
-                    && view.after.is_some()
-                {
-                    titles.offer(super::workspace::titles::Target::Channel(id));
-                }
-            }
-            // Clearing a name may reveal the automatic title, which the
-            // titler stops refreshing while a name shows.
-            if let ModelEdit::RetitleChannel { id, title }
-            | ModelEdit::AgentRetitleChannel { id, title } = edit.as_ref()
-                && title.is_empty()
-            {
-                titles.offer(super::workspace::titles::Target::Channel(*id));
-            }
-        }
+        announce_model_edit_parts(
+            &self.watchers_state,
+            &self.history_retirement,
+            &self.services,
+            origin,
+            sequence,
+            edit,
+            effects,
+        );
     }
 
     /// Tells every observing client except `creator` that a terminal now
@@ -1886,30 +1930,23 @@ impl HostState {
     /// fan-out: a recipient cannot be attached to a terminal that was created
     /// by someone else a moment ago.
     pub(super) fn announce_created(host: &SharedHost, creator: ClientId, terminal_id: TerminalId) {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.watchers.iter().all(|&watcher| watcher == creator) {
+        if !host.watchers().has_other_terminal_watcher(creator) {
             return;
         }
-        let Some((state, transcript)) = resolve_current_transcript(host, state, terminal_id) else {
-            return;
+        let terminal = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let Some((state, transcript)) = resolve_current_transcript(host, state, terminal_id)
+            else {
+                return;
+            };
+            let Ok(mut terminal) = state.descriptor_as(false, terminal_id) else {
+                return;
+            };
+            terminal.transcript = transcript;
+            terminal
         };
-        let Ok(mut terminal) = state.descriptor_as(false, terminal_id) else {
-            return;
-        };
-        terminal.transcript = transcript;
-        for client_id in &state.watchers {
-            if *client_id == creator {
-                continue;
-            }
-            if let Some(delivery) = state.clients.get(client_id) {
-                let _ = delivery.push(Outbound::broadcast(
-                    &state.proof,
-                    ServerMessage::TerminalCreated {
-                        terminal: terminal.clone(),
-                    },
-                ));
-            }
-        }
+        host.watchers()
+            .announce_terminal_created(creator, &terminal);
     }
 
     pub(crate) fn unregister_client(&mut self, client_id: ClientId) -> Vec<TerminalHandle> {
@@ -1990,8 +2027,6 @@ impl HostState {
         if let Some(delivery) = self.clients.remove(&client_id) {
             delivery.close_after_drain();
         }
-        self.watchers.remove(&client_id);
-        self.model_watchers.remove(&client_id);
         #[cfg(target_os = "linux")]
         self.forget_reopening_model(client_id);
         self.client_standing.disconnect(client_id);
@@ -3071,7 +3106,7 @@ impl HostState {
                 .peer_pid(*id)
                 .is_some_and(|pid| windows.iter().any(|window| window.pid() == pid))
         };
-        if !verified(&client) || self.model_watchers.iter().any(|id| !verified(id)) {
+        if !verified(&client) || self.watchers_state.any_model_watcher(|id| !verified(&id)) {
             return Err("A window has not established directory protection".into());
         }
         if self.shutting_down

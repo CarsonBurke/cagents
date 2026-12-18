@@ -1,6 +1,7 @@
 //! Terminal redraw planning, coalesced frame encoding, and output/event broadcast for [`HostState`].
 
 use super::*;
+use crate::host::delivery::publish;
 
 pub(super) fn broadcast_output(host: &Weak<HostLock>, terminal_id: TerminalId, sequence: u64) {
     let Some(host) = host.upgrade() else { return };

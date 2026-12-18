@@ -1326,9 +1326,9 @@ fn settling_a_transition_rechecks_an_unsubscribed_reader() {
     let host = host();
     let (_directory, source, _) = closed_history(&host);
     let (signal, pending) = std::sync::mpsc::sync_channel(1);
+    host.history_retirement().set(Some(signal));
     {
         let mut state = host.lock().unwrap();
-        state.history_retirement = Some(signal);
         state
             .chats
             .get_mut(&source.id)

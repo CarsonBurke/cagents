@@ -475,14 +475,12 @@ impl Reservation {
                 return Err(pane_changed());
             }
             if applied.changed {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .announce_model_edit(
-                        0,
-                        applied.receipt.sequence,
-                        &edit,
-                        &applied.receipt.effects,
-                    );
+                host.announce_model_edit(
+                    0,
+                    applied.receipt.sequence,
+                    &edit,
+                    &applied.receipt.effects,
+                );
             }
         }
         Ok(reservation)

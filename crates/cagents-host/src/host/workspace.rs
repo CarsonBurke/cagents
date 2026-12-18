@@ -493,16 +493,13 @@ fn announce_applied_edit(
     if !applied.changed {
         return;
     }
-    let waiting = Instant::now();
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let acquired = Instant::now();
-    state.announce_model_edit(
+    let started = Instant::now();
+    host.announce_model_edit(
         origin,
         applied.receipt.sequence,
         edit,
         &applied.receipt.effects,
     );
-    drop(state);
     // Closing a project pauses its automations and queues their notice.
     // Wake the scheduler to send it even if there is no schedule left.
     if matches!(
@@ -521,8 +518,7 @@ fn announce_applied_edit(
     tracing::debug!(
         operation = "workspace-model-edit",
         sequence = applied.receipt.sequence,
-        host_lock_wait_us = acquired.duration_since(waiting).as_micros() as u64,
-        host_lock_hold_us = acquired.elapsed().as_micros() as u64,
+        publish_us = started.elapsed().as_micros() as u64,
         "Published a workspace model edit"
     );
 }
@@ -823,14 +819,12 @@ pub(super) fn complete_terminal(
             result => {
                 let applied = result?;
                 if applied.changed {
-                    host.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .announce_model_edit(
-                            0,
-                            applied.receipt.sequence,
-                            &edit,
-                            &applied.receipt.effects,
-                        );
+                    host.announce_model_edit(
+                        0,
+                        applied.receipt.sequence,
+                        &edit,
+                        &applied.receipt.effects,
+                    );
                 }
                 return Ok(());
             }

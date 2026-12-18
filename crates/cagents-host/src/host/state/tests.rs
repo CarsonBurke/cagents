@@ -4926,3 +4926,61 @@ fn shared_watchers_do_not_block_on_host_mutex() {
         }
     ));
 }
+
+#[test]
+fn model_and_terminal_watcher_broadcasts_do_not_block_on_host_mutex() {
+    let host = Arc::new(crate::host::state::HostLock::new(test_host()));
+    let (model_delivery, terminal_delivery) = {
+        let mut state = host.lock().unwrap();
+        let m = state.register_client(1);
+        let t = state.register_client(2);
+        (m, t)
+    };
+    let (signal, pending) = std::sync::mpsc::sync_channel(1);
+    host.history_retirement().set(Some(signal));
+
+    // Hold HostMutex<HostState> on this thread while another thread subscribes
+    // watchers, broadcasts a workspace-model edit, announces a created
+    // terminal, and nudges history retirement without touching HostMutex.
+    let guard = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let created = crate::terminal_ipc::TerminalDescriptor::relaunchable(
+        TerminalId::new(),
+        crate::model::LaunchRecipe::shell("/".into()).unwrap(),
+        None,
+    );
+    let created_for_worker = created.clone();
+    let handle = std::thread::spawn(move || {
+        worker_host.watchers().subscribe_model(1);
+        worker_host.watchers().watch_terminals(2);
+        assert!(worker_host.watchers().has_other_terminal_watcher(1));
+        assert!(!worker_host.watchers().has_other_terminal_watcher(2));
+        assert!(worker_host.watchers().any_model_watcher(|id| id == 1));
+
+        let mut effects = crate::workspace_model::delta::EditEffects::default();
+        effects.removed_agents.push(crate::model::AgentId::new());
+        worker_host.announce_model_edit(
+            0,
+            7,
+            &crate::workspace_model::ModelEdit::AgentsChanged,
+            &effects,
+        );
+        worker_host
+            .watchers()
+            .announce_terminal_created(1, &created_for_worker);
+    });
+    handle.join().unwrap();
+    drop(guard);
+
+    pending.try_recv().expect("history retirement nudged");
+    model_delivery.close_after_drain();
+    assert!(matches!(
+        model_delivery.pop().unwrap().into_message(),
+        ServerMessage::WorkspaceModelEdited { sequence: 7, .. }
+    ));
+    terminal_delivery.close_after_drain();
+    assert!(matches!(
+        terminal_delivery.pop().unwrap().into_message(),
+        ServerMessage::TerminalCreated { terminal } if terminal.session.id == created.session.id
+    ));
+}

@@ -13,18 +13,20 @@
 //! `HostMutex<HostState>` while holding this lock.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
 
 use super::ClientId;
 use crate::{
-    host::delivery::{DeliveryQueue, Outbound},
+    host::delivery::{DeliveryQueue, Outbound, publish},
     model::{HostSessionProof, TerminalId},
     terminal_ipc::{
         MobileBridgeEndpoints, MobileWatch, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+        TerminalDescriptor,
     },
+    workspace_model::{ModelEdit, delta::EditEffects},
 };
 
 struct MobileSubscription {
@@ -36,6 +38,10 @@ struct MobileSubscription {
 #[derive(Default)]
 struct WatchersInner {
     deliveries: BTreeMap<ClientId, Arc<DeliveryQueue>>,
+    /// Connections that asked for terminal-inventory edges.
+    terminal_watchers: BTreeSet<ClientId>,
+    /// Connections that asked for shared-model edges.
+    model_watchers: BTreeSet<ClientId>,
     notification_watchers: BTreeMap<ClientId, crate::notifications::Presence>,
     notification_activation:
         BTreeMap<crate::notifications::Destination, crate::notifications::Target>,
@@ -80,11 +86,103 @@ impl SharedWatchers {
     ) -> Option<crate::notifications::Presence> {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.deliveries.remove(&client_id);
+        inner.terminal_watchers.remove(&client_id);
+        inner.model_watchers.remove(&client_id);
         inner.mobile_watchers.remove(&client_id);
         if inner.mobile_bridges.remove(&client_id).is_some() {
             Self::broadcast_mobile_locked(&self.proof, &mut inner, MobileWatch::BridgePresence);
         }
         inner.notification_watchers.remove(&client_id)
+    }
+
+    /// Subscribes `client_id` to terminal-inventory edges.
+    pub(in crate::host) fn watch_terminals(&self, client_id: ClientId) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .terminal_watchers
+            .insert(client_id);
+    }
+
+    /// Whether any client other than `creator` is watching terminal-inventory
+    /// edges.
+    pub(in crate::host) fn has_other_terminal_watcher(&self, creator: ClientId) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .terminal_watchers
+            .iter()
+            .any(|&watcher| watcher != creator)
+    }
+
+    /// Fans out `ServerMessage::TerminalCreated` to every terminal watcher
+    /// except `creator`.
+    pub(in crate::host) fn announce_terminal_created(
+        &self,
+        creator: ClientId,
+        terminal: &TerminalDescriptor,
+    ) {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        for &client_id in &inner.terminal_watchers {
+            if client_id == creator {
+                continue;
+            }
+            if let Some(delivery) = inner.deliveries.get(&client_id) {
+                let _ = delivery.push(Outbound::broadcast(
+                    &self.proof,
+                    ServerMessage::TerminalCreated {
+                        terminal: terminal.clone(),
+                    },
+                ));
+            }
+        }
+    }
+
+    /// Subscribes `client_id` to workspace-model edit broadcasts.
+    pub(in crate::host) fn subscribe_model(&self, client_id: ClientId) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .model_watchers
+            .insert(client_id);
+    }
+
+    /// Tests whether any current workspace-model watcher matches `predicate`.
+    pub(in crate::host) fn any_model_watcher(
+        &self,
+        mut predicate: impl FnMut(ClientId) -> bool,
+    ) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .model_watchers
+            .iter()
+            .copied()
+            .any(&mut predicate)
+    }
+
+    /// Broadcasts a committed workspace-model edit to every model watcher
+    /// except `origin`.
+    pub(in crate::host) fn publish_model_edit(
+        &self,
+        origin: ClientId,
+        sequence: u64,
+        edit: &ModelEdit,
+        effects: &EditEffects,
+    ) {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let deliveries = inner
+            .model_watchers
+            .iter()
+            .filter(|&&client| client != origin)
+            .filter_map(|client| inner.deliveries.get(client).map(Arc::as_ref));
+        publish(&self.proof, deliveries, || {
+            ServerMessage::WorkspaceModelEdited {
+                sequence,
+                edit: edit.clone(),
+                effects: effects.clone(),
+            }
+        });
     }
 
     pub(in crate::host) fn watch_notifications(
