@@ -88,6 +88,34 @@ pub struct Watch {
     current: Current,
 }
 
+#[cfg(test)]
+impl Watch {
+    /// A watch whose commands are read directly by a bridge test without
+    /// spawning daemon threads.
+    pub(super) fn for_test() -> (Self, Receiver<Command>) {
+        let (tx, rx) = mpsc::channel();
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(input) = rx.recv() {
+                if let Input::Command(command) = input {
+                    let stop = matches!(command, Command::Stop);
+                    if cmd_tx.send(command).is_err() || stop {
+                        break;
+                    }
+                }
+            }
+        });
+        (
+            Self {
+                stop: WatchSocket::default(),
+                commands: tx,
+                current: Current(Arc::new(Mutex::new(true))),
+            },
+            cmd_rx,
+        )
+    }
+}
+
 /// Whether a watch still speaks for its conversation. Sending under its lock
 /// means a watch that was replaced can't send after its replacement started.
 #[derive(Clone)]

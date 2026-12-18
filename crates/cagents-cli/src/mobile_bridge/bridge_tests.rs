@@ -1374,3 +1374,149 @@ fn a_one_tap_answer_is_sent_as_offered() {
         );
     }
 }
+
+fn bridge_watching_conversation() -> (
+    Bridge,
+    TerminalId,
+    std::sync::mpsc::Receiver<conversation::Command>,
+    Lines,
+) {
+    let (bridge_end, daemon_end) = std::os::unix::net::UnixStream::pair().unwrap();
+    let daemon = answering_daemon(
+        daemon_end,
+        cagents::terminal::ipc::capabilities::Capabilities::supported(),
+        DaemonAnswer::HandshakeOnly,
+    );
+    let control = ControlClient::from_stream(bridge_end).unwrap();
+    assert!(daemon.join().unwrap().is_none());
+    let (outbox, lines) = Outbox::new();
+    let bridge = Bridge::new(PathBuf::from("/nonexistent"), ALL, control, outbox, None);
+    let session = TerminalId::new();
+    let (watch, commands) = conversation::Watch::for_test();
+    bridge
+        .conversations
+        .lock()
+        .unwrap()
+        .insert(session, (1, watch));
+    (bridge, session, commands, lines)
+}
+
+/// A `conversation.send_images` request carrying the maximum allowed payload
+/// (five 512 KiB PNGs plus 64 KiB of text) passes `read_line` under the 4 MiB
+/// client line limit and dispatches intact to the watched conversation (#8191).
+#[test]
+fn largest_send_images_request_reads_and_dispatches_to_conversation() {
+    let (mut bridge, session, commands, _lines) = bridge_watching_conversation();
+    // Base64 length for 512 KiB of raw PNG bytes: ceil(524_288 / 3) * 4 = 699_052.
+    let encoded_len = (512 * 1024usize).div_ceil(3) * 4;
+    let png_base64 = "A".repeat(encoded_len);
+    let text = "t".repeat(64 * 1024);
+    let images: Vec<_> = (1..=api::MAX_UPLOAD_IMAGES)
+        .map(|i| {
+            serde_json::json!({
+                "name": format!("shot-{i}.png"),
+                "png_base64": png_base64,
+            })
+        })
+        .collect();
+    let mut raw = serde_json::to_vec(&serde_json::json!({
+        "type": "request",
+        "id": 42,
+        "op": "conversation.send_images",
+        "params": {
+            "session": session.to_string(),
+            "text": text,
+            "mode": "queue",
+            "images": images,
+        },
+    }))
+    .unwrap();
+    assert!(
+        raw.len() <= api::MAX_CLIENT_LINE_BYTES,
+        "largest allowed send_images request ({} bytes) must fit MAX_CLIENT_LINE_BYTES ({})",
+        raw.len(),
+        api::MAX_CLIENT_LINE_BYTES
+    );
+    raw.push(b'\n');
+
+    let mut input = io::BufReader::with_capacity(4096, io::Cursor::new(raw));
+    let line = read_line(&mut input)
+        .ok()
+        .flatten()
+        .expect("largest send_images line must pass read_line");
+    assert_eq!(bridge.handle(&line), None);
+
+    match commands.recv_timeout(Duration::from_secs(5)).unwrap() {
+        conversation::Command::ImagePrompt {
+            id,
+            text: got_text,
+            images: got_images,
+            mode,
+            ..
+        } => {
+            assert_eq!(id, 42);
+            assert_eq!(got_text.len(), 64 * 1024);
+            assert_eq!(mode, api::SendMode::Queue);
+            assert_eq!(got_images.len(), api::MAX_UPLOAD_IMAGES);
+            assert!(
+                got_images
+                    .iter()
+                    .all(|img| img.png_base64.len() == encoded_len)
+            );
+        }
+        _ => panic!("expected ImagePrompt"),
+    }
+}
+
+/// While one upload holds the bridge's upload slot, a second
+/// `conversation.send_images` is refused with "Another image is still sending."
+/// until the first upload finishes and drops its slot (#8191).
+#[test]
+fn send_images_is_refused_while_another_upload_holds_the_slot() {
+    let (mut bridge, session, commands, lines) = bridge_watching_conversation();
+    let request = |id: u64| {
+        serde_json::to_vec(&serde_json::json!({
+            "type": "request",
+            "id": id,
+            "op": "conversation.send_images",
+            "params": {
+                "session": session.to_string(),
+                "text": "check",
+                "mode": "send",
+                "images": [
+                    {"name": "a.png", "png_base64": "YQ=="},
+                    {"name": "b.png", "png_base64": "Yg=="},
+                ],
+            },
+        }))
+        .unwrap()
+    };
+
+    assert_eq!(bridge.handle(&request(1)), None);
+    let first_slot = match commands.recv_timeout(Duration::from_secs(5)).unwrap() {
+        conversation::Command::ImagePrompt { id: 1, slot, .. } => slot,
+        _ => panic!("expected first ImagePrompt"),
+    };
+
+    assert_eq!(bridge.handle(&request(2)), None);
+    let refused = match lines.outgoing.recv_timeout(Duration::from_secs(5)).unwrap() {
+        Outgoing::Line(line) => line,
+        _ => panic!("expected an error line for the second upload"),
+    };
+    assert!(
+        matches!(
+            &refused,
+            api::ServerLine::Error { id: Some(2), error }
+                if error.code == api::ErrorCode::Unavailable
+                    && error.message == "Another image is still sending."
+        ),
+        "{refused:?}"
+    );
+
+    drop(first_slot);
+    assert_eq!(bridge.handle(&request(3)), None);
+    assert!(matches!(
+        commands.recv_timeout(Duration::from_secs(5)).unwrap(),
+        conversation::Command::ImagePrompt { id: 3, .. }
+    ));
+}
