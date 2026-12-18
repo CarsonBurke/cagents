@@ -608,7 +608,19 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Repository(runtime)) => {
-                repository_widget::view(id, runtime).map(Message::Repository)
+                // With a file selected, the editor toolbar hosts the closed
+                // inspector's toggle. Without a file, the toggle floats in
+                // the top-right corner, so keep the placeholder below it.
+                let top = if runtime.selected_path().is_none() && inspector_closed {
+                    pane_inspector::TOGGLE_CLEARANCE
+                } else {
+                    0.0
+                };
+                widget::container(repository_widget::view(id, runtime).map(Message::Repository))
+                    .padding(Padding::ZERO.top(top))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .into()
             }
             Some(CardRuntime::PullRequests(pane)) => self.pull_request_card_view(id, pane),
             Some(CardRuntime::Settings) => self.settings_pane(),

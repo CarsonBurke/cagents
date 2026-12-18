@@ -2767,3 +2767,51 @@ fn a_trackpad_keeps_its_fraction_and_an_absolute_target_orders_against_deltas() 
         ]
     );
 }
+
+#[test]
+fn top_inset_clears_first_row_and_scrollbar_while_preserving_columns() {
+    let bounds = Rectangle {
+        x: 0.0,
+        y: 0.0,
+        width: 800.0,
+        height: 400.0,
+    };
+    let inset = 48.0;
+    let plain = TerminalGeometry::new(bounds, DEFAULT_FONT_SIZE, 1.0, "", LINE_HEIGHT_RATIO, 8.0);
+    let cleared = TerminalGeometry::with_top_inset(
+        bounds,
+        DEFAULT_FONT_SIZE,
+        1.0,
+        "",
+        LINE_HEIGHT_RATIO,
+        8.0,
+        inset,
+    );
+    assert_eq!(cleared.columns, plain.columns);
+    assert!(cleared.rows < plain.rows);
+    assert!(
+        cleared.content_bounds.y >= bounds.y + inset,
+        "first row must start below top inset: {:?}",
+        cleared.content_bounds
+    );
+    assert!(
+        cleared.grid_bounds.y >= bounds.y + inset,
+        "grid must start below top inset: {:?}",
+        cleared.grid_bounds
+    );
+
+    let scroll = ScrollSnapshot {
+        offset: 0,
+        total: 200,
+        len: 20,
+        alternate_screen: false,
+        ..ScrollSnapshot::default()
+    };
+    let bar_bounds = Rectangle {
+        y: bounds.y + inset,
+        height: bounds.height - inset,
+        ..bounds
+    };
+    let bar = TerminalScrollbar::new(bar_bounds, scroll).unwrap();
+    assert!(bar.track.y >= bounds.y + inset);
+}

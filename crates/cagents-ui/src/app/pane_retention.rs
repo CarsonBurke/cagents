@@ -114,6 +114,7 @@ pub(super) struct TerminalContentProps {
     pub(super) save_notice: Option<terminal_save::TerminalSaveNoticeProps>,
     pub(super) automation_requests: Vec<automation_approval::AutomationRequestProps>,
     pub(super) switch_pending: bool,
+    pub(super) reserve_toggle_clearance: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -166,6 +167,26 @@ pub(super) fn build_terminal_content(
     let handle = &props.surface.0;
     let terminal_id = handle.terminal_id();
     let drop_target = handle.clone();
+    let mut heads = Vec::new();
+    if let Some(notice) = &props.save_notice {
+        heads.push(terminal_save::terminal_save_notice_view(id, notice, None));
+    }
+    if let Some(find) = &props.find {
+        heads.push(terminal_ui::terminal_find_strip_view(id, find));
+    }
+    // What the agent in this terminal asked the person for
+    // outside the terminal, such as scheduled work, heads it.
+    if let Some(requests) =
+        automation_approval::automation_request_heads_view(&props.automation_requests)
+    {
+        heads.push(requests);
+    }
+    let has_heads = !heads.is_empty();
+    let top_inset = if props.reserve_toggle_clearance && !has_heads {
+        pane_inspector::TOGGLE_CLEARANCE
+    } else {
+        0.0
+    };
     let terminal = crate::file_drop::target(
         TerminalWidget::new(handle.clone())
             .review_boundary(
@@ -211,6 +232,7 @@ pub(super) fn build_terminal_content(
             .font_family(&env.terminal_font_family)
             .line_height(env.terminal_line_height.0)
             .padding(env.terminal_padding.0)
+            .top_inset(top_inset)
             .scroll_size(env.terminal_scroll_size)
             .scroll_speed(env.terminal_scroll_speed.0)
             .cursor_style(env.terminal_cursor_style)
@@ -283,24 +305,22 @@ pub(super) fn build_terminal_content(
             move |opener| Message::TerminalFind(terminal_ui::Action::DismissContext(id, opener)),
         ),
     );
-    let mut heads = Vec::new();
-    if let Some(notice) = &props.save_notice {
-        heads.push(terminal_save::terminal_save_notice_view(id, notice, None));
-    }
-    if let Some(find) = &props.find {
-        heads.push(terminal_ui::terminal_find_strip_view(id, find));
-    }
-    // What the agent in this terminal asked the person for
-    // outside the terminal, such as scheduled work, heads it.
-    if let Some(requests) =
-        automation_approval::automation_request_heads_view(&props.automation_requests)
-    {
-        heads.push(requests);
-    }
     // The heads share one place, so their coming and going does
     // not move the terminal to another place in the tree, which
-    // would reset its widget state.
-    let mut content = vec![widget::column::with_children(heads).into()];
+    // would reset its widget state. When a head sits at the top of the pane
+    // while the inspector toggle floats in the corner, keep its controls
+    // clear of the toggle.
+    let head_padding = if props.reserve_toggle_clearance && has_heads {
+        Padding::ZERO.right(pane_inspector::TOGGLE_CLEARANCE)
+    } else {
+        Padding::ZERO
+    };
+    let mut content = vec![
+        widget::container(widget::column::with_children(heads))
+            .width(Length::Fill)
+            .padding(head_padding)
+            .into(),
+    ];
     // Laid over the terminal rather than above it, so waiting
     // does not resize the agent that is still running in it. The
     // stack is there either way, so the terminal's widget keeps
@@ -580,6 +600,7 @@ impl Cagents {
             save_notice: self.terminal_save_notice_props(id),
             automation_requests: self.automation_request_props(id),
             switch_pending: self.terminal_switch_pending(id),
+            reserve_toggle_clearance: self.pane_shows_inspector_toggle(id),
         }
     }
 

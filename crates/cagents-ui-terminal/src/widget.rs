@@ -474,6 +474,26 @@ impl TerminalGeometry {
         line_height: f32,
         padding: f32,
     ) -> Self {
+        Self::with_top_inset(
+            bounds,
+            font_size,
+            scale_factor,
+            family,
+            line_height,
+            padding,
+            0.0,
+        )
+    }
+
+    fn with_top_inset(
+        bounds: Rectangle,
+        font_size: f32,
+        scale_factor: f32,
+        family: &str,
+        line_height: f32,
+        padding: f32,
+        top_inset: f32,
+    ) -> Self {
         let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
             scale_factor
         } else {
@@ -495,8 +515,9 @@ impl TerminalGeometry {
         // the card's fractional x/y position and reflow while panning.
         // Reserve the rail even when hidden: focusing or gaining history must
         // not resize the PTY, and no glyph or mouse cell may occupy this gutter.
+        let top_padding = padding.max(top_inset);
         let content_width = (bounds.width - padding * 2.0 - SCROLLBAR_GUTTER).max(0.0);
-        let content_height = (bounds.height - padding * 2.0).max(0.0);
+        let content_height = (bounds.height - top_padding - padding).max(0.0);
         let columns = ((content_width * scale_factor / cell_width_px as f32).floor() as u16).max(1);
         let rows = ((content_height * scale_factor / cell_height_px as f32).floor() as u16).max(1);
 
@@ -504,7 +525,7 @@ impl TerminalGeometry {
         // origin and a conservative clip. The fixed-size grid may lose a
         // fractional edge pixel to this clip, but its PTY extent stays fixed.
         let left = ((bounds.x + padding) * scale_factor).ceil() / scale_factor;
-        let top = ((bounds.y + padding) * scale_factor).ceil() / scale_factor;
+        let top = ((bounds.y + top_padding) * scale_factor).ceil() / scale_factor;
         let right = ((bounds.x + bounds.width - padding - SCROLLBAR_GUTTER) * scale_factor).floor()
             / scale_factor;
         let bottom = ((bounds.y + bounds.height - padding) * scale_factor).floor() / scale_factor;
@@ -1588,6 +1609,7 @@ pub struct TerminalWidget<Message> {
     font_family: &'static str,
     line_height: f32,
     padding: f32,
+    top_inset: f32,
     scroll_size: isize,
     scroll_speed: f32,
     cursor_style: TerminalCursorStyle,
@@ -1643,6 +1665,7 @@ impl<Message> TerminalWidget<Message> {
             font_family: "",
             line_height: LINE_HEIGHT_RATIO,
             padding: DEFAULT_PADDING,
+            top_inset: 0.0,
             scroll_size: DEFAULT_ROWS_PER_WHEEL_NOTCH,
             scroll_speed: 1.0,
             cursor_style: TerminalCursorStyle::default(),
@@ -1836,6 +1859,39 @@ impl<Message> TerminalWidget<Message> {
             DEFAULT_PADDING
         };
         self
+    }
+
+    /// Reserves extra logical-pixel clearance at the top of the terminal
+    /// surface (for example below a floating corner control) while letting the
+    /// terminal background fill the full bounds.
+    pub fn top_inset(mut self, inset: f32) -> Self {
+        self.top_inset = if inset.is_finite() {
+            inset.clamp(0.0, 128.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    fn geometry(&self, bounds: Rectangle) -> TerminalGeometry {
+        TerminalGeometry::with_top_inset(
+            bounds,
+            self.font_size,
+            self.scale_factor,
+            self.font_family,
+            self.line_height,
+            self.padding,
+            self.top_inset,
+        )
+    }
+
+    fn scrollbar_bounds(&self, bounds: Rectangle) -> Rectangle {
+        let inset = self.top_inset.min(bounds.height);
+        Rectangle {
+            y: bounds.y + inset,
+            height: (bounds.height - inset).max(0.0),
+            ..bounds
+        }
     }
     /// Sets the number of rows moved by one mouse-wheel notch.
     ///
@@ -2216,14 +2272,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             return A11yTree::default();
         };
         let bounds = layout.bounds() - layout.virtual_offset();
-        let geometry = TerminalGeometry::new(
-            bounds,
-            self.font_size,
-            self.scale_factor,
-            self.font_family,
-            self.line_height,
-            self.padding,
-        );
+        let geometry = self.geometry(bounds);
         let state = tree.state.downcast_ref::<WidgetState>();
         let mut a11y = state.a11y.borrow_mut();
         a11y.barrier = self.review_input_barrier.clone();
@@ -2436,14 +2485,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
     ) {
         let snapshot = self.current_snapshot();
         let bounds = layout.bounds();
-        let geometry = TerminalGeometry::new(
-            bounds,
-            self.font_size,
-            self.scale_factor,
-            self.font_family,
-            self.line_height,
-            self.padding,
-        );
+        let geometry = self.geometry(bounds);
         let state = tree.state.downcast_mut::<WidgetState>();
         {
             let mut a11y = state.a11y.borrow_mut();
@@ -2586,8 +2628,8 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         // Only the focused terminal's rail is draggable. An unfocused card may
         // still paint one (see [`TerminalScrollbar::visible`]), but the click
         // that reaches it focuses the terminal instead of grabbing the thumb.
-        let scrollbar =
-            TerminalScrollbar::new(bounds, snapshot.scroll).filter(|_| self.model_focused);
+        let scrollbar = TerminalScrollbar::new(self.scrollbar_bounds(bounds), snapshot.scroll)
+            .filter(|_| self.model_focused);
         if scrollbar.is_none() {
             state.scrollbar_drag = None;
         }
@@ -3245,14 +3287,7 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         }
 
         let bounds = layout.bounds();
-        let geometry = TerminalGeometry::new(
-            bounds,
-            self.font_size,
-            self.scale_factor,
-            self.font_family,
-            self.line_height,
-            self.padding,
-        );
+        let geometry = self.geometry(bounds);
         let Some(widget_clip) = bounds.intersection(viewport) else {
             self.handle.acknowledge_redraw(snapshot.generation);
             return;
@@ -3491,8 +3526,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
                     );
                 }
             });
-            if let Some(bar) = TerminalScrollbar::new(bounds, snapshot.scroll)
-                .filter(|_| TerminalScrollbar::visible(snapshot.scroll, self.model_focused))
+            if let Some(bar) =
+                TerminalScrollbar::new(self.scrollbar_bounds(bounds), snapshot.scroll)
+                    .filter(|_| TerminalScrollbar::visible(snapshot.scroll, self.model_focused))
             {
                 renderer.fill_quad(
                     renderer::Quad {
@@ -3537,19 +3573,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
     ) -> mouse::Interaction {
         let snapshot = self.current_snapshot();
         if self.model_focused
-            && TerminalScrollbar::new(layout.bounds(), snapshot.scroll)
+            && TerminalScrollbar::new(self.scrollbar_bounds(layout.bounds()), snapshot.scroll)
                 .is_some_and(|bar| cursor.is_over(bar.track))
         {
             return mouse::Interaction::Pointer;
         }
-        let geometry = TerminalGeometry::new(
-            layout.bounds(),
-            self.font_size,
-            self.scale_factor,
-            self.font_family,
-            self.line_height,
-            self.padding,
-        );
+        let geometry = self.geometry(layout.bounds());
         if let Some(position) = geometry.cursor_position(cursor) {
             let cell = Self::cell_at(&snapshot, geometry, position);
             if opens_links(&tree.state.downcast_ref::<WidgetState>().modifiers)
