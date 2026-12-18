@@ -519,9 +519,7 @@ pub(in crate::host) fn authenticate(
     // A peer capability acts only on the connection whose proof it answered.
     if super::super::device_trust::is_peer_capability(authority)
         && !host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .peers
+            .peers()
             .issued_to(authority.token().unwrap_or_default(), client_id)
     {
         return Err(denied(
@@ -578,13 +576,13 @@ fn require_external_peer(requires_authority: bool) -> Result<(), ProtocolError> 
 fn connection_authority(host: &SharedHost, client_id: ClientId) -> Result<Standing, ProtocolError> {
     // A linked computer's connection whose capability lapsed or was revoked
     // is closing; until it has, it may do nothing, not even prove itself.
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.peers.ended(client_id) {
+    if host.peers().ended(client_id) {
         return Err(denied(super::super::device_trust::ended()));
     }
-    if state.peers.relays(client_id) {
+    if host.peers().relays(client_id) {
         return Err(denied(RELAY_REFUSAL));
     }
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
     Ok((
         state.agent_clients.get(&client_id).copied(),
         state.client_requires_session_authority(client_id),
@@ -1359,12 +1357,9 @@ fn own_peer_request(host: &SharedHost, client_id: ClientId, request: &ClientRequ
     else {
         return false;
     };
-    authority.token().is_some_and(|token| {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .peers
-            .issued_to(token, client_id)
-    })
+    authority
+        .token()
+        .is_some_and(|token| host.peers().issued_to(token, client_id))
 }
 
 /// Whether `request` presents a peer capability issued to another

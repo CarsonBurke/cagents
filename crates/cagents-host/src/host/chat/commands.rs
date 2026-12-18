@@ -606,8 +606,7 @@ pub(super) fn prepare_resume_with_queue(
     let mut queued = None;
     let prepared = prepare_resume(host, source, origin, Some(&mut queued), false);
     let bytes = queued.as_ref().map(queue_transfer::encode).transpose()?;
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let transfers = &mut state.exited_queue_transfers;
+    let transfers = host.exited_queue_transfers();
     transfers.remove(client);
     let queued = bytes
         .map(|bytes| transfers.begin(client, id, bytes, Instant::now()))
@@ -827,7 +826,7 @@ pub(super) fn completed_queue_page(
     let Some(bytes) = bytes else {
         return Ok(None);
     };
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let same_source = match used_resident {
         Some((instance, handle)) => {
             state
@@ -884,7 +883,7 @@ pub(super) fn retired_queue_attestation_page(
         return Ok(None);
     };
     let bytes = queue_transfer::encode(&queue)?;
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let state = host.lock().unwrap_or_else(|p| p.into_inner());
     validate_proof(source.proof.as_ref(), state.proof())?;
     if state.shutting_down || state.chats.contains_key(&source.id) {
         return Err(retryable_unavailable(
@@ -1007,11 +1006,13 @@ pub(super) fn process_inner(
             receipt,
             offset,
         } => {
-            let page = host
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .exited_queue_transfers
-                .read(client, source, receipt, offset, Instant::now())?;
+            let page = host.exited_queue_transfers().read(
+                client,
+                source,
+                receipt,
+                offset,
+                Instant::now(),
+            )?;
             Ok(ServerResponse::ChatExitedQueuePage { source, page })
         }
         ClientRequest::ChatQueueRecipientScope { session } => {

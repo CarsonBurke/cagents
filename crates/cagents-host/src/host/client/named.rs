@@ -64,12 +64,7 @@ pub(super) fn serve(
     }
     let capability = frame.capability().filter(|&name| negotiated.contains(name));
     // A connection that relays a linked computer's mail may do nothing else.
-    if capability != Some(crate::device_trust::Relay::CAPABILITY)
-        && host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .peers
-            .relays(client_id)
+    if capability != Some(crate::device_trust::Relay::CAPABILITY) && host.peers().relays(client_id)
     {
         return push_error(
             delivery,

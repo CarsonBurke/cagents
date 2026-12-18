@@ -943,11 +943,7 @@ fn leave_as(
     let registry = registry(host)?;
     let now = super::now();
     // The linked computers that take their sessions' mail now.
-    let relayed_peers = host
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .peers
-        .relayed_peers();
+    let relayed_peers = host.peers().relayed_peers();
     let (message, reach, recipient) = {
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let model = registry.model()?;

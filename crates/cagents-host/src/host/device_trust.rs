@@ -53,6 +53,66 @@ pub(crate) struct Peers {
     reaper: Option<std::thread::Thread>,
 }
 
+/// Leaf-locked handle to the host's [`Peers`], shared between `HostLock` and
+/// `HostState` so capability verification, relay checks, challenges, and
+/// steady-state lease reaping do not serialize on `HostMutex<HostState>`.
+///
+/// Lock order: if both `HostMutex<HostState>` and this lock are held (such as
+/// during peer revocation, authentication, or client disconnect),
+/// `HostMutex<HostState>` is always acquired first.
+#[derive(Clone, Default)]
+pub(crate) struct SharedPeers(Arc<Mutex<Peers>>);
+
+impl SharedPeers {
+    pub(in crate::host) fn lock(&self) -> std::sync::MutexGuard<'_, Peers> {
+        self.0.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn disconnect(&self, client: ClientId) {
+        self.lock().disconnect(client);
+    }
+
+    pub(in crate::host) fn ended(&self, client: ClientId) -> bool {
+        self.lock().ended(client)
+    }
+
+    pub(in crate::host) fn relays(&self, client: ClientId) -> bool {
+        self.lock().relays(client)
+    }
+
+    pub(in crate::host) fn issued_to(&self, token: &str, client: ClientId) -> bool {
+        self.lock().issued_to(token, client)
+    }
+
+    pub(in crate::host) fn relayed_peers(&self) -> std::collections::BTreeSet<uuid::Uuid> {
+        self.lock().relayed_peers()
+    }
+
+    pub(in crate::host) fn has_connection(&self, client: ClientId) -> bool {
+        self.lock().connections.contains_key(&client)
+    }
+
+    pub(crate) fn lineage(&self, token: &str) -> Option<Lineage> {
+        self.lock().lineage(token)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn issue(
+        &self,
+        client: ClientId,
+        peer: uuid::Uuid,
+        lineage: Lineage,
+        ceiling: Ceiling,
+    ) -> String {
+        self.lock().issue(client, peer, lineage, ceiling)
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn lapse_now(&self, client: ClientId) {
+        self.lock().lapse_now(client);
+    }
+}
+
 struct Capability {
     token: String,
     peer: uuid::Uuid,
@@ -265,8 +325,8 @@ fn close(queues: Vec<Arc<DeliveryQueue>>) {
 
 /// Starts the thread that closes connections as their capabilities lapse,
 /// unless it is running. It runs only while a capability is live.
-fn watch_lapses(host: &SharedHost, state: &mut HostState) {
-    if state.peers.reaper.is_some() {
+fn watch_lapses(host: &SharedHost, peers: &mut Peers) {
+    if peers.reaper.is_some() {
         return;
     }
     let weak = Arc::downgrade(host);
@@ -274,7 +334,7 @@ fn watch_lapses(host: &SharedHost, state: &mut HostState) {
         .name("cagentsd-device-capabilities".into())
         .spawn(move || reap(&weak))
     {
-        Ok(handle) => state.peers.reaper = Some(handle.thread().clone()),
+        Ok(handle) => peers.reaper = Some(handle.thread().clone()),
         // Every use still checks a capability's lifetime; only the prompt
         // close of an idle connection is lost.
         Err(error) => tracing::warn!(%error, "cannot watch device capabilities lapse"),
@@ -286,19 +346,23 @@ fn reap(host: &Weak<HostLock>) {
         let Some(shared) = host.upgrade() else {
             return;
         };
-        let next = {
-            let mut state = shared.lock().unwrap_or_else(|p| p.into_inner());
-            let (lapsed, next) = state.peers.lapse(Instant::now());
-            let lapsed = queues(&state, &lapsed);
+        let (lapsed, next) = {
+            let mut peers = shared.peers().lock();
+            let (lapsed, next) = peers.lapse(Instant::now());
             if next.is_none() {
-                // Decided under the lock, so a capability issued after this
-                // starts a new watcher.
-                state.peers.reaper = None;
+                // Decided under the peers lock, so a capability issued after
+                // this starts a new watcher.
+                peers.reaper = None;
             }
-            drop(state);
-            close(lapsed);
-            next
+            (lapsed, next)
         };
+        if !lapsed.is_empty() {
+            let delivery = {
+                let state = shared.lock().unwrap_or_else(|p| p.into_inner());
+                queues(&state, &lapsed)
+            };
+            close(delivery);
+        }
         drop(shared);
         let Some(next) = next else {
             return;
@@ -325,10 +389,9 @@ pub(crate) fn peer_ceiling(
     if !token.starts_with(CAPABILITY_PREFIX) {
         return None;
     }
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let peers = host.peers().lock();
     Some(
-        state
-            .peers
+        peers
             .live(token)
             .map(|capability| capability.ceiling.clone())
             .ok_or_else(ended),
@@ -350,10 +413,8 @@ pub(crate) fn peer_origin(
     if !token.starts_with(CAPABILITY_PREFIX) {
         return None;
     }
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
     Some(
-        state
-            .peers
+        host.peers()
             .lineage(token)
             .map(|parent| Origin::Child { parent })
             .ok_or_else(ended),
@@ -631,8 +692,8 @@ pub(in crate::host) fn process_with(
         let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
         let reply = apply_at(path, request)?;
         let revoked = ended.map(|peer| {
-            let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let clients = state.peers.revoke(peer);
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            let clients = state.peers.lock().revoke(peer);
             queues(&state, &clients)
         });
         (reply, revoked)
@@ -681,17 +742,13 @@ pub(crate) fn challenge(
     host: &SharedHost,
     client: ClientId,
 ) -> Result<[u8; SECRET_BYTES], ProtocolError> {
-    host.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .peers
-        .challenge(client)
-        .map_err(|error| {
-            ProtocolError::new(
-                ProtocolErrorCode::Internal,
-                format!("could not make a challenge: {error}"),
-                false,
-            )
-        })
+    host.peers().lock().challenge(client).map_err(|error| {
+        ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            format!("could not make a challenge: {error}"),
+            false,
+        )
+    })
 }
 
 /// Checks a linked computer's proof for the challenge `client` was sent and
@@ -722,9 +779,8 @@ pub(in crate::host) fn authenticate_at(
     proof: &[u8; SECRET_BYTES],
 ) -> Result<Authority, ProtocolError> {
     let nonce = host
+        .peers()
         .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .peers
         .take_challenge(client)
         .ok_or_else(|| denied("Ask for a challenge before presenting a device proof"))?;
     // Held until the capability is issued, so forgetting or re-keying the
@@ -746,9 +802,10 @@ pub(in crate::host) fn authenticate_at(
     // it also authenticates with the capability, so it is admitted only to
     // what a session may do.
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    let mut peers = host.peers().lock();
     // A connection whose capability ended while this proof was on its way is
     // closing; a proof must not revive it.
-    if state.peers.ended(client) {
+    if peers.ended(client) {
         return Err(denied(ended()));
     }
     match state.agent_clients.get(&client) {
@@ -761,8 +818,9 @@ pub(in crate::host) fn authenticate_at(
             state.agent_clients.insert(client, lineage);
         }
     }
-    let token = state.peers.issue(client, peer, lineage, ceiling);
-    watch_lapses(host, &mut state);
+    let token = peers.issue(client, peer, lineage, ceiling);
+    watch_lapses(host, &mut peers);
+    drop(peers);
     let authority = Authority::session(token);
     // What the connection types into a terminal is held to the session's
     // ceiling, as on a local session's own connection.
@@ -798,11 +856,11 @@ pub(in crate::host) fn authenticate_relay_at(
     proof: &[u8; SECRET_BYTES],
 ) -> Result<(), ProtocolError> {
     let nonce = {
-        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
         // Only a daemon relays, over a connection of the person's own: never
         // one that acts for a session, here or on a linked computer.
         if state.agent_clients.contains_key(&client)
-            || state.peers.connections.contains_key(&client)
+            || state.peers.has_connection(client)
             || state.client_requires_session_authority(client)
         {
             return Err(denied(
@@ -811,6 +869,7 @@ pub(in crate::host) fn authenticate_relay_at(
         }
         state
             .peers
+            .lock()
             .take_challenge(client)
             .ok_or_else(|| denied("Ask for a challenge before presenting a device proof"))?
     };
@@ -827,12 +886,11 @@ pub(in crate::host) fn authenticate_relay_at(
     if !crate::device_trust::verify_relay(&key, &nonce, peer, proof) {
         return Err(denied("The device proof is not valid"));
     }
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.peers.ended(client) {
+    let mut peers = host.peers().lock();
+    if peers.ended(client) {
         return Err(denied(ended()));
     }
-    if state
-        .peers
+    if peers
         .relays
         .get(&client)
         .is_some_and(|relay| relay.peer != peer)
@@ -841,7 +899,7 @@ pub(in crate::host) fn authenticate_relay_at(
             "This connection already relays for another computer",
         ));
     }
-    state.peers.issue_relay(client, peer);
+    peers.issue_relay(client, peer);
     Ok(())
 }
 

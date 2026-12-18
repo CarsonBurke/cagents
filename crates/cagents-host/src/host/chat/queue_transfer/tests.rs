@@ -50,7 +50,7 @@ fn the_daemon_rejects_a_queue_page_from_another_daemons_proof() {
         boot_id: "fixture-boot".into(),
         host_incarnation: "current-incarnation".into(),
     };
-    let mut host = HostState::new(proof.clone());
+    let host = HostState::new(proof.clone());
     let first = host
         .exited_queue_transfers
         .begin(
@@ -1225,4 +1225,56 @@ fn exited_queue_archive_and_predecessor_commit_do_not_block_on_host_mutex() {
     done_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("exited_queue_archive and predecessor commit must not block on HostMutex");
+}
+
+#[test]
+fn lifted_queue_and_inventory_transfers_do_not_block_on_host_mutex() {
+    use crate::terminal_ipc::{PROTOCOL_VERSION, ServerResponse};
+    use std::sync::Arc;
+
+    let host = crate::host::service::test_host();
+    let client_id = 77;
+    let source = TerminalId::new();
+    let first = host
+        .exited_queue_transfers()
+        .begin(
+            client_id,
+            source,
+            vec![7; EXITED_QUEUE_PAGE_BYTES + 8],
+            Instant::now(),
+        )
+        .unwrap();
+
+    // Hold HostMutex<HostState> on this thread while verifying that paging
+    // retired queues and formatting chat inventory replies never acquire it.
+    let _guard = host.lock().unwrap();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let host_clone = Arc::clone(&host);
+    std::thread::spawn(move || {
+        let next = host_clone
+            .exited_queue_transfers()
+            .read(
+                client_id,
+                source,
+                first.receipt,
+                EXITED_QUEUE_PAGE_BYTES as u32,
+                Instant::now(),
+            )
+            .unwrap();
+        assert_eq!(next.bytes.len(), 8);
+        let reply = crate::host::chat::inventory::reply(
+            &host_clone,
+            client_id,
+            PROTOCOL_VERSION,
+            host_clone.proof(),
+            1,
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(matches!(reply, ServerResponse::ChatListed { sessions } if sessions.is_empty()));
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("queue and inventory transfers must not block on HostMutex");
 }
