@@ -81,6 +81,7 @@ FIXTURE_HOME_HELPERS = ("scripts/fixture_home.py", "tests/fixtures/lib/fixture-h
 # What the update rehearsal's suites load from scripts/, and the fixtures its
 # private user runs in place of providers and GitHub.
 REHEARSAL_SCRIPTS = (*FIXTURE_HOME_HELPERS, "scripts/rehearse-update", "scripts/git-ancestry.sh", "scripts/native_slots.py",
+                     "scripts/script_loader.py",
                      *(f"scripts/rehearse_update_{module}.py" for module in (
                          "records", "run", "restart", "fault", "standby_fault", "pty", "driver", "queued", "carried", "reviewer")))
 REHEARSAL_FIXTURES = tuple(f"tests/fixtures/{fixture}" for fixture in (
@@ -140,12 +141,15 @@ JOBS = (
         Suite("memory limit", "tests/memory_capped.py", sources=("scripts/memory-capped",)),
         Suite("workload time limit", "tests/bounded.py", sources=("scripts/bounded",)),
         Suite("focused lib tests", "tests/test_lib.py",
-              sources=("scripts/test-lib", "scripts/cargo_build_layout.py", "mise.toml")),
+              sources=("scripts/test-lib", "scripts/cargo_build_layout.py", "scripts/lane_manifest.py", "mise.toml")),
         Suite("lane isolation", "tests/check_lane_isolation.py",
               sources=("scripts/check-lane-isolation", "scripts/lane_manifest.py", "mise.toml")),
         Suite("lane manifest", "tests/lane_manifest.py",
-              sources=("scripts/lane_manifest.py", "mise.toml", "scripts/main-build-sentinel",
-                       "scripts/check-lane-isolation", "scripts/test-lib")),
+              sources=("scripts/lane_manifest.py", "scripts/script_loader.py", "mise.toml",
+                       "scripts/main-build-sentinel", "scripts/check-lane-isolation", "scripts/test-lib")),
+        Suite("script loader", "tests/script_loader.py",
+              sources=("scripts/script_loader.py", "scripts/lane_manifest.py", "scripts/main-build-sentinel",
+                       "scripts/land-pr")),
         Suite("HOST test helper", "tests/cargo_host_test_helper.py",
               sources=("scripts/cargo-host-test-helper.py", "scripts/cargo_artifacts.py", "scripts/cargo-offload",
                        "scripts/cargo_lease_timing.py")),
@@ -286,9 +290,11 @@ JOBS = (
         Suite("GitHub request telemetry", "tests/gh-observe.py", sources=("scripts/gh-observe",)),
         Suite("GitHub request coordination", "tests/gh-coordinate.py", sources=("scripts/gh-coordinate.py",)),
         Suite("pull request landing", "tests/land_pr.py",
-              sources=("scripts/land-pr", "scripts/check-older-clients", "scripts/main-build-sentinel")),
+              sources=("scripts/land-pr", "scripts/check-older-clients", "scripts/main-build-sentinel",
+                       "scripts/script_loader.py")),
         Suite("main test sentinel reads", "tests/gh_test_sentinel.py",
               sources=("scripts/gh-test-sentinel", "scripts/gh-pr-status", "scripts/main-build-sentinel",
+                       "scripts/script_loader.py",
                        "scripts/cargo_artifacts.py")),
         Suite("output token counts", "tests/output_tokens.py", sources=("scripts/output-tokens",)),
         Suite("screenshot privacy and publishing", "tests/pr_screenshots.py", sources=("scripts/pr-screenshots",)),

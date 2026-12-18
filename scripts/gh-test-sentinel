@@ -20,8 +20,6 @@ own shared two-minute record, and remembered.
 """
 import argparse
 import contextlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -30,13 +28,13 @@ import sys
 from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import script_loader
 
 
 def module(name, file):
-    loader = importlib.machinery.SourceFileLoader(name, str(HERE / file))
-    loaded = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(loaded)
-    return loaded
+    return script_loader.load_sibling(__file__, name, file, register=False)
 
 
 status = module("gh_pr_status", "gh-pr-status")
