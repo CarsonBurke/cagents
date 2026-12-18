@@ -12,13 +12,13 @@ See docs/development.md#feature-boundaries.
 """
 
 import argparse
-import shlex
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import lane_manifest
 
 # The packages each lane must never resolve, with what they stand for.
 GHOSTTY = {"ghostty-vt-sys": "Ghostty"}
@@ -74,11 +74,10 @@ ROOT_UI_FORBIDDEN = {
 
 
 def lanes(root):
-    variables = tomllib.loads((root / "mise.toml").read_text())["vars"]
-    missing = set(FORBIDDEN) - set(variables)
-    if missing:
-        sys.exit(f"check-lane-isolation: mise.toml has no lane {', '.join(sorted(missing))}")
-    return {lane: shlex.split(variables[lane]) for lane in FORBIDDEN}
+    try:
+        return lane_manifest.lane_arguments(root, list(FORBIDDEN))
+    except KeyError as error:
+        sys.exit(f"check-lane-isolation: {error.args[0]}")
 
 
 def cargo_tree(cargo, root, selection, *extra, stderr=subprocess.PIPE):

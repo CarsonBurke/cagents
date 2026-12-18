@@ -29,6 +29,7 @@
   "workload time limit": 7,
   "focused lib tests": 37,
   "lane isolation": 4,
+  "lane manifest": 1,
   "HOST test helper": 9,
   "main build sentinel": 58,
   "release prebuild": 10,
