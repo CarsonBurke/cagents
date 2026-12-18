@@ -153,6 +153,10 @@ impl Bounds {
 
 pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     let limit = arguments.limit;
+    let filter = cagents::agent_execution::topology::SessionFilter {
+        provider: arguments.provider,
+        attention: arguments.attention,
+    };
     if let Some(channel) = arguments.channel {
         let channel =
             if channel.is_empty() {
@@ -162,10 +166,16 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                     AppError::new("target", format!("{channel} is not a channel UUID"))
                 })?)
             };
-        return members(channel, arguments.all, limit, &arguments.fields.fields);
+        return members(
+            channel,
+            arguments.all,
+            limit,
+            filter,
+            &arguments.fields.fields,
+        );
     }
     let containing = !arguments.all && arguments.project.is_none();
-    let (scope, again) = if arguments.all {
+    let (scope, mut again) = if arguments.all {
         (Scope::All, "ls --all".to_owned())
     } else if let Some(project) = arguments.project {
         let again = format!(
@@ -176,6 +186,12 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     } else {
         (Scope::Containing(current_directory()?), "ls".to_owned())
     };
+    if let Some(provider) = filter.provider {
+        again.push_str(&format!(" --provider {}", provider.executable()));
+    }
+    if filter.attention {
+        again.push_str(" --attention");
+    }
     let selected = &arguments.fields.fields;
     // The daemon leaves sessions only `--all` shows out of this read, and
     // says how many.
@@ -184,7 +200,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     else {
         return Err(unexpected_reply());
     };
-    let directory = listing.context.into_sessions();
+    let directory = filter.filter_sessions(listing.context.into_sessions());
     if arguments.tree {
         let topology = cagents::agent_execution::topology::build_topology(&directory);
         let scope_word = fields::word(&directory.scope);
@@ -599,16 +615,9 @@ fn beside(directory: &Sessions) -> impl Fn(&Entry) -> bool + '_ {
 /// needs attention; working ones; peers `beside` the caller; then the rest.
 /// A session that has exited is held up by nothing, however it ended.
 fn urgency(member: &Member, beside: &impl Fn(&Entry) -> bool) -> u8 {
-    use cagents::agent_execution::State;
     let entry = &member.session;
     let live = !member.exited;
-    let held = live
-        && (member.limit.is_some()
-            || member.failure.is_some()
-            || entry.state.waits_on_user()
-            || entry.delegation.as_ref().is_some_and(|delegation| {
-                matches!(delegation.run_state, Some(State::Waiting | State::Failed))
-            }));
+    let held = cagents::agent_execution::topology::member_needs_attention(member);
     match entry.relation {
         Relation::Myself => 0,
         Relation::Parent | Relation::Child => 1,
@@ -1040,6 +1049,7 @@ fn members(
     channel: Option<ChannelId>,
     answerers: bool,
     limit: Option<usize>,
+    filter: cagents::agent_execution::topology::SessionFilter,
     selected: &[String],
 ) -> Result<CommandOutput, AppError> {
     let (DaemonListing::Members(members), answerers_left_out) =
@@ -1047,6 +1057,7 @@ fn members(
     else {
         return Err(unexpected_reply());
     };
+    let members = filter.filter_members(members);
     let now = now_ms();
     let mut again = match channel {
         Some(channel) => format!("ls --channel {channel}"),
@@ -1054,6 +1065,12 @@ fn members(
     };
     if answerers {
         again.push_str(" --all");
+    }
+    if let Some(provider) = filter.provider {
+        again.push_str(&format!(" --provider {}", provider.executable()));
+    }
+    if filter.attention {
+        again.push_str(" --attention");
     }
     Ok(listing_output(
         "sessions",
@@ -3444,5 +3461,40 @@ pub(super) mod tests {
         assert!(rollup.contains("ctx 90.0k (max 50%)"));
         assert!(rollup.contains("cagents"));
         assert!(rollup.contains("feat"));
+    }
+
+    #[test]
+    fn ls_grammar_accepts_provider_and_attention_filters_across_views() {
+        use clap::Parser;
+        let cli = cagents::control::grammar::Cli::try_parse_from([
+            "cagents",
+            "ls",
+            "--provider",
+            "claude",
+            "--attention",
+            "--tree",
+        ])
+        .expect("parse ls --provider claude --attention --tree");
+        let cagents::control::grammar::TopCommand::Sessions(args) = cli.command else {
+            panic!("expected Sessions command");
+        };
+        assert_eq!(args.provider, Some(cagents::agent::Provider::Claude));
+        assert!(args.attention);
+        assert!(args.tree);
+
+        let cli = cagents::control::grammar::Cli::try_parse_from([
+            "cagents",
+            "ls",
+            "--provider",
+            "codex",
+            "--rollup",
+        ])
+        .expect("parse ls --provider codex --rollup");
+        let cagents::control::grammar::TopCommand::Sessions(args) = cli.command else {
+            panic!("expected Sessions command");
+        };
+        assert_eq!(args.provider, Some(cagents::agent::Provider::Codex));
+        assert!(!args.attention);
+        assert!(args.rollup);
     }
 }
