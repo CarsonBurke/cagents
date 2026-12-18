@@ -19,6 +19,12 @@ pub struct SessionsArgs {
     /// 0 for all of them. [default: 20; with --json or --fields, all]
     #[arg(long, value_name = "N")]
     pub limit: Option<usize>,
+    /// Show parent-to-child session lineages as a tree.
+    #[arg(long, conflicts_with_all = ["rollup", "fields"])]
+    pub tree: bool,
+    /// Show per-project and per-worktree session and context usage rollups.
+    #[arg(long, conflicts_with_all = ["tree", "fields", "limit"])]
+    pub rollup: bool,
     #[command(flatten)]
     pub fields: FieldsArgs,
 }
