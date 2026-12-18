@@ -2552,11 +2552,34 @@ impl Cagents {
         if !self.card_holds_keyboard(card) {
             return None;
         }
-        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
-            return None;
+        let runtime = match self.cards.get(&card)? {
+            CardRuntime::Chat(runtime) => runtime,
+            // A file pane showing an image copies it, every pixel, with the
+            // chord a viewer does.
+            CardRuntime::Repository(runtime) if runtime.shown_image().is_some() => {
+                return self.pane_file_image_key(card, event);
+            }
+            CardRuntime::PullRequests(pane) if pane.runtime.shown_image().is_some() => {
+                return self.pane_file_image_key(card, event);
+            }
+            _ => return None,
         };
         runtime.image_viewer.as_ref()?;
         self.image_key(ViewerHost::Pane(runtime.target), event)
+    }
+    /// Ctrl+C over the image file pane `card` shows; other keys are the
+    /// pane's.
+    fn pane_file_image_key(
+        &mut self,
+        card: CardId,
+        event: &iced::keyboard::Event,
+    ) -> Option<(Task<Message>, Projection)> {
+        let repeat = cagents_ui_kit::image_clipboard::copy_press(event)?;
+        Some(if repeat {
+            (Task::none(), Projection::Unchanged)
+        } else {
+            (self.copy_pane_image(card), Projection::Full)
+        })
     }
     /// What `event` does in the open viewer `host`: Left and Right browse,
     /// Ctrl+C copies the image shown, Ctrl+=, Ctrl+- and Ctrl+0 zoom in, out
@@ -2572,7 +2595,6 @@ impl Cagents {
             key,
             physical_key,
             modifiers,
-            repeat,
             ..
         } = event
         else {
@@ -2590,6 +2612,17 @@ impl Cagents {
             // The toolbar shows the new zoom.
             return Some((task, Projection::Full));
         }
+        if let Some(repeat) = cagents_ui_kit::image_clipboard::copy_press(event) {
+            // A held chord copies once, and nothing is copied while the
+            // picture is still being read.
+            return Some(match image {
+                Some(image) if !repeat => (
+                    self.image_command(image, ImageCommand::Copy),
+                    Projection::Full,
+                ),
+                _ => (Task::none(), Projection::Unchanged),
+            });
+        }
         let plain = modifiers.is_empty();
         match key {
             Key::Named(Named::Escape) if plain && matches!(host, ViewerHost::Pane(_)) => Some((
@@ -2603,28 +2636,6 @@ impl Cagents {
                     .unwrap_or_else(Task::none);
                 // Stepping through the gallery changes only the viewer.
                 Some((read, Projection::Unchanged))
-            }
-            // Layout-independent, like the other primary-modifier chords.
-            Key::Character(_)
-                if crate::settings::primary_alone(
-                    modifiers.control(),
-                    modifiers.alt(),
-                    modifiers.logo(),
-                ) && !modifiers.shift()
-                    && crate::interaction::latin_key(key, *physical_key) == Some('c') =>
-            {
-                // A held chord copies once.
-                if *repeat {
-                    return Some((Task::none(), Projection::Unchanged));
-                }
-                // Nothing is copied while the picture is still being read.
-                Some(match image {
-                    Some(image) => (
-                        self.image_command(image, ImageCommand::Copy),
-                        Projection::Full,
-                    ),
-                    None => (Task::none(), Projection::Unchanged),
-                })
             }
             _ => None,
         }

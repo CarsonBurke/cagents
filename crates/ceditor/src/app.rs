@@ -390,6 +390,8 @@ pub enum Message {
     Scale(f32),
     SettingsSaved(Result<(), String>),
     FileRevealed(Result<cagents_ui_kit::file_manager::RevealOutcome, String>),
+    /// A tab's image encoded for Copy image, by the copy it was for.
+    ImageEncoded(u64, Result<cagents_ui_kit::image_clipboard::Png, String>),
     Lsp(u64, Option<LspEvent>),
     OperationRecovery(cagents_ui_kit::operation_recovery::Action),
     Complete,
@@ -833,6 +835,9 @@ pub struct Editor {
     quick_open_generation: u64,
     notice: Option<String>,
     clipboard_read_failed: bool,
+    /// The newest copy to the clipboard, so an image still being encoded
+    /// doesn't replace what was copied after it.
+    clipboard_copy: u64,
     notices_open: bool,
     file_dialog: Option<FileOperationDialog>,
     checkout_dialog: Option<checkout::Dialog>,

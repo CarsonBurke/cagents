@@ -106,6 +106,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::ApplyDiffMode { .. }
                 | RepositoryAction::ApplyDiffBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
+                | RepositoryAction::CopyImage { .. }
         ) {
             self.toolbar_overflow_open = false;
         }
@@ -131,6 +132,7 @@ impl RepositoryRuntime {
                 Task::none()
             }
             RepositoryAction::NewTerminal { .. }
+            | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => self.clipboard(card, op),
             RepositoryAction::ClipboardPasteRead { identity, text } => {

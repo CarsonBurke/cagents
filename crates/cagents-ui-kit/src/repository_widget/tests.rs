@@ -14793,18 +14793,22 @@ fn find_is_unavailable_over_a_diagram_preview() {
 
 /// The accessible names of the toolbar's always-visible controls.
 fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
+    element_labels(selected_file_toolbar(card, runtime).expect("a selected file has a toolbar"))
+}
+
+/// The accessible names in `element`, laid out at a desktop pane's size.
+fn element_labels(mut element: Element<'_, RepositoryAction>) -> Vec<String> {
     use cosmic::iced::Size;
     use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
     let renderer = headless_renderer();
-    let mut toolbar = selected_file_toolbar(card, runtime).expect("a selected file has a toolbar");
-    let mut tree = Tree::new(toolbar.as_widget());
-    let node = toolbar.as_widget_mut().layout(
+    let mut tree = Tree::new(element.as_widget());
+    let node = element.as_widget_mut().layout(
         &mut tree,
         &renderer,
-        &layout::Limits::new(Size::ZERO, Size::new(1200.0, 160.0)),
+        &layout::Limits::new(Size::ZERO, Size::new(1200.0, 800.0)),
     );
     let nodes =
-        toolbar
+        element
             .as_widget()
             .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
     nodes
@@ -15813,5 +15817,68 @@ fn the_empty_file_hint_names_where_this_window_lists_files() {
     assert_eq!(
         super::view::empty_file_hint(&runtime),
         "Choose a file from the sidebar."
+    );
+}
+
+/// An image in a folder without Git has no comparison, staging or editor to
+/// list behind More, which used to open onto an empty popover and offered no
+/// way to copy the picture, as from another device. Its own controls offer
+/// Copy image now, and a file with nothing behind More has no More.
+#[test]
+fn an_image_offers_copy_image_and_no_empty_more() {
+    use crate::editor::{ImageTile, ReadOnlyReason};
+    let card = CardId::new();
+    let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "chart.png");
+    runtime.directory_only = true;
+    drop(runtime.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "chart.png".into(),
+            content: FileContent::Image {
+                width: 2,
+                height: 1,
+                file_bytes: 70,
+                has_transparency: false,
+                tiles: vec![ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    rgba: vec![255u8; 8].into(),
+                }],
+            },
+        }),
+    }));
+    assert!(runtime.shown_image().is_some());
+    let labels = element_labels(view(card, &runtime));
+    assert!(
+        labels.iter().any(|label| label == "Copy image"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|label| label == "More file actions"),
+        "{labels:?}"
+    );
+    // The application copies it; the pane has nothing of its own to do.
+    drop(runtime.update(RepositoryAction::CopyImage { card }));
+
+    // Over the image's diff, the picture shown is not this one.
+    runtime.source_surface = SourceSurface::Diff;
+    assert!(runtime.shown_image().is_none());
+
+    let (mut binary, identity) = RepositoryRuntime::selection_fixture(card, "blob.bin");
+    binary.directory_only = true;
+    drop(binary.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "blob.bin".into(),
+            content: FileContent::ReadOnly(ReadOnlyReason::Binary),
+        }),
+    }));
+    assert!(binary.shown_image().is_none());
+    let labels = toolbar_labels(card, &binary);
+    assert!(
+        !labels.iter().any(|label| label == "More file actions"),
+        "{labels:?}"
     );
 }

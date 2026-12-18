@@ -100,6 +100,7 @@ impl Application for Editor {
             quick_open_generation: 0,
             notice,
             clipboard_read_failed: false,
+            clipboard_copy: 0,
             notices_open: false,
             file_dialog: None,
             checkout_dialog: None,
@@ -730,6 +731,19 @@ impl Application for Editor {
                     {
                         return Task::none();
                     }
+                    if matches!(
+                        &action,
+                        RepositoryAction::Clipboard {
+                            op: cagents_ui_kit::repository_widget::ClipboardOp::Copy
+                                | cagents_ui_kit::repository_widget::ClipboardOp::Cut,
+                            ..
+                        } | RepositoryAction::CopyDiagnostic { .. }
+                    ) {
+                        self.clipboard_copy += 1;
+                    }
+                    if let RepositoryAction::CopyImage { card } = action {
+                        return self.copy_image(card);
+                    }
                     if let RepositoryAction::Save { card, .. } = &action
                         && self.tab(*card).is_some_and(|tab| self.tab_is_untitled(tab))
                     {
@@ -1258,19 +1272,24 @@ impl Application for Editor {
                                         )
                                     })
                                 }
-                                FileCommand::CopyPath => iced::clipboard::write(
-                                    tab.runtime
+                                FileCommand::CopyPath => {
+                                    let full = tab
+                                        .runtime
                                         .descriptor
                                         .worktree
                                         .join(path.as_path())
                                         .to_string_lossy()
-                                        .into_owned(),
-                                )
-                                .map(cosmic::Action::App),
-                                FileCommand::CopyRelativePath => iced::clipboard::write(
-                                    path.as_path().to_string_lossy().into_owned(),
-                                )
-                                .map(cosmic::Action::App),
+                                        .into_owned();
+                                    self.clipboard_copy += 1;
+                                    iced::clipboard::write(full).map(cosmic::Action::App)
+                                }
+                                FileCommand::CopyRelativePath => {
+                                    self.clipboard_copy += 1;
+                                    iced::clipboard::write(
+                                        path.as_path().to_string_lossy().into_owned(),
+                                    )
+                                    .map(cosmic::Action::App)
+                                }
                                 FileCommand::Rename | FileCommand::CopyFile => self
                                     .begin_file_operation(
                                         id,
@@ -1737,6 +1756,15 @@ impl Application for Editor {
                     self.set_ui_scale(scale);
                     Task::batch([self.save_settings(false), self.appearance()])
                 }
+                Message::ImageEncoded(copy, _) if copy != self.clipboard_copy => Task::none(),
+                Message::ImageEncoded(_, Ok(png)) => {
+                    self.notice = Some("Copied image".into());
+                    iced::clipboard::write_data(png).map(cosmic::Action::App)
+                }
+                Message::ImageEncoded(_, Err(error)) => {
+                    self.notice = Some(format!("Could not copy the image: {error}"));
+                    Task::none()
+                }
                 Message::FileRevealed(result) => {
                     self.notice = match result {
                         Ok(cagents_ui_kit::file_manager::RevealOutcome::Selected) => {
@@ -1909,6 +1937,9 @@ impl Application for Editor {
                         return Task::none();
                     }
                     if let Some(task) = self.handle_find_key(&event, captured) {
+                        return task;
+                    }
+                    if let Some(task) = self.handle_image_copy_key(&event, captured) {
                         return task;
                     }
                     if let Some(task) = self.handle_shortcut(&event, captured) {

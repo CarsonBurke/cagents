@@ -553,27 +553,30 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     overflow.extend(controls.drain(primary_count..));
     overflow.extend(secondary);
     overflow.extend(language_choice(card, runtime));
-    let more = icon_button(Icon::More, "More file actions")
-        .id(toolbar_overflow_id(card))
-        .selected(runtime.toolbar_overflow_open)
-        .on_press(RepositoryAction::ToggleToolbarOverflow { card });
-    controls.push(crate::ui_controls::popover(
-        more,
-        runtime.toolbar_overflow_open.then(|| {
-            widget::container(
-                widget::column::with_children(overflow)
-                    .spacing(crate::design::TOOLBAR_GROUP_SPACING),
-            )
-            .padding(crate::design::TOOLBAR_INSET)
-            .into()
-        }),
-        widget::popover::Position::Bottom,
-        crate::ui_controls::Close::new(
-            RepositoryAction::CloseToolbarOverflow { card },
-            toolbar_overflow_id(card),
-            move |opener| RepositoryAction::DismissToolbarOverflow { card, opener },
-        ),
-    ));
+    // A More that opens onto nothing would only look broken.
+    if !overflow.is_empty() {
+        let more = icon_button(Icon::More, "More file actions")
+            .id(toolbar_overflow_id(card))
+            .selected(runtime.toolbar_overflow_open)
+            .on_press(RepositoryAction::ToggleToolbarOverflow { card });
+        controls.push(crate::ui_controls::popover(
+            more,
+            runtime.toolbar_overflow_open.then(|| {
+                widget::container(
+                    widget::column::with_children(overflow)
+                        .spacing(crate::design::TOOLBAR_GROUP_SPACING),
+                )
+                .padding(crate::design::TOOLBAR_INSET)
+                .into()
+            }),
+            widget::popover::Position::Bottom,
+            crate::ui_controls::Close::new(
+                RepositoryAction::CloseToolbarOverflow { card },
+                toolbar_overflow_id(card),
+                move |opener| RepositoryAction::DismissToolbarOverflow { card, opener },
+            ),
+        ));
+    }
     let actions = widget::row::with_children(controls)
         .spacing(crate::design::TOOLBAR_GROUP_SPACING)
         .align_y(Alignment::Center)
@@ -1126,6 +1129,15 @@ fn image_document_view<'a>(
             "Current image zoom",
         ),
         step(zoom.larger(), Icon::ZoomIn, "Zoom in").into(),
+        icon_button(
+            Icon::Copy,
+            crate::interaction::RichTip::new("Copy image").shortcut(format!(
+                "{}+C",
+                cagents::settings::ModifierNames::CURRENT.primary
+            )),
+        )
+        .on_press(RepositoryAction::CopyImage { card })
+        .into(),
     ];
 
     widget::column::with_children(vec![
@@ -1140,11 +1152,41 @@ fn image_document_view<'a>(
         .align_y(Alignment::Center)
         .width(Length::Fill)
         .into(),
-        image_surface_view(image.clone(), zoom),
+        crate::interaction::context_menu_lazy(image_surface_view(image.clone(), zoom), move || {
+            image_context_menu(card)
+        }),
     ])
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
+}
+
+/// The image's context menu entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CopyImageCommand(CardId);
+
+impl widget::menu::Action for CopyImageCommand {
+    type Message = RepositoryAction;
+
+    fn message(&self) -> RepositoryAction {
+        RepositoryAction::CopyImage { card: self.0 }
+    }
+}
+
+/// Copy image, with the chord that does the same over the focused pane, as
+/// the chat's image menu offers it. Where the clipboard cannot hold image
+/// data, choosing it says why, which a disabled entry could not.
+fn image_context_menu(card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>> {
+    use widget::menu::{Item, KeyBind, key_bind::Modifier};
+    let command = CopyImageCommand(card);
+    let key_binds = HashMap::from([(
+        KeyBind {
+            modifiers: vec![Modifier::Ctrl],
+            key: iced::keyboard::Key::Character("c".into()),
+        },
+        command,
+    )]);
+    widget::menu::items(&key_binds, vec![Item::Button("Copy image", None, command)])
 }
 
 fn image_surface_view(
