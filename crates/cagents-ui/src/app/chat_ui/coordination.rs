@@ -339,6 +339,14 @@ pub(super) fn step_part(place: Option<usize>, name: &str) -> String {
 /// detail is, as `1/open`: each of them opens on its own.
 pub(super) const OPEN_PART: &str = "open";
 
+/// Whether `part` names an individual step's open detail on a multi-step card
+/// (`"{place}/open"`).
+pub(super) fn is_step_open_part(part: &str) -> bool {
+    part.strip_suffix(OPEN_PART)
+        .and_then(|prefix| prefix.strip_suffix('/'))
+        .is_some_and(|place| !place.is_empty() && place.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// The part of a card that its tool call or command, folded beneath its
 /// steps' details, is.
 pub(super) const CALL_PART: &str = "call";
@@ -2397,25 +2405,6 @@ impl Runtime {
         }
     }
 
-    /// Whether a card of several steps has a step open that its item's
-    /// detail does not count, or counts one open that none is. The item's
-    /// detail is open while any of its steps is, as a one-step card's is
-    /// while its row is: that is what prepares the call the open steps fold
-    /// beneath them and keeps their group open around them.
-    pub(super) fn steps_open_differ(&self, item: &chat::Item) -> bool {
-        let Some(coordinated) = self
-            .coordination_for(item)
-            .filter(|coordinated| coordinated.is_card() && coordinated.steps().len() > 1)
-        else {
-            return false;
-        };
-        let open = coordinated
-            .steps()
-            .iter()
-            .any(|step| self.step_open(item, step.place));
-        open != self.row_expanded(item)
-    }
-
     /// What opens or closes the detail of `item`'s step at `place`.
     fn step_toggle(&self, item: &chat::Item, place: Option<usize>) -> Action {
         step_toggle(self.target, self.row_target(item), place)
@@ -2454,10 +2443,22 @@ impl Runtime {
             _ => return None,
         };
         let open = self.row_part_unfolded(item, CALL_PART);
-        let body = self.raw_detail(item, cached, settings);
-        if body.is_empty() {
+        // Only build `raw_detail` widgets when the fold is actually open; while
+        // folded, check emptiness cheaply without allocating view elements.
+        let body: Element<'static, Message> = if open {
+            let rows = self.raw_detail(item, cached, settings);
+            if rows.is_empty() {
+                return None;
+            }
+            widget::column::with_children(rows)
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into()
+        } else if self.has_raw_detail(item, cached) {
+            widget::Space::new().into()
+        } else {
             return None;
-        }
+        };
         let toggle = disclosure::row(
             label.to_owned(),
             label.to_owned(),
@@ -2472,14 +2473,6 @@ impl Runtime {
             )),
         );
         // The toggle keeps its place whether or not the call shows.
-        let body: Element<'static, Message> = if open {
-            widget::column::with_children(body)
-                .spacing(space::S)
-                .width(Length::Fill)
-                .into()
-        } else {
-            widget::Space::new().into()
-        };
         Some(
             widget::column::with_children(vec![toggle, body])
                 .spacing(if open { space::S } else { 0.0 })
@@ -3527,6 +3520,9 @@ impl Runtime {
         step: &Step,
         settings: markdown::Settings,
     ) -> Option<Element<'static, Message>> {
+        if !matches!(step.reading.kind, Kind::Spawn(_)) {
+            return None;
+        }
         if step
             .reading
             .outcome

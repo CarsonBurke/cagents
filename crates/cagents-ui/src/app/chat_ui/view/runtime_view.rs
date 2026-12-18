@@ -1720,8 +1720,22 @@ impl Runtime {
                 }
             }
             // What its agent reported, drawn there from the report's own
-            // document once that is parsed.
-            if self.row_expanded(item)
+            // document once that is parsed, and only while a spawn step that
+            // owns the report is open.
+            let report_shown = match &open {
+                Some(open) => coordinated.steps().iter().enumerate().any(|(place, step)| {
+                    open[place]
+                        && matches!(step.reading.kind, chat::coordination::Kind::Spawn(_))
+                        && step
+                            .reading
+                            .outcome
+                            .run
+                            .as_ref()
+                            .is_none_or(|run| run.result.is_empty())
+                }),
+                None => self.row_expanded(item),
+            };
+            if report_shown
                 && let Some((report, reported)) = self.folded_report(item)
                 && reported.document.is_some()
                 && !reported.placeholder

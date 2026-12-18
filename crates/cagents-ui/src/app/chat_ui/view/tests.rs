@@ -9096,6 +9096,59 @@ fn each_step_of_a_multi_message_card_opens_its_own_detail_and_the_call_folds() {
 }
 
 #[test]
+fn multistep_card_detail_stays_prepared_across_external_item_toggle() {
+    let item = chat::Item {
+        id: "multi-drift".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents send docs-review 'Rebase when you are ready.'\n\
+                      cagents send perf-audit 'The frame-cost fix is in.'"
+                .into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: Some(20),
+            output: "Sent 24aaf6b8 to session 5b1e0c2a \"docs-review\"; it arrives as soon \
+                     as that conversation is idle\nSent 9c0ffee1 to session 7c3d9e41 \
+                     \"perf-audit\"; it arrives as soon as that conversation is idle"
+                .into(),
+        },
+        started_at: None,
+        at: None,
+    };
+    let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
+    let target = runtime.target;
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.cards
+        .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+
+    // Open step 1 and the shared call fold.
+    drop(app.handle_chat_ui(Action::Unfold(
+        target,
+        "multi-drift".into(),
+        "1/open".into(),
+    )));
+    drop(app.handle_chat_ui(Action::Unfold(target, "multi-drift".into(), "call".into())));
+    // An unrelated item-level Toggle (e.g. from group/turn expansion) must not
+    // drop the prepared raw call text while a step remains open.
+    drop(app.handle_chat_ui(Action::Toggle(target, "multi-drift".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
+    assert!(runtime.row_expanded(&item));
+    let cached = &runtime.cache[&item.id];
+    assert!(runtime.has_raw_detail(&item, cached));
+    assert!(
+        cached
+            .tool_output
+            .as_ref()
+            .is_some_and(|out| out.text.contains("9c0ffee1")),
+        "shared call output must remain prepared while step 1 is open"
+    );
+}
+
+#[test]
 fn report_outcomes_require_a_canonical_task_heading() {
     for (heading, title, outcome) in [
         ("Agent \"Review\" failed", "Agent \"Review\"", "failed"),

@@ -2936,7 +2936,38 @@ impl Runtime {
             None => self.expanded.contains(id),
         }
     }
+    /// Whether any individual step of a multi-step card `item` is currently
+    /// unfolded (`"{place}/open"`), derived directly from the unfolded part
+    /// sets rather than a separate item-level expansion flag.
+    pub(in crate::app) fn has_open_step_part(&self, item: &chat::Item) -> bool {
+        if self
+            .row_unfolded_parts(item)
+            .any(coordination::is_step_open_part)
+        {
+            return true;
+        }
+        if requires_row_identity(&self.colliding_row_ids, &item.id) {
+            return false;
+        }
+        let key = self.cache_key(item);
+        let unfolded = match &self.selected_subagent {
+            Some(child) => self.child_unfolded.get(child),
+            None => Some(&*self.unfolded),
+        };
+        unfolded.is_some_and(|set| {
+            set.iter().any(|entry| {
+                entry
+                    .strip_prefix(key)
+                    .and_then(|rest| rest.strip_prefix('#'))
+                    .is_some_and(coordination::is_step_open_part)
+            })
+        })
+    }
+
     pub(in crate::app) fn row_expanded(&self, item: &chat::Item) -> bool {
+        if self.has_open_step_part(item) {
+            return true;
+        }
         if self
             .find_expanded_rows
             .iter()
@@ -3397,6 +3428,10 @@ impl Runtime {
             .as_ref()
             .and_then(|id| self.child_expanded.get(id))
             .unwrap_or(&self.expanded);
+        let unfolded = match context.as_ref() {
+            Some(id) => self.child_unfolded.get(id),
+            None => Some(&*self.unfolded),
+        };
         let is_parent = context.is_none();
         let mut dirty_parent_all =
             is_parent && self.cache_synced_stamp.get() != Some(self.cache.stamp());
@@ -3468,6 +3503,26 @@ impl Runtime {
         }
         let row_expanded = |item: &chat::Item| {
             let identity = self.row_owners.identity(item);
+            let has_open_step = self
+                .row_unfolded
+                .iter()
+                .chain(self.find_unfolded_rows.iter())
+                .any(|(row, part)| {
+                    row.is(identity, context.as_deref()) && coordination::is_step_open_part(part)
+                })
+                || (!requires_row_identity(&self.colliding_row_ids, &item.id)
+                    && unfolded.is_some_and(|set| {
+                        let key = row_cache_key(aliases, item);
+                        set.iter().any(|entry| {
+                            entry
+                                .strip_prefix(key)
+                                .and_then(|rest| rest.strip_prefix('#'))
+                                .is_some_and(coordination::is_step_open_part)
+                        })
+                    }));
+            if has_open_step {
+                return true;
+            }
             if self
                 .find_expanded_rows
                 .iter()
