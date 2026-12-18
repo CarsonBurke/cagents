@@ -300,8 +300,13 @@ pub enum Action {
         card: CardId,
         section: Section,
     },
-    /// Choose the workspace section's view, expanding it.
+    /// Choose the workspace section's view globally, expanding it.
     Show(WorkspaceView),
+    /// Choose `card`'s inspector's workspace view without changing other panes.
+    ShowIn {
+        card: CardId,
+        view: WorkspaceView,
+    },
     /// Show or hide the file list beneath a chat's changes summary.
     ToggleChangesList,
 }
@@ -375,7 +380,9 @@ impl Cagents {
     }
 
     pub(super) fn workspace_open(&self, card: CardId) -> bool {
-        self.section_open(Section::Workspace) || self.workspace_alone(card)
+        self.context_sections
+            .workspace_open_in(self.workspace_view_for(card))
+            || self.workspace_alone(card)
     }
 
     /// Whether `section` is open, the workspace section judged by the view
@@ -389,20 +396,86 @@ impl Cagents {
         }
     }
 
+    /// The workspace view shown by `card`'s inspector: a plain folder always
+    /// shows Files; otherwise `card`'s own per-pane view if chosen, falling
+    /// back to the window's saved default.
+    pub(super) fn workspace_view_for(&self, card: CardId) -> WorkspaceView {
+        let scope = self.work_summary(card).scope;
+        let folder_scope = self
+            .pane_worktree_key(card, &scope)
+            .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
+        if folder_scope {
+            WorkspaceView::Files
+        } else {
+            self.pane_inspectors
+                .workspace_view(card)
+                .unwrap_or(self.context_sections.workspace_view)
+        }
+    }
+
+    /// Whether any visible inspector currently has its Workspace section open
+    /// on Files for `key`.
+    pub(super) fn worktree_shows_files(&self, key: &ActiveWorktreeKey) -> bool {
+        if self.folder_scope(key) {
+            return true;
+        }
+        let primary = self.sidebar_state.active_worktree() == Some(key);
+        let shows_card = |card: CardId| {
+            if !self.workspace_open(card) || self.workspace_view_for(card) != WorkspaceView::Files {
+                return false;
+            }
+            let scope = self.work_summary(card).scope;
+            match self.pane_worktree_key(card, &scope) {
+                Some(card_key) => card_key == *key,
+                None => primary && self.pane_inspectors.source_control() == Some(card),
+            }
+        };
+        self.pane_inspectors
+            .source_control()
+            .is_some_and(shows_card)
+            || self
+                .workspace
+                .mounted_visibility()
+                .any(|(card, _)| self.pane_inspectors.is_visible(card) && shows_card(card))
+    }
+
+    /// Whether any visible inspector currently has its Workspace section open
+    /// on Files for any worktree.
+    pub(super) fn any_inspector_shows_files(&self) -> bool {
+        let shows = |card: CardId| {
+            self.workspace_open(card) && self.workspace_view_for(card) == WorkspaceView::Files
+        };
+        self.pane_inspectors.source_control().is_some_and(shows)
+            || self
+                .workspace
+                .mounted_visibility()
+                .any(|(card, _)| self.pane_inspectors.is_visible(card) && shows(card))
+    }
+
     /// The workspace section's view while any open inspector has it expanded.
-    /// A folder that is not a Git worktree has only its files.
+    /// Prefers the primary inspector's view when it is open.
     pub(super) fn workspace_view_shown(&self) -> Option<WorkspaceView> {
-        let any_open = self
+        if let Some(card) = self
             .pane_inspectors
             .source_control()
-            .is_some_and(|card| self.workspace_open(card))
-            || self.workspace.mounted_visibility().any(|(card, _)| {
-                self.pane_inspectors.is_visible(card) && self.workspace_open(card)
-            });
-        any_open.then(|| self.workspace_view())
+            .filter(|&card| self.workspace_open(card))
+        {
+            return Some(self.workspace_view_for(card));
+        }
+        self.workspace.mounted_visibility().find_map(|(card, _)| {
+            (self.pane_inspectors.is_visible(card) && self.workspace_open(card))
+                .then(|| self.workspace_view_for(card))
+        })
     }
 
     pub(super) fn workspace_view(&self) -> WorkspaceView {
+        if let Some(card) = self
+            .pane_inspectors
+            .source_control()
+            .or_else(|| self.workspace.focused())
+        {
+            return self.workspace_view_for(card);
+        }
         if self.active_folder_scope() {
             WorkspaceView::Files
         } else {
@@ -412,6 +485,8 @@ impl Cagents {
 
     pub(super) fn handle_context_section(&mut self, action: Action) -> Task<Message> {
         let before = self.workspace_view_shown();
+        let before_any_files = self.any_inspector_shows_files();
+        let mut save_settings = true;
         match action {
             Action::Grip { card, section } => {
                 return iced::widget::operation::focus(section_grip_id(card, section))
@@ -452,18 +527,46 @@ impl Cagents {
                     return Task::none();
                 }
                 self.context_sections.workspace_view = view;
+                if let Some(card) = self
+                    .pane_inspectors
+                    .source_control()
+                    .or_else(|| self.workspace.focused())
+                {
+                    self.pane_inspectors.clear_workspace_view(card);
+                }
                 self.context_sections.set_open(Section::Workspace, true);
             }
+            Action::ShowIn { card, view } => {
+                let scope = self.work_summary(card).scope;
+                let folder_scope = self
+                    .pane_worktree_key(card, &scope)
+                    .map_or_else(|| self.active_folder_scope(), |key| self.folder_scope(&key));
+                if view == WorkspaceView::SourceControl && folder_scope {
+                    return Task::none();
+                }
+                self.pane_inspectors.set_workspace_view(card, view);
+                if !self.workspace_open(card) {
+                    self.context_sections.set_open(Section::Workspace, true);
+                } else {
+                    save_settings = false;
+                }
+            }
         }
-        let save = self.save_settings_task(false);
+        let save = if save_settings {
+            self.save_settings_task(false)
+        } else {
+            Task::none()
+        };
         // Files read untracked paths source control does not, so a newly
         // shown view reads the worktree again.
         let shown = self.workspace_view_shown();
+        let any_files = self.any_inspector_shows_files();
+        let changed = shown.is_some() && (shown != before || any_files != before_any_files);
         let reload = match self.sidebar_state.active_worktree().cloned() {
-            Some(key) if shown.is_some() && shown != before => self.reload_source_control(&key),
+            Some(key) if changed => self.reload_source_control(&key),
             _ => Task::none(),
         };
-        let secondary = if shown.is_some() && shown != before {
+        let secondary = if changed {
             self.sync_inspector_sources()
         } else {
             Task::none()
@@ -1337,7 +1440,9 @@ impl Cagents {
         let view = if folder_scope {
             WorkspaceView::Files
         } else {
-            self.context_sections.workspace_view
+            self.pane_inspectors
+                .workspace_view(card)
+                .unwrap_or(self.context_sections.workspace_view)
         };
         // Work this window cannot read has no changes to count.
         let readable = matches!(
@@ -1378,10 +1483,9 @@ impl Cagents {
                         )
                         .dense()
                         .selected(open && view == choice)
-                        .on_press_maybe(
-                            (!self.modal_is_open())
-                                .then_some(Message::ContextSection(Action::Show(choice))),
-                        )
+                        .on_press_maybe((!self.modal_is_open()).then_some(Message::ContextSection(
+                            Action::ShowIn { card, view: choice },
+                        )))
                         .into()
                     })
                     .collect(),

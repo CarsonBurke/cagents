@@ -217,12 +217,11 @@ impl Cagents {
     /// the tree, so this asks once.
     pub(super) fn load_deferred_files(&mut self) -> Task<Message> {
         if self.refresh_ui.source_cancel.is_none()
-            && self.workspace_view_shown() == Some(context_sections::WorkspaceView::Files)
             && let Some(key) = self
                 .sidebar_model
                 .source_control
                 .as_ref()
-                .filter(|source| !source.files_built())
+                .filter(|source| !source.files_built() && self.worktree_shows_files(&source.key))
                 .map(|source| source.key.clone())
         {
             return self.reload_source_control(&key);
@@ -586,12 +585,10 @@ impl Cagents {
         let needed = self.needed_secondary_inspector_keys();
         self.inspector_sources.retain_only(&needed);
         self.sidebar_state.set_secondary_worktrees(needed.clone());
-        let git_files_view =
-            self.context_sections.workspace_view == context_sections::WorkspaceView::Files;
         let mut tasks = Vec::new();
         for key in needed {
             let folder = self.folder_scope(&key);
-            let browse_files = folder || git_files_view;
+            let browse_files = self.worktree_shows_files(&key);
             let needs_start = match self.inspector_sources.entries.get(&key) {
                 None => {
                     let mut source = if folder {

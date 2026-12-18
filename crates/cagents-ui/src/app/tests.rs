@@ -5256,6 +5256,45 @@ fn new_tab_editor_opens_where_a_new_terminal_would() {
         Some(context_sections::WorkspaceView::Files),
         "the inspector shows Files, not source control"
     );
+    assert_eq!(
+        app.workspace_view_for(opener),
+        context_sections::WorkspaceView::SourceControl,
+        "opening an editor keeps other panes' inspectors on Source control"
+    );
+    assert_eq!(
+        app.context_sections.workspace_view,
+        context_sections::WorkspaceView::SourceControl,
+        "opening an editor does not overwrite the window's saved Workspace view"
+    );
+}
+
+#[test]
+fn opening_a_new_editor_does_not_expand_a_collapsed_workspace_section_for_other_panes() {
+    let mut app = context_inspector_test_app(true);
+    let mut frames = AppFrames::new();
+    let (_, main, _) = editor_scope_project(&mut app);
+    app.active_workspace = Some(main);
+    app.context_sections
+        .set_open(context_sections::Section::Workspace, false);
+    launch_editor(&mut app, &mut frames);
+    let editor = app.workspace.focused().expect("the editor is focused");
+    assert!(
+        app.workspace_open(editor),
+        "the new editor still shows its own Files tree"
+    );
+    assert_eq!(
+        app.workspace_view_for(editor),
+        context_sections::WorkspaceView::Files
+    );
+    assert!(
+        !app.context_sections
+            .is_open(context_sections::Section::Workspace),
+        "opening an editor leaves a collapsed Workspace section collapsed for chats"
+    );
+    assert_eq!(
+        app.context_sections.workspace_view,
+        context_sections::WorkspaceView::SourceControl
+    );
 }
 
 /// In a pane too narrow to dock its inspector, the new editor's Files cover
@@ -5304,10 +5343,36 @@ fn new_editor_in_a_narrow_pane_lists_its_files_over_it_until_one_is_picked() {
         "the file opens in the editor whose list it was picked from"
     );
     assert!(!app.pane_inspectors.is_open(editor));
+    assert!(
+        app.pane_inspectors.is_deferred(editor),
+        "picking a file defers the narrow inspector rather than closing it"
+    );
+    assert!(
+        !app.pane_inspectors
+            .choices(|_| true)
+            .closed
+            .contains(&editor),
+        "picking a file must not record the inspector as closed by choice"
+    );
     assert_eq!(
         app.pane_inspector_layout(editor),
         None,
         "nothing covers the file it opens"
+    );
+
+    // Widening the pane brings the deferred inspector back docked.
+    drop(app.update(Message::Viewport {
+        generation: app.workspace_view_generation,
+        event: WorkspaceViewportEvent::Resized(1400.0),
+    }));
+    app.settle_pane_inspectors();
+    assert!(
+        app.pane_inspectors.is_open(editor),
+        "widening the pane restores the deferred inspector"
+    );
+    assert_eq!(
+        app.pane_inspector_layout(editor),
+        Some(InspectorLayout::Docked)
     );
 }
 

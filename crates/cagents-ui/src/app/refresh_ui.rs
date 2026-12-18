@@ -633,7 +633,7 @@ impl Cagents {
     /// changes are worth watching for.
     pub(super) fn source_control_reads_untracked(&self) -> bool {
         self.sidebar_state.section_expanded(PanelSection::Untracked)
-            || self.workspace_view_shown() == Some(super::context_sections::WorkspaceView::Files)
+            || self.any_inspector_shows_files()
     }
 
     fn source_reload_fired(&mut self, deadline: Instant) -> Task<Message> {

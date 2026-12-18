@@ -107,6 +107,9 @@ struct PaneState {
     /// was open but deferred, so putting it away defers it again rather
     /// than closing it.
     expanded: bool,
+    /// Per-pane Files/Source control view override; `None` follows the
+    /// window's saved `context_sections.workspace_view`.
+    workspace_view: Option<context_sections::WorkspaceView>,
 }
 
 impl PaneState {
@@ -550,6 +553,58 @@ impl PaneInspectors {
         self.constrained.insert(card);
         self.synced = None;
         true
+    }
+
+    /// Defers a narrow pane's overlay inspector after a file or change is
+    /// picked from it, so the opened content shows without marking the
+    /// inspector closed by choice. Pressing the toggle expands it again while
+    /// narrow, and widening the pane docks it back automatically.
+    pub(super) fn defer_narrow(
+        &mut self,
+        card: CardId,
+        frame: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        self.uncovered = None;
+        let from = self.progress(card, frame);
+        let Some(pane) = self.panes.get_mut(&card) else {
+            return false;
+        };
+        if !pane.shown() || !pane.opened_narrow {
+            return false;
+        }
+        pane.narrowed = true;
+        pane.transition = Some(InspectorTransition {
+            started_at: now,
+            from,
+            to: 0.0,
+        });
+        self.constrained.insert(card);
+        self.synced = None;
+        true
+    }
+
+    /// Per-pane workspace view override, if this pane chose one of its own.
+    pub(super) fn workspace_view(&self, card: CardId) -> Option<context_sections::WorkspaceView> {
+        self.panes.get(&card).and_then(|pane| pane.workspace_view)
+    }
+
+    /// Sets this pane's own workspace view without altering other panes or
+    /// the window's saved default.
+    pub(super) fn set_workspace_view(
+        &mut self,
+        card: CardId,
+        view: context_sections::WorkspaceView,
+    ) {
+        self.panes.entry(card).or_default().workspace_view = Some(view);
+    }
+
+    /// Clears a pane's per-pane workspace view override so it follows the
+    /// window's saved default again.
+    pub(super) fn clear_workspace_view(&mut self, card: CardId) {
+        if let Some(pane) = self.panes.get_mut(&card) {
+            pane.workspace_view = None;
+        }
     }
 
     /// Ends every slide that is complete at `now`; returns whether any did.
@@ -1195,9 +1250,9 @@ impl Cagents {
     }
 
     /// Puts away the inspector laid over a narrow pane's content for a file
-    /// or change opened in that pane, as [`Self::close_pane_inspector_overlay`]
-    /// does for Escape, except that the keyboard goes to what opened rather
-    /// than to the toggle, once the panel has slid away.
+    /// or change opened in that pane, deferring it rather than closing it by
+    /// choice so widening the pane brings it back docked and focus moves to
+    /// what opened once the panel has slid away.
     pub(super) fn uncover_pane(&mut self, card: CardId) -> Task<Message> {
         if !self.pane_inspectors.is_open(card)
             || self.pane_inspector_layout(card) != Some(InspectorLayout::Overlay)
@@ -1206,26 +1261,13 @@ impl Cagents {
         }
         let frame = self.frame_clock.frame();
         let now = Instant::now();
-        if self.pane_inspectors.is_expanded(card) {
-            if !self.pane_inspectors.collapse(card, frame, now) {
-                return Task::none();
-            }
-            self.pane_inspectors.uncovered = Some(card);
-            self.frame_clock.reset();
-            self.sync_pane_inspectors();
-            return self.rebind_source_control();
-        }
-        let narrow = self.pane_too_narrow(card);
-        if !self
-            .pane_inspectors
-            .set_open(card, false, narrow, frame, now)
-        {
+        if !self.pane_inspectors.defer_narrow(card, frame, now) {
             return Task::none();
         }
         self.pane_inspectors.uncovered = Some(card);
         self.frame_clock.reset();
-        self.owe_projection(OwedProjection::full().saving_view());
-        Task::none()
+        self.sync_pane_inspectors();
+        self.rebind_source_control()
     }
 
     pub(super) fn advance_pane_inspector_transitions(&mut self, now: Instant) -> Task<Message> {
