@@ -680,7 +680,7 @@ struct Inner {
     provider_parked: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
     exited_recovery_queue: Arc<Mutex<Option<Arc<[super::QueuedMessage]>>>>,
-    stopped_claude_settings: Arc<Mutex<Option<super::protocol::claude::ResumeSettings>>>,
+    stopped_continuity: Arc<Mutex<super::protocol::StoppedContinuity>>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -710,8 +710,6 @@ struct Inner {
     /// The running process's launch policy. A restart in a new permission
     /// mode replaces it; see [`Adapter::take_restart`].
     provider_policy: Arc<Mutex<ProviderPolicy>>,
-    stopped_antigravity_policy:
-        Arc<Mutex<Option<super::protocol::acp::antigravity::StartupPermissionPolicy>>>,
     /// Milliseconds a launched server spent blocked behind another process's
     /// file lock before accepting. See [`Handle::startup_lock_wait`].
     startup_lock_wait: Arc<AtomicU64>,
@@ -732,10 +730,11 @@ pub(super) struct ProviderPolicy {
 
 impl ProviderPolicy {
     fn of(adapter: &dyn Adapter) -> Self {
+        let metadata = adapter.provider_metadata();
         Self {
             delegation_restriction: adapter.delegation_restriction(),
-            antigravity_startup: adapter.antigravity_startup_policy(),
-            codex_idle: adapter.codex_idle_policy(),
+            antigravity_startup: metadata.antigravity_startup_policy(),
+            codex_idle: metadata.codex_idle_policy(),
         }
     }
 }
@@ -1100,10 +1099,10 @@ impl LocalHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let exited_recovery_queue = Arc::new(Mutex::new(None));
-        let stopped_claude_settings = Arc::new(Mutex::new(None));
+        let stopped_continuity =
+            Arc::new(Mutex::new(super::protocol::StoppedContinuity::default()));
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
-        let stopped_antigravity_policy = Arc::new(Mutex::new(None));
         let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref())));
         let cache_reader = store.reader();
         let mut receipt_retries = ReceiptRetries::default();
@@ -1140,7 +1139,7 @@ impl LocalHandle {
             wake: Mutex::new(wake),
             state: state.clone(),
             confirmed_session: confirmed_session.clone(),
-            antigravity_transcript_home: adapter.antigravity_transcript_home(),
+            antigravity_transcript_home: adapter.provider_metadata().antigravity_transcript_home(),
             agent_addresses: agent_addresses.clone(),
             prompt_cache: prompt_cache.clone(),
             compaction_pending: compaction_pending.clone(),
@@ -1152,7 +1151,7 @@ impl LocalHandle {
             stop: stop.clone(),
             completed: completed.clone(),
             exited_recovery_queue: exited_recovery_queue.clone(),
-            stopped_claude_settings: stopped_claude_settings.clone(),
+            stopped_continuity: stopped_continuity.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
             worker: Mutex::new(None),
@@ -1180,7 +1179,6 @@ impl LocalHandle {
             history_only: matches!(spec.transport, TransportSpec::History),
             provider_process: provider_process.clone(),
             provider_policy: provider_policy.clone(),
-            stopped_antigravity_policy: stopped_antigravity_policy.clone(),
             startup_lock_wait: startup_lock_wait.clone(),
             launch_account_scope: captured_scope,
             #[cfg(any(test, feature = "test-support"))]
@@ -1551,8 +1549,10 @@ impl LocalHandle {
                 // unproved process might still consume its own queue.
                 if had_provider && direct_closed && native_closed && !preserve_holder {
                     actor.recover_exited_queue(&exited_recovery_queue);
-                    *stopped_claude_settings.lock().unwrap_or_else(|p| p.into_inner()) =
-                        actor.adapter.stopped_claude_settings();
+                    let continuity = actor.adapter.stopped_continuity();
+                    if matches!(continuity, super::protocol::StoppedContinuity::Claude(_)) {
+                        *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
+                    }
                 }
                 if let Some(reply) = actor.courier_reply.take() {
                     let outcome = actor.adapter.take_courier_steer().unwrap_or_else(|| {
@@ -1598,8 +1598,13 @@ impl LocalHandle {
                     (actor.notify)(Update::Execution { run, update });
                 }
                 actor.publish_activity();
-                *stopped_antigravity_policy.lock().unwrap_or_else(|p| p.into_inner()) =
-                    actor.adapter.stopped_antigravity_policy();
+                let continuity = actor.adapter.stopped_continuity();
+                if matches!(
+                    continuity,
+                    super::protocol::StoppedContinuity::Antigravity(_)
+                ) {
+                    *stopped_continuity.lock().unwrap_or_else(|p| p.into_inner()) = continuity;
+                }
                 completed.store(native_closed && direct_closed, Ordering::Release);
                 if native_closed && direct_closed {
                     // Completion can leave a detached daemon with no other
@@ -2634,10 +2639,10 @@ impl LocalHandle {
 
     fn stopped_claude_settings(&self) -> Option<super::protocol::claude::ResumeSettings> {
         self.0
-            .stopped_claude_settings
+            .stopped_continuity
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .clone()
+            .claude_settings()
     }
     /// When the latest turn and its delegated work finished, in daemon Unix
     /// milliseconds; absent while a turn runs or before the first one ends.
@@ -5726,7 +5731,10 @@ impl Actor {
                         _ => None,
                     };
                     if let Some(failure) = login_recovery.as_ref()
-                        && let Some(version) = self.adapter.antigravity_login_version()
+                        && let Some(version) = self
+                            .adapter
+                            .provider_metadata()
+                            .into_antigravity_login_version()
                     {
                         let result = self
                             .login_probe
@@ -5734,7 +5742,7 @@ impl Actor {
                             .ok_or_else(|| {
                                 "The running Antigravity account could not be verified".to_owned()
                             })
-                            .and_then(|probe| probe.start(failure.clone(), version));
+                            .and_then(|probe| probe.start(failure.clone(), &version));
                         if let Err(error) = result {
                             let _ = refuse(error);
                             continue;
@@ -5922,7 +5930,7 @@ impl Actor {
             return None;
         }
         let launch = self.codex_parked_launch.as_ref()?;
-        let policy = self.adapter.codex_idle_policy()?;
+        let policy = self.adapter.provider_metadata().codex_idle_policy()?;
         let thread = self
             .confirmed_session
             .lock()
@@ -6842,7 +6850,7 @@ impl Actor {
         preview_observed: bool,
     ) {
         if matches!(&event, Event::Session { .. })
-            && let Some(policy) = self.adapter.codex_idle_policy()
+            && let Some(policy) = self.adapter.provider_metadata().codex_idle_policy()
         {
             self.provider_policy
                 .lock()

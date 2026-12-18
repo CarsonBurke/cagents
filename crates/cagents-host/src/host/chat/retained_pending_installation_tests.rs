@@ -114,7 +114,10 @@ fn pending_uninstalled_adoption_publishes_one_retained_authority_tuple() {
     // installation. Deliberately stop here: no commit request was applied.
     let (mut spec, adapter) = chat::protocol::create(&source.launch).unwrap();
     spec.execution = Some(context.clone());
-    let prepared = adapter.prepared_launch_identity().unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
     let environment = spec.environment.clone();
     let pending =
         Handle::start_remote_owned(spec, source.clone(), prepared, environment, |_| {}).unwrap();

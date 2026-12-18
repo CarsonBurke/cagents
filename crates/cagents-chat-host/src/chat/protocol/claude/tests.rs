@@ -12694,7 +12694,11 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
     assert_eq!(adapter.selected.as_deref(), Some("launch-model"));
     assert!(adapter.initialization_pending());
     assert_eq!(
-        adapter.stopped_claude_settings().unwrap().controls(),
+        adapter
+            .stopped_continuity()
+            .claude_settings()
+            .unwrap()
+            .controls(),
         saved.controls()
     );
 
@@ -12721,7 +12725,7 @@ fn a_refused_model_restore_uses_the_launch_model_and_delivers_the_prompt() {
         title: None,
     }));
     assert!(!adapter.initialization_pending());
-    let applied = adapter.stopped_claude_settings().unwrap();
+    let applied = adapter.stopped_continuity().claude_settings().unwrap();
     assert_eq!(applied.model, None);
     assert_eq!(applied.flags, saved.flags);
     assert_eq!(applied.permission_mode, saved.permission_mode);
@@ -12793,7 +12797,8 @@ fn default_effort_clears_override_only_after_settings_success() {
     assert_eq!(adapter.reasoning.as_deref(), Some("high"));
     assert!(
         !adapter
-            .stopped_claude_settings()
+            .stopped_continuity()
+            .claude_settings()
             .unwrap()
             .flags
             .contains_key("effortLevel"),
@@ -12821,7 +12826,8 @@ fn default_effort_clears_override_only_after_settings_success() {
     assert_eq!(adapter.reasoning, None);
     assert_eq!(
         adapter
-            .stopped_claude_settings()
+            .stopped_continuity()
+            .claude_settings()
             .unwrap()
             .flags
             .get("effortLevel"),

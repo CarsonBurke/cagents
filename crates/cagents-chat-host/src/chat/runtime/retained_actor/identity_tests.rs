@@ -30,7 +30,10 @@ fn original_adapter_identity_preserves_option_values_and_fresh_mode() {
     // This is a valid option value, despite looking like an identity flag.
     source.launch.recipe.arguments = vec!["--system-prompt".into(), "--session-id".into()];
     let (spec, adapter) = chat::protocol::create(&source.launch).unwrap();
-    let prepared = adapter.prepared_launch_identity().unwrap();
+    let prepared = adapter
+        .provider_metadata()
+        .prepared_claude_identity()
+        .unwrap();
     let selected = serde_json::to_value(&prepared).unwrap();
     assert_eq!(selected["resumed"], false);
     assert_eq!(
@@ -57,7 +60,8 @@ fn helper_refuses_prepared_identity_with_wrong_launch_mode_or_resume_id() {
     let prepared = chat::protocol::create(&source.launch)
         .unwrap()
         .1
-        .prepared_launch_identity()
+        .provider_metadata()
+        .prepared_claude_identity()
         .unwrap();
     let selected = serde_json::to_value(&prepared).unwrap();
     let mut wrong_mode = selected.clone();

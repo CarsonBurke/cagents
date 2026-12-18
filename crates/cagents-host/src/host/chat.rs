@@ -3895,9 +3895,14 @@ fn start_publishing(
         let startup_source = session.clone();
         // Validate typed bootstrap admission before reserving a retained startup.
         let prepared_identity = if remote {
-            Some(adapter.prepared_launch_identity().ok_or_else(|| {
-                unavailable("Retained Claude adapter lacks its prepared launch identity")
-            })?)
+            Some(
+                adapter
+                    .provider_metadata()
+                    .prepared_claude_identity()
+                    .ok_or_else(|| {
+                        unavailable("Retained Claude adapter lacks its prepared launch identity")
+                    })?,
+            )
         } else {
             None
         };

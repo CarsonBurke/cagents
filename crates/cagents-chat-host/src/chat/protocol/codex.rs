@@ -3730,14 +3730,16 @@ impl Codex {
 }
 
 impl Adapter for Codex {
-    fn codex_idle_policy(&self) -> Option<IdleResumePolicy> {
-        self.idle_retirement
+    fn provider_metadata(&self) -> super::ProviderMetadata {
+        let idle_policy = self
+            .idle_retirement
             .policy_confirmed()
             .then(|| IdleResumePolicy {
                 approval: self.idle_retirement.launch_approval.clone(),
                 sandbox: self.idle_retirement.launch_sandbox.clone(),
                 service_tier: self.idle_retirement.launch_tier.clone(),
-            })
+            });
+        super::ProviderMetadata::Codex { idle_policy }
     }
 
     fn can_reopen_after_idle_retirement(&self) -> bool {
