@@ -106,7 +106,8 @@ SCENES = (
     "plan-card-scene.sh",
     "reasoning-row-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
-    "spawn-placement-scene.sh", "transcript-rhythm-scene.sh", "unnamed-agent-thread-scene.sh",
+    "spawn-placement-scene.sh", "stranded-agent-scene.sh", "transcript-rhythm-scene.sh",
+    "unnamed-agent-thread-scene.sh",
     "update-resume-scene.sh", "waiting-agent-scene.sh",
 )
 
