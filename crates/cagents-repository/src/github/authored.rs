@@ -103,10 +103,17 @@ impl<E: ProcessExecutor> GitHubService<E> {
                 failed_check_pages.extend(number);
             }
         }
+        let open = decode_authored(open, true, repository)?;
+        let all = decode_authored(all, false, repository)?;
+        super::branch_heads::record_discovered_pull_requests(
+            repository,
+            open.iter().chain(all.iter()),
+            cancellation,
+        );
         Ok(AuthoredPullRequests {
             viewer,
-            open: decode_authored(open, true, repository)?,
-            all: decode_authored(all, false, repository)?,
+            open,
+            all,
             failed_check_pages,
         })
     }
