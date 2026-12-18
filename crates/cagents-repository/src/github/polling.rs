@@ -129,7 +129,7 @@ pub(crate) fn adopt_shared(host: &str) {
 }
 
 #[cfg(not(test))]
-fn shared_root() -> Option<PathBuf> {
+pub(super) fn shared_root() -> Option<PathBuf> {
     SHARED.get().cloned()
 }
 
@@ -140,8 +140,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn shared_root() -> Option<PathBuf> {
+pub(super) fn shared_root() -> Option<PathBuf> {
     TEST_SHARED.with(|root| root.borrow().clone())
+}
+
+#[cfg(test)]
+pub(super) fn set_test_shared_root(root: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_SHARED.with(|slot| slot.replace(root))
 }
 
 /// Tells the other processes on this credential about a rate limit.
