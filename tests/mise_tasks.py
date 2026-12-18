@@ -6,8 +6,6 @@ against a copy of it whose scripts record how they were called, so no task
 builds, tests or runs anything; they are skipped when mise is not installed.
 """
 
-import importlib.machinery
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -23,6 +21,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import cargo_warnings  # noqa: E402
+import script_loader  # noqa: E402
 CONFIG = ROOT / "mise.toml"
 SCRIPT = re.compile(r"\bscripts/[A-Za-z0-9_.-]+")
 LANES = {"cli": set(), "host": {"host"}, "ui": {"ui"}, "editor": set(),
@@ -50,10 +49,7 @@ UNLANED = {}
 
 
 def load_sentinel():
-    loader = importlib.machinery.SourceFileLoader("main_build_sentinel", str(ROOT / "scripts/main-build-sentinel"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-    loader.exec_module(module)
-    return module
+    return script_loader.load_repo_script(ROOT, "scripts/main-build-sentinel", name="main_build_sentinel", register=False)
 
 
 def load():

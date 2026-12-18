@@ -1,20 +1,16 @@
 """Contracts for scripts/check-cli-only-tests."""
 
-import importlib.machinery
-import importlib.util
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 SCRIPT = ROOT / "scripts" / "check-cli-only-tests"
-loader = importlib.machinery.SourceFileLoader("check_cli_only_tests_script", str(SCRIPT))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-script = importlib.util.module_from_spec(spec)
-# dataclasses look the module up by name while the class is being defined.
-sys.modules[loader.name] = script
-loader.exec_module(script)
+script = script_loader.load_script("check_cli_only_tests_script", SCRIPT)
 
 GATED = f"#[cfg({script.GATE})]\nmod tests {{\n    #[test]\n    fn works() {{}}\n}}\n"
 UNGATED = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn works() {}\n}\n"

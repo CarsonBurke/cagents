@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """Contracts for scripts/output-tokens, with a fake uv that counts words; no network or tiktoken."""
 import contextlib
-import importlib.machinery
 import importlib.util
 import io
 import json
@@ -13,12 +12,12 @@ import unittest
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import script_loader
+
 # Bounds only a hang; a passing wait returns as soon as its event arrives.
 HANG_GUARD = 60
-loader = importlib.machinery.SourceFileLoader("output_tokens", str(ROOT / "scripts/output-tokens"))
-spec = importlib.util.spec_from_loader(loader.name, loader)
-tokens = importlib.util.module_from_spec(spec)
-loader.exec_module(tokens)
+tokens = script_loader.load_repo_script(ROOT, "scripts/output-tokens", name="output_tokens")
 
 # Stands in for `uv run ... python3 -I -c COUNTER`: records its arguments and
 # environment, fails while FAIL_OFFLINE names an offline run, and otherwise
