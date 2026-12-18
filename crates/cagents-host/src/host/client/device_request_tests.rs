@@ -736,7 +736,7 @@ fn device_removal_refuses_a_launch_during_the_final_census() {
     const SECOND_WINDOW: u64 = 3;
     host.lock().unwrap().register_client(SECOND_WINDOW);
     let closing = spawn(&host, &worktree).id;
-    let probes = Arc::clone(&host.lock().unwrap().agent_probes);
+    let probes = Arc::clone(host.agent_probes());
     std::thread::scope(|scope| {
         // A provider observation admitted before the reservation keeps Git
         // waiting after the hosted terminal has settled.

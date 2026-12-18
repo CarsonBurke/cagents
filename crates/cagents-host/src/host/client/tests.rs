@@ -3831,7 +3831,7 @@ fn daemon_activity_pushes_without_refresh_and_slow_probe_does_not_block_ipc() {
     );
     // ...but it holds the lease that account and worktree reservations
     // wait for.
-    let probes = host.lock().unwrap().agent_probes.clone();
+    let probes = Arc::clone(host.agent_probes());
     assert_eq!(
         probes
             .running()

@@ -533,7 +533,7 @@ impl Reservation {
         // outside that lock and outside the global control writer.
         // An agent observation reading a reserved home was admitted before the
         // token, since later ones are refused. Wait for it to end.
-        let probes = Arc::clone(&host.lock().unwrap_or_else(|p| p.into_inner()).agent_probes);
+        let probes = Arc::clone(host.agent_probes());
         let reading = probes
             .running()
             .into_iter()
@@ -2383,7 +2383,7 @@ pub(crate) mod tests {
         std::fs::create_dir(&home).unwrap();
         let account = Account::linked(Provider::Claude, uuid::Uuid::new_v4(), home.clone());
         let host = host();
-        let probes = Arc::clone(&host.lock().unwrap().agent_probes);
+        let probes = Arc::clone(host.agent_probes());
         let probe = |home: &Path| super::super::activity::Probe {
             working_directory: root.path().to_path_buf(),
             environment: BTreeMap::from([
