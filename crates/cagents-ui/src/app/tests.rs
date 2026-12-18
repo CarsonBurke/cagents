@@ -106,6 +106,7 @@ fn completed_push_observation_warning_preserves_known_completion() {
 }
 
 use super::*;
+use crate::app::lsp_ui::LspRequestKind;
 use crate::model::WorktreeId;
 use cosmic::iced::futures::StreamExt;
 
