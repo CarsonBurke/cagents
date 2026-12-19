@@ -242,6 +242,13 @@ impl SharedChatPresentation {
             .cloned()
     }
 
+    pub(in crate::host) fn contains(&self, id: TerminalId) -> bool {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(&id)
+    }
+
     pub(super) fn command_target(
         &self,
         client: ClientId,
