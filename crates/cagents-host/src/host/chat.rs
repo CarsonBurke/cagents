@@ -453,6 +453,14 @@ impl PendingBinding {
         &self.process.launch.working_directory
     }
 
+    pub(super) fn is_live(&self, now: Instant) -> bool {
+        self.expires > now
+    }
+
+    pub(super) fn matches_token(&self, token: &str) -> bool {
+        self.preview.token == token
+    }
+
     fn authorizes(
         &self,
         process: &crate::model::agent_recovery::AgentProcess,
@@ -482,17 +490,11 @@ fn preview(
             "Explicit shared-server selection is only supported for Codex",
         ));
     }
-    let handle = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        validate_proof(Some(&source), state.proof())?;
-        state
-            .terminals
-            .get(&session.id)
-            .filter(|record| !record.handle.is_completed())
-            .ok_or_else(|| unavailable("The source terminal is no longer running"))?
-            .handle
-            .clone()
-    };
+    validate_proof(Some(&source), host.proof())?;
+    let handle = host
+        .presentation()
+        .live_worker_handle(session.id)
+        .ok_or_else(|| unavailable("The source terminal is no longer running"))?;
     let process = handle
         .observe_agent_process()
         .filter(|process| process.provider == Provider::Codex)
@@ -511,24 +513,22 @@ fn preview(
         title,
         working_directory,
     };
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    validate_proof(Some(&source), state.proof())?;
-    state
-        .chat_bindings
-        .retain(|_, binding| binding.expires > Instant::now());
-    if state.chat_bindings.len() >= 128 && !state.chat_bindings.contains_key(&session.id) {
-        return Err(unavailable(
-            "Too many pending conversation selections; retry after they expire",
-        ));
-    }
-    state.chat_bindings.insert(
+    validate_proof(Some(&source), host.proof())?;
+    let now = Instant::now();
+    if !host.chat_bindings().insert_bounded(
         session.id,
         PendingBinding {
             preview: preview.clone(),
             process,
-            expires: Instant::now() + Duration::from_secs(120),
+            expires: now + Duration::from_secs(120),
         },
-    );
+        now,
+        128,
+    ) {
+        return Err(unavailable(
+            "Too many pending conversation selections; retry after they expire",
+        ));
+    }
     Ok(ServerResponse::ChatPreviewed { preview })
 }
 
@@ -544,17 +544,11 @@ fn candidates(
             "Explicit shared-server selection is only supported for Codex",
         ));
     }
-    let handle = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        validate_proof(Some(&source), state.proof())?;
-        state
-            .terminals
-            .get(&session.id)
-            .filter(|record| !record.handle.is_completed())
-            .ok_or_else(|| unavailable("The source terminal is no longer running"))?
-            .handle
-            .clone()
-    };
+    validate_proof(Some(&source), host.proof())?;
+    let handle = host
+        .presentation()
+        .live_worker_handle(session.id)
+        .ok_or_else(|| unavailable("The source terminal is no longer running"))?;
     let process = handle
         .observe_agent_process()
         .filter(|process| process.provider == Provider::Codex)
@@ -1164,25 +1158,13 @@ fn current_session_snapshot(
     execution_instance: uuid::Uuid,
 ) -> Result<ServerResponse, ProtocolError> {
     let response = session_snapshot(&session, &handle).map_err(retryable_unavailable)?;
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down()
-        || state.chats.get(&session.id).is_none_or(|current| {
-            current.session != session
-                || current.execution_instance != execution_instance
-                || !current.handle.same_attachment(&handle)
-        })
-    {
-        let changed_identity = state.chats.get(&session.id).is_some_and(|current| {
-            current.session.launch.provider != session.launch.provider
-                || current.session.launch.recipe != session.launch.recipe
-                || current.session.launch.session_id != session.launch.session_id
-        });
-        return Err(if changed_identity {
-            unavailable("Native attachment changed while its exact snapshot was loading")
-        } else {
-            retryable_unavailable("Native attachment changed while its exact snapshot was loading")
-        });
+    if host.shutting_down() {
+        return Err(retryable_unavailable(
+            "Native attachment changed while its exact snapshot was loading",
+        ));
     }
+    host.chat_presentation()
+        .verify_snapshot_attachment(&session, &handle, execution_instance)?;
     Ok(response)
 }
 

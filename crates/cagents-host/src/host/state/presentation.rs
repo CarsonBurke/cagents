@@ -203,6 +203,16 @@ impl SharedPresentation {
         Some((worker.handle.clone(), worker.resume_hint.clone()))
     }
 
+    /// Returns the worker handle of a non-completed terminal without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn live_worker_handle(&self, id: TerminalId) -> Option<TerminalHandle> {
+        self.lock()
+            .workers
+            .get(&id)
+            .filter(|worker| !worker.handle.is_completed())
+            .map(|worker| worker.handle.clone())
+    }
+
     /// Whether `source` matches a live terminal hosted by this daemon,
     /// checked without acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn has_live_terminal_source(

@@ -1046,25 +1046,16 @@ pub(super) fn process_inner(
             source,
             token,
         } => {
-            let selection = {
-                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                validate_proof(Some(&source), state.proof())?;
-                let matched = state
-                    .chat_bindings
-                    .get(&session.id)
-                    .is_some_and(|binding| binding.preview.token == token);
-                // Consume the preview only for its own token: a mismatched
-                // request must leave the pending selection intact for the client
-                // that owns it.
-                matched
-                    .then(|| state.chat_bindings.remove(&session.id))
-                    .flatten()
-                    .ok_or_else(|| {
-                        error(
-                            "This selection has no matching preview; preview the conversation again",
-                        )
-                    })?
-            };
+            validate_proof(Some(&source), host.proof())?;
+            // Consume the preview only for its own token: a mismatched
+            // request must leave the pending selection intact for the client
+            // that owns it.
+            let selection = host
+                .chat_bindings()
+                .take_matching(session.id, &token)
+                .ok_or_else(|| {
+                    error("This selection has no matching preview; preview the conversation again")
+                })?;
             start(
                 host,
                 client,

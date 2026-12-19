@@ -452,6 +452,39 @@ impl SharedChatPresentation {
         })
     }
 
+    /// Verifies that the hosted chat for `session.id` still matches `session`,
+    /// `handle`, and `execution_instance` after loading a snapshot, without
+    /// acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn verify_snapshot_attachment(
+        &self,
+        session: &crate::chat::Session,
+        handle: &Handle,
+        execution_instance: uuid::Uuid,
+    ) -> Result<(), ProtocolError> {
+        let Some(stream) = self.stream(session.id) else {
+            return Err(super::retryable_unavailable(
+                "Native attachment changed while its exact snapshot was loading",
+            ));
+        };
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.session == *session
+            && guard.execution_instance == execution_instance
+            && guard.handle.same_attachment(handle)
+        {
+            return Ok(());
+        }
+        let changed_identity = guard.session.launch.provider != session.launch.provider
+            || guard.session.launch.recipe != session.launch.recipe
+            || guard.session.launch.session_id != session.launch.session_id;
+        Err(if changed_identity {
+            super::unavailable("Native attachment changed while its exact snapshot was loading")
+        } else {
+            super::retryable_unavailable(
+                "Native attachment changed while its exact snapshot was loading",
+            )
+        })
+    }
+
     /// Whether another native chat owned by this daemon (other than `terminal`
     /// and not paired with a terminal) hosts the live provider process
     /// `provider`, checked without acquiring `HostMutex<HostState>`.

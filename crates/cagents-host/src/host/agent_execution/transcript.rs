@@ -2159,6 +2159,24 @@ mod tests {
                 && worker_host.execution_startups().get(&agent_id).is_some()
                 && worker_host.execution_startups().remove(&agent_id).is_some()
                 && !worker_host.execution_startups().contains_key(&agent_id);
+            let snapshot_verified = worker_host
+                .chat_presentation()
+                .non_completed_handle_for_process(&session_for_worker)
+                .is_some_and(|handle| {
+                    worker_host
+                        .chat_presentation()
+                        .verify_snapshot_attachment(&session_for_worker, &handle, uuid::Uuid::nil())
+                        .is_err()
+                });
+            let worker_handle_absent = worker_host
+                .presentation()
+                .live_worker_handle(chat_id)
+                .is_none();
+            let bindings_empty = worker_host.chat_bindings().is_empty()
+                && worker_host
+                    .chat_bindings()
+                    .take_matching(chat_id, "missing")
+                    .is_none();
             let _ = done_tx.send((
                 resolved,
                 conversations,
@@ -2171,7 +2189,10 @@ mod tests {
                     && session_present
                     && not_close_only
                     && other_provider
-                    && startup_roundtrip,
+                    && startup_roundtrip
+                    && snapshot_verified
+                    && worker_handle_absent
+                    && bindings_empty,
             ));
         });
         let (resolved, conversations, live_source, ceiling_handle, exited, chat_reads_ok) = done_rx

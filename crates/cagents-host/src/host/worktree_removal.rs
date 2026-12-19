@@ -196,11 +196,8 @@ impl Reservation {
                     session.launch.recipe.working_directory.clone(),
                 ));
             }
-            for binding in state.chat_bindings.values() {
-                hosted.push((
-                    "An agent being adopted",
-                    binding.working_directory().to_owned(),
-                ));
+            for directory in state.chat_bindings.working_directories() {
+                hosted.push(("An agent being adopted", directory));
             }
             for handoff in state.chat_handoffs.values() {
                 for directory in handoff.working_directories() {
