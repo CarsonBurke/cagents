@@ -5721,3 +5721,65 @@ fn interactive_chat_streaming_reads_and_commands_do_not_block_on_host_mutex() {
     assert!(saw_activity, "streaming Update::Activity did not fan out");
     let _ = handle.close();
 }
+
+#[test]
+fn chat_metadata_and_working_directory_queries_do_not_block_on_host_mutex() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = completion_wake_host();
+    let chat_id = TerminalId::new();
+    let instance = uuid::Uuid::new_v4();
+    let (handle, launch) =
+        direct_completion_actor("while IFS= read -r _; do :; done", dir.path(), |_| {});
+    let expected_dir = launch.recipe.working_directory.clone();
+    let expected_provider = launch.provider;
+    let _session = completion_wake_record(&host, chat_id, instance, handle.clone(), launch);
+    {
+        let mut state = host.lock().unwrap();
+        state
+            .chats
+            .get_mut(&chat_id)
+            .unwrap()
+            .set_launch_session_id(Some("session-abc".into()));
+    }
+
+    // Hold HostMutex<HostState> while every leaf-locked metadata, working
+    // directory, and handle-listing query runs on another thread.
+    let _hold_host = host.lock().unwrap();
+    let worker_host = Arc::clone(&host);
+    let worker = thread::spawn(move || {
+        assert_eq!(
+            worker_host.session_working_directory(chat_id),
+            Some(expected_dir.clone())
+        );
+        assert_eq!(
+            worker_host.chat_presentation().provider(chat_id),
+            Some(expected_provider)
+        );
+        let (provider, recipe, session_id) = worker_host
+            .chat_presentation()
+            .locate_info(chat_id)
+            .expect("chat locate_info present");
+        assert_eq!(provider, expected_provider);
+        assert_eq!(recipe.working_directory, expected_dir);
+        assert_eq!(session_id.as_deref(), Some("session-abc"));
+        assert!(
+            worker_host
+                .chat_presentation()
+                .ids_matching_provider(|p| p == expected_provider)
+                .contains(&chat_id)
+        );
+        assert!(
+            worker_host
+                .chat_presentation()
+                .active_handles()
+                .iter()
+                .any(|(id, provider, _)| *id == chat_id && *provider == expected_provider)
+        );
+        let _ = worker_host.chat_presentation().running_provider_handles();
+        let _ = worker_host.chat_presentation().title(chat_id);
+        let _ = worker_host.proof_arc();
+    });
+    worker.join().unwrap();
+    drop(_hold_host);
+    let _ = handle.close();
+}

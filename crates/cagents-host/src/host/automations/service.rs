@@ -260,22 +260,13 @@ pub(in crate::host) fn hosted_project(
     registry: &agent_execution::SharedRegistry,
     source: crate::model::TerminalId,
 ) -> Result<(crate::workspace_model::WorkspaceModel, std::path::PathBuf), Error> {
-    let directory = {
-        let host = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(chat) = host.chats.get(&source) {
-            chat.session.launch.recipe.working_directory.clone()
-        } else {
-            host.terminals
-                .get(&source)
-                .ok_or_else(|| {
-                    Error::PermissionDenied("The requesting session is no longer live".into())
-                })?
-                .session
-                .launch
-                .working_directory
-                .clone()
-        }
-    };
+    let directory = host
+        .chat_presentation()
+        .working_directory(source)
+        .or_else(|| host.presentation().working_directory(source))
+        .ok_or_else(|| {
+            Error::PermissionDenied("The requesting session is no longer live".into())
+        })?;
     let model = registry.lock().unwrap_or_else(|p| p.into_inner()).model()?;
     let repository = crate::project_location::place(&directory, &model)
         .project

@@ -2662,7 +2662,7 @@ fn codex_terminal_view(
             .transpose()
             .map_err(unavailable)?
             .unwrap_or(false);
-        record.session.launch.session_id = before.launch.session_id.clone();
+        record.set_launch_session_id(before.launch.session_id.clone());
         record.source_process = source_process;
         record.returning_terminal = false;
         owners = paired_close::Owners::capture(&state, &state.chats[&chat_id])?;

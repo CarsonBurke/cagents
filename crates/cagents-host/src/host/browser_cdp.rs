@@ -314,8 +314,7 @@ impl Bridge {
             return None;
         };
         let host = self.host.upgrade()?;
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.session_working_directory(session)
+        host.session_working_directory(session)
     }
 }
 
