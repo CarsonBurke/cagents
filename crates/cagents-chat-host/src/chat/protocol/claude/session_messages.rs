@@ -403,14 +403,18 @@ impl Claude {
         if let Some(parent) = child
             && fresh_assistant_output
         {
+            let resumed_status = self
+                .unconfirmed_agents
+                .remove(parent)
+                .then_some(ToolStatus::Running);
+            if let Some(status) = resumed_status {
+                self.set_represented_status(parent, status);
+            }
             step.events.push(Event::Subagent {
                 id: parent.into(),
                 kind: String::new(),
                 description: String::new(),
-                status: self
-                    .unconfirmed_agents
-                    .remove(parent)
-                    .then_some(ToolStatus::Running),
+                status: resumed_status,
                 background: None,
                 model: None,
                 waiting: Some(false),
@@ -798,13 +802,18 @@ impl Claude {
                             if agent {
                                 global_task_removals
                                     .extend(self.task_rows_for_agent(child, &tool_id));
+                                let ended = child
+                                    .is_none()
+                                    .then(|| self.ended_agent(&tool_id))
+                                    .flatten();
                                 let background = child.is_none().then(|| {
                                     block["input"]["run_in_background"].as_bool() == Some(true)
                                 });
-                                if background == Some(true) {
+                                if background == Some(true) && ended.is_none() {
                                     self.background_agents.insert(tool_id.clone());
                                 }
                                 let input = &block["input"];
+                                let model = block["input"]["model"].as_str().map(str::to_owned);
                                 let kind = agent_label(
                                     string(input, "name"),
                                     string(input, "description"),
@@ -813,14 +822,21 @@ impl Claude {
                                 if !kind.is_empty() {
                                     self.labelled_agents.insert(tool_id.clone());
                                 }
+                                if child.is_none() {
+                                    self.record_agent_profile(
+                                        &tool_id,
+                                        AgentLabel::of(input),
+                                        model.clone(),
+                                    );
+                                }
                                 step.events.push(Event::Subagent {
-                                    model: block["input"]["model"].as_str().map(str::to_owned),
+                                    model,
                                     waiting: None,
                                     detail: None,
                                     id: tool_id.clone(),
                                     kind: kind.into(),
                                     description: string(&block["input"], "description").into(),
-                                    status: item.content.status(),
+                                    status: ended.or_else(|| item.content.status()),
                                     background,
                                 });
                             }
@@ -952,6 +968,11 @@ impl Claude {
                             started_at: None,
                             at: None,
                         });
+                        let pre_clear_agent = !history
+                            && child.is_none()
+                            && kind.is_none()
+                            && recovered.is_none()
+                            && (self.known_direct_agent(&tool_id) || async_launch(frame));
                         let mut item = recovered.or(previous).unwrap_or_else(|| {
                             let content = match kind {
                                 Some(ToolKind::Command(action)) => {
@@ -975,6 +996,7 @@ impl Claude {
                                 kind => ItemContent::Tool {
                                     name: match kind {
                                         Some(ToolKind::Agent) => "Agent",
+                                        _ if pre_clear_agent => "Agent",
                                         Some(ToolKind::SendMessage) => "SendMessage",
                                         _ => "Tool",
                                     }
@@ -1097,7 +1119,9 @@ impl Claude {
                             // conversation, so only its launch is known.
                             let launched = child.is_none() && async_launch(frame);
                             let ended = self.ended_agent(&tool_id);
-                            if launched && ended.is_none() {
+                            let superseded = child.is_none() && self.is_superseded(&tool_id);
+                            let was_background = self.background_agents.contains(&tool_id);
+                            if launched && ended.is_none() && !superseded {
                                 self.background_agents.insert(tool_id.clone());
                             }
                             let background = self.background_agents.contains(&tool_id);
@@ -1112,24 +1136,63 @@ impl Claude {
                             } else {
                                 item.content.status().unwrap_or(ToolStatus::Running)
                             };
-                            step.events.push(Event::Subagent {
-                                model: None,
-                                waiting: None,
-                                detail: (status == ToolStatus::Failed).then(|| {
-                                    if let ItemContent::Tool { output, .. } = &item.content {
-                                        bounded_failure_detail([output.as_str()])
-                                    } else {
-                                        "The agent failed without reporting a reason".into()
+                            if child.is_none() && status != ToolStatus::Running {
+                                self.background_agents.remove(&tool_id);
+                                if was_background
+                                    && status != ToolStatus::Waiting
+                                    && self.ended_agent(&tool_id) != Some(ToolStatus::Stopped)
+                                {
+                                    self.ended_agents.retain(|(known, _)| known != &tool_id);
+                                    self.ended_agents.push_back((tool_id.clone(), status));
+                                    if self.ended_agents.len() > MAX_TOOLS {
+                                        self.ended_agents.pop_front();
                                     }
-                                }),
-                                id: tool_id.clone(),
-                                kind: String::new(),
-                                description: String::new(),
-                                status: Some(status),
-                                // Claude Code may move an agent it started in
-                                // the foreground there unasked.
-                                background: background.then_some(true),
-                            });
+                                }
+                            }
+                            // Do not fabricate a phantom Subagent row in a
+                            // cleared conversation for an agent that already
+                            // ended or was superseded before the reset.
+                            let show_subagent = child.is_some()
+                                || (!superseded
+                                    && (self.represented_agent(&tool_id)
+                                        || (ended.is_none() && (!pre_clear_agent || launched))));
+                            if show_subagent {
+                                let (sub_kind, sub_description, sub_model) = if child.is_none()
+                                    && !self.represented_agent(&tool_id)
+                                {
+                                    let profile = self
+                                        .agent_profiles
+                                        .get(&tool_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    if !profile.label.kind.is_empty() {
+                                        self.labelled_agents.insert(tool_id.clone());
+                                    }
+                                    self.represented_agents.set(&tool_id, status);
+                                    (profile.label.kind, profile.label.description, profile.model)
+                                } else {
+                                    self.set_represented_status(&tool_id, status);
+                                    (String::new(), String::new(), None)
+                                };
+                                step.events.push(Event::Subagent {
+                                    model: sub_model,
+                                    waiting: None,
+                                    detail: (status == ToolStatus::Failed).then(|| {
+                                        if let ItemContent::Tool { output, .. } = &item.content {
+                                            bounded_failure_detail([output.as_str()])
+                                        } else {
+                                            "The agent failed without reporting a reason".into()
+                                        }
+                                    }),
+                                    id: tool_id.clone(),
+                                    kind: sub_kind,
+                                    description: sub_description,
+                                    status: Some(status),
+                                    // Claude Code may move an agent it started in
+                                    // the foreground there unasked.
+                                    background: background.then_some(true),
+                                });
+                            }
                             if let ItemContent::Tool { output, .. } = &item.content
                                 && let Some(address) = agent_address(structured, output)
                             {
@@ -1247,7 +1310,7 @@ impl Claude {
                             }
                             step.events
                                 .push(key.settlement_with(status, exit_code, detail));
-                        } else {
+                        } else if !pre_clear_agent {
                             self.tool(child, &item);
                             step.events.push(Event::Item(item));
                         }
@@ -1357,24 +1420,54 @@ impl Claude {
             })
             .collect();
         if let Some(parent) = child {
+            let fallback_kind = agent_label(
+                "",
+                string(frame, "task_description"),
+                string(frame, "subagent_type"),
+            );
+            self.record_agent_profile_fallback(
+                parent,
+                fallback_kind,
+                string(frame, "task_description"),
+            );
+            let (kind, description, model) = if self.labelled_agents.contains(parent) {
+                (
+                    String::new(),
+                    string(frame, "task_description").into(),
+                    None,
+                )
+            } else if let Some(profile) = self
+                .agent_profiles
+                .get(parent)
+                .filter(|profile| profile.authoritative && !profile.label.kind.is_empty())
+                .cloned()
+            {
+                self.labelled_agents.insert(parent.into());
+                (
+                    profile.label.kind,
+                    if profile.label.description.is_empty() {
+                        string(frame, "task_description").into()
+                    } else {
+                        profile.label.description
+                    },
+                    profile.model,
+                )
+            } else {
+                (
+                    fallback_kind.into(),
+                    string(frame, "task_description").into(),
+                    None,
+                )
+            };
             step.events.push(Event::Subagent {
-                model: None,
+                model,
                 waiting: None,
                 detail: None,
                 id: parent.into(),
                 // The Agent call's label, once published, outranks what a
                 // child's frame may carry; an empty kind leaves it in place.
-                kind: if self.labelled_agents.contains(parent) {
-                    String::new()
-                } else {
-                    agent_label(
-                        "",
-                        string(frame, "task_description"),
-                        string(frame, "subagent_type"),
-                    )
-                    .into()
-                },
-                description: string(frame, "task_description").into(),
+                kind,
+                description,
                 status: None,
                 background: None,
             });

@@ -1537,3 +1537,77 @@ fn an_in_flight_message_keeps_its_block_ids_past_the_carrier_window() {
     );
     assert!(adapter.message_offsets.len() <= 2048 && adapter.carrier_offsets.len() <= 2048);
 }
+
+#[test]
+fn mid_stream_surviving_background_agent_continues_after_clear_while_root_stream_resets() {
+    let mut adapter = Claude::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    adapter
+        .receive(json!({
+            "type":"assistant","uuid":"a-bg","message":{"id":"m-bg","role":"assistant","content":[
+                {"type":"tool_use","id":"bg-stream","name":"Agent","input":{"name":"Streamer","description":"Stream work","prompt":"Work","run_in_background":true}}
+            ]}
+        }))
+        .unwrap();
+    adapter
+        .receive(json!({
+            "type":"system","subtype":"task_started","uuid":"ts-bg","session_id":session,
+            "task_id":"a-stream","tool_use_id":"bg-stream","task_type":"local_agent",
+            "description":"Stream work","is_backgrounded":true,"spawn_depth":1
+        }))
+        .unwrap();
+
+    // Open a root stream and a surviving background agent's stream.
+    adapter
+        .receive(stream(
+            json!({"type":"message_start","message":{"id":"root-msg"}}),
+        ))
+        .unwrap();
+    adapter.receive(known_block_start(0, "text")).unwrap();
+    adapter
+        .receive(json!({
+            "type":"stream_event","uuid":"child-s0","parent_tool_use_id":"bg-stream",
+            "event":{"type":"message_start","message":{"id":"child-msg"}}
+        }))
+        .unwrap();
+    adapter
+        .receive(json!({
+            "type":"stream_event","uuid":"child-s1","parent_tool_use_id":"bg-stream",
+            "event":{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+        }))
+        .unwrap();
+    assert_eq!(stream_block_counts(&adapter), (2, 0));
+
+    // /clear drops the root stream but keeps the surviving agent's open stream.
+    adapter
+        .receive(json!({"type":"conversation_reset"}))
+        .unwrap();
+    assert!(!adapter.streams.by_parent.contains_key(""));
+    assert!(adapter.streams.by_parent.contains_key("bg-stream"));
+    assert_eq!(stream_block_counts(&adapter), (1, 0));
+
+    // Continuing deltas for the surviving background agent succeed cleanly.
+    let delta = adapter
+        .receive(json!({
+            "type":"stream_event","uuid":"child-s2","parent_tool_use_id":"bg-stream",
+            "event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"still going"}}
+        }))
+        .unwrap();
+    assert!(delta.events.iter().any(|event| matches!(
+        event,
+        Event::SubagentTextDelta { id, delta, .. } if id == "bg-stream" && delta == "still going"
+    )));
+    adapter
+        .receive(json!({
+            "type":"stream_event","uuid":"child-s3","parent_tool_use_id":"bg-stream",
+            "event":{"type":"content_block_stop","index":0}
+        }))
+        .unwrap();
+    adapter
+        .receive(json!({
+            "type":"stream_event","uuid":"child-s4","parent_tool_use_id":"bg-stream",
+            "event":{"type":"message_stop"}
+        }))
+        .unwrap();
+    assert_eq!(stream_block_counts(&adapter), (0, 0));
+}

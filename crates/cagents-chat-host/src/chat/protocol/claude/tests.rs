@@ -20487,3 +20487,526 @@ fn a_scaled_photo_is_turned_upright_as_its_orientation_says() {
     let scaled = image::load_from_memory(&data).unwrap();
     assert_eq!((scaled.width(), scaled.height()), (50, INLINE_IMAGE_SIDE));
 }
+
+#[test]
+fn surviving_background_agents_stay_visible_and_settle_cleanly_after_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    // Start a finished foreground agent, a finished background agent, and a
+    // live background agent before clearing the conversation.
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-launch","message":{"id":"m-launch","role":"assistant","content":[
+            {"type":"tool_use","id":"fg-done","name":"Agent","input":{"name":"Quick","description":"Quick check","prompt":"Check"}},
+            {"type":"tool_use","id":"bg-done","name":"Agent","input":{"name":"Finisher","description":"Old bg","prompt":"Finish","run_in_background":true}},
+            {"type":"tool_use","id":"bg-live","name":"Agent","input":{"name":"Scout","subagent_type":"Explore","description":"Audit auth","model":"haiku","prompt":"Audit","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-fg","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"fg-done","content":"All clear"}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-done","session_id":session,
+        "task_id":"a-done","tool_use_id":"bg-done","task_type":"local_agent",
+        "description":"Old bg","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-bg-done","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-done","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-done"}]}
+        ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-done"}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-done","session_id":session,
+        "task_id":"a-done","tool_use_id":"bg-done","status":"completed","output_file":"/tmp/done",
+        "summary":"Finished before clear"
+    }));
+    lead.receive(background_level(json!([
+        {"task_id":"a-live","task_type":"local_agent","description":"Audit auth"}
+    ])));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-live","session_id":session,
+        "task_id":"a-live","tool_use_id":"bg-live","task_type":"local_agent",
+        "description":"Audit auth","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-bg-live","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-live","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-live"}]}
+        ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-live"}
+    }));
+    lead.receive(json!({"type":"result","subtype":"success","is_error":false,"uuid":"turn-1"}));
+    assert_eq!(
+        subagent_ids(&lead.snapshot),
+        ["fg-done", "bg-done", "bg-live"]
+    );
+
+    // /clear resets the conversation: finished and foreground agents leave,
+    // while the surviving background agent stays visible with its profile.
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-live"]);
+    assert!(lead.snapshot.items.is_empty());
+    let live = &lead.snapshot.subagents[0];
+    assert_eq!(live.kind, "Scout");
+    assert_eq!(live.description, "Audit auth");
+    assert_eq!(live.model.as_deref(), Some("haiku"));
+    assert_eq!(live.status, ToolStatus::Running);
+    assert!(live.background);
+    assert!(live.items.is_empty());
+    assert_eq!(lead.snapshot.background_tasks, 1);
+    assert!(lead.snapshot.holds_work());
+
+    // Post-clear child activity preserves the agent's real name.
+    lead.receive(json!({
+        "type":"assistant","uuid":"child-post","parent_tool_use_id":"bg-live",
+        "message":{"id":"m-child-post","role":"assistant","content":[{"type":"text","text":"Checking token store"}]}
+    }));
+    assert_eq!(lead.snapshot.subagents[0].kind, "Scout");
+    assert_eq!(lead.snapshot.subagents[0].items.len(), 1);
+
+    // Post-clear task_notification + replayed <task-notification> settle the
+    // surviving agent cleanly into one deduplicated Report and no synthetic
+    // claude-task row.
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-live","session_id":session,
+        "task_id":"a-live","tool_use_id":"bg-live","status":"completed","output_file":"/tmp/live",
+        "summary":"Audit found zero issues"
+    }));
+    let mut replay = real_notification(
+        "bg-live",
+        "a-live",
+        "completed",
+        "Audit found zero issues",
+        "",
+        "All checks green.",
+    );
+    replay["isReplay"] = json!(true);
+    lead.receive(replay);
+    lead.receive(background_level(json!([])));
+
+    let live = &lead.snapshot.subagents[0];
+    assert_eq!(live.status, ToolStatus::Succeeded);
+    assert_eq!(lead.snapshot.background_tasks, 0);
+    assert!(!lead.snapshot.holds_work());
+    assert!(
+        !lead
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.id.starts_with("claude-task:")),
+        "surviving background agent must not emit a synthetic claude-task row"
+    );
+    let reports: Vec<_> = lead
+        .snapshot
+        .items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.content,
+                ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(reports.len(), 1);
+    match &reports[0].content {
+        ItemContent::Delivery { summary, .. } => {
+            assert!(summary.contains("Audit auth"), "{summary}")
+        }
+        other => panic!("expected report delivery, got {other:?}"),
+    }
+}
+
+#[test]
+fn surviving_background_agent_known_only_from_task_started_can_stop_after_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.adapter.ready = true;
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-early","message":{"id":"m-early","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-early","name":"Agent","input":{"name":"Early","description":"Scan repo","prompt":"Scan","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-early","session_id":session,
+        "task_id":"a-early","tool_use_id":"bg-early","task_type":"local_agent",
+        "description":"Scan repo","is_backgrounded":true,"spawn_depth":1
+    }));
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-early"]);
+    assert_eq!(lead.snapshot.subagents[0].kind, "Early");
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Running);
+    assert!(lead.snapshot.subagents[0].background);
+
+    let stop = lead
+        .adapter
+        .command(Command::StopSubagent {
+            id: "bg-early".into(),
+        })
+        .unwrap();
+    assert_eq!(stop.writes.len(), 1);
+    assert_eq!(stop.writes[0]["request"]["subtype"], "stop_task");
+    assert_eq!(stop.writes[0]["request"]["task_id"], "a-early");
+
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-early","session_id":session,
+        "task_id":"a-early","tool_use_id":"bg-early","status":"stopped","output_file":"/tmp/early",
+        "summary":"Stopped"
+    }));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Stopped);
+    assert!(
+        !lead
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.id.starts_with("claude-task:"))
+    );
+}
+
+#[test]
+fn waiting_agent_survives_clear_and_expires_if_its_work_disappears() {
+    let mut lead = lead_with_agent_waiting_on_its_command();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({"type":"conversation_reset"}));
+
+    assert_eq!(subagent_ids(&lead.snapshot), ["agent"]);
+    assert_eq!(agent_counts(&lead.snapshot), (0, 0, 1, 0));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Waiting);
+    assert_eq!(lead.snapshot.subagents[0].detail, WAITING_ON_BACKGROUND);
+    assert!(lead.snapshot.subagents[0].background);
+    assert_eq!(lead.adapter.outcome_deadline(), None);
+
+    // The waiting agent's own inner background command stays attributed to the
+    // subagent across the clear and does not deliver a notice into the lead
+    // transcript.
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-inner","session_id":session,
+        "task_id":"b-cmd","tool_use_id":"inner","status":"completed","output_file":"/tmp/inner",
+        "summary":"CI done"
+    }));
+    assert!(
+        !lead
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.id.starts_with("claude-notification:b-cmd:")),
+        "subagent-owned command notification must stay out of the lead transcript"
+    );
+
+    lead.receive(background_level(json!([])));
+    let deadline = lead.adapter.outcome_deadline().unwrap();
+    let step = lead.adapter.expire_outcome(deadline).unwrap();
+    lead.snapshot.apply(step.events);
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Ended);
+    assert_eq!(lead.snapshot.subagents[0].detail, STRANDED);
+}
+
+#[test]
+fn ended_and_superseded_pre_clear_agents_do_not_reopen_after_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-all","message":{"id":"m-all","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-stopped","name":"Agent","input":{"name":"Stopped","description":"Stop me","prompt":"Go","run_in_background":true}},
+            {"type":"tool_use","id":"bg-done","name":"Agent","input":{"name":"Done","description":"Finish me","prompt":"Go","run_in_background":true}},
+            {"type":"tool_use","id":"bg-old","name":"Agent","input":{"name":"Old","description":"Supersede me","prompt":"Go","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-stop","session_id":session,
+        "task_id":"a-stop","tool_use_id":"bg-stopped","task_type":"local_agent",
+        "description":"Stop me","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-stop","session_id":session,
+        "task_id":"a-stop","tool_use_id":"bg-stopped","status":"stopped","output_file":"/tmp/stop",
+        "summary":"Stopped"
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-done","session_id":session,
+        "task_id":"a-done","tool_use_id":"bg-done","task_type":"local_agent",
+        "description":"Finish me","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-done","session_id":session,
+        "task_id":"a-done","tool_use_id":"bg-done","status":"completed","output_file":"/tmp/done",
+        "summary":"Done"
+    }));
+    // Supersede bg-old by binding the same agentId to bg-new, then finish bg-new.
+    lead.receive(json!({
+        "type":"user","uuid":"r-old","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-old","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-shared"}]}
+        ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-shared"}
+    }));
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-new","message":{"id":"m-new","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-new","name":"Agent","input":{"name":"New","description":"Replacement","prompt":"Go","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-new","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-new","content":[{"type":"text","text":"Async agent launched successfully.\nagentId: a-shared"}]}
+        ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":"a-shared"}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-new","session_id":session,
+        "task_id":"a-shared","tool_use_id":"bg-new","status":"completed","output_file":"/tmp/new",
+        "summary":"Replaced done"
+    }));
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert!(lead.snapshot.subagents.is_empty());
+
+    // Late async_launched results, progress, and notifications for pre-clear
+    // ended or superseded agents must neither reopen subagents nor fabricate
+    // claude-task rows.
+    for (tool_id, task_id) in [("bg-stopped", "a-stop"), ("bg-done", "a-done")] {
+        lead.receive(json!({
+            "type":"user","uuid":format!("late-launch-{tool_id}"),"message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":tool_id,"content":[{"type":"text","text":format!("Async agent launched successfully.\nagentId: {task_id}")}]}
+            ]},"tool_use_result":{"isAsync":true,"status":"async_launched","agentId":task_id}
+        }));
+    }
+    for (tool_id, task_id) in [
+        ("bg-stopped", "a-stop"),
+        ("bg-done", "a-done"),
+        ("bg-old", "a-shared"),
+    ] {
+        lead.receive(json!({
+            "type":"system","subtype":"task_progress","uuid":format!("tp-{tool_id}"),"session_id":session,
+            "task_id":task_id,"tool_use_id":tool_id,"description":"Late progress"
+        }));
+        lead.receive(json!({
+            "type":"system","subtype":"task_notification","uuid":format!("tn-late-{tool_id}"),"session_id":session,
+            "task_id":task_id,"tool_use_id":tool_id,"status":"failed","output_file":"/tmp/late",
+            "summary":"Late notice"
+        }));
+        lead.receive(json!({
+            "type":"result","uuid":format!("res-late-{tool_id}"),"parent_tool_use_id":tool_id,
+            "subtype":"error_during_execution","is_error":true,"result":"late error"
+        }));
+    }
+    // Even a stray task_started for a superseded pre-clear agent cannot resurrect it.
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-superseded","session_id":session,
+        "task_id":"a-shared","tool_use_id":"bg-old","task_type":"local_agent",
+        "description":"Superseded","is_backgrounded":true,"spawn_depth":1
+    }));
+    assert!(lead.snapshot.subagents.is_empty());
+    assert!(
+        lead.snapshot
+            .items
+            .iter()
+            .all(|item| !item.id.starts_with("claude-task:")
+                && item.id != "bg-stopped"
+                && item.id != "bg-done"),
+        "late receipts for ended/superseded pre-clear agents must not leak Tool or claude-task rows: {:?}",
+        lead.snapshot
+            .items
+            .iter()
+            .map(|i| &i.id)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn surviving_agent_failure_diagnostic_is_preserved_across_task_notification_after_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-fail","message":{"id":"m-fail","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-fail","name":"Agent","input":{"name":"Failing","description":"Deploy","prompt":"Deploy","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-fail","session_id":session,
+        "task_id":"a-fail","tool_use_id":"bg-fail","task_type":"local_agent",
+        "description":"Deploy","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-fail"]);
+
+    lead.receive(json!({
+        "type":"result","uuid":"child-res","parent_tool_use_id":"bg-fail",
+        "subtype":"error_during_execution","is_error":true,"result":"permission denied"
+    }));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Failed);
+    assert_eq!(lead.snapshot.subagents[0].detail, "permission denied");
+
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-fail","session_id":session,
+        "task_id":"a-fail","tool_use_id":"bg-fail","status":"failed","output_file":"/tmp/fail",
+        "summary":"generic failure"
+    }));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Failed);
+    assert_eq!(lead.snapshot.subagents[0].detail, "permission denied");
+}
+
+#[test]
+fn fallback_background_tasks_prunes_pre_clear_foreground_commands_on_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-fg","session_id":session,
+        "task_id":"fg-cmd","tool_use_id":"call-fg","task_type":"local_bash",
+        "description":"Foreground build","is_backgrounded":false
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-bg","session_id":session,
+        "task_id":"bg-cmd","tool_use_id":"call-bg","task_type":"local_bash",
+        "description":"Background watcher","is_backgrounded":true
+    }));
+    assert_eq!(lead.snapshot.background_tasks, 1);
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(lead.snapshot.background_tasks, 1);
+}
+
+#[test]
+fn pre_clear_ended_agent_restarted_after_clear_restores_its_profile() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-reopen","message":{"id":"m-reopen","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-reopen","name":"Agent","input":{
+                "name":"Analyst","subagent_type":"Plan","description":"Review PR","model":"sonnet",
+                "prompt":"Review","run_in_background":true
+            }}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-reopen-1","session_id":session,
+        "task_id":"a-reopen","tool_use_id":"bg-reopen","task_type":"local_agent",
+        "description":"Review PR","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_notification","uuid":"tn-reopen-1","session_id":session,
+        "task_id":"a-reopen","tool_use_id":"bg-reopen","status":"completed","output_file":"/tmp/r1",
+        "summary":"First pass done"
+    }));
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert!(lead.snapshot.subagents.is_empty());
+
+    // Restarting the pre-clear agent (e.g. via SendMessage) re-enters the
+    // cleared conversation with its saved profile and Running status.
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-reopen-2","session_id":session,
+        "task_id":"a-reopen","tool_use_id":"bg-reopen","task_type":"local_agent",
+        "description":"Review PR","is_backgrounded":true,"spawn_depth":1
+    }));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-reopen"]);
+    let reopened = &lead.snapshot.subagents[0];
+    assert_eq!(reopened.status, ToolStatus::Running);
+    assert_eq!(reopened.kind, "Analyst");
+    assert_eq!(reopened.description, "Review PR");
+    assert_eq!(reopened.model.as_deref(), Some("sonnet"));
+    assert!(
+        !lead
+            .snapshot
+            .items
+            .iter()
+            .any(|item| item.id.starts_with("claude-task:"))
+    );
+}
+
+#[test]
+fn synchronously_failed_background_agent_does_not_survive_clear() {
+    let mut lead = Lead::default();
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-sync-fail","message":{"id":"m-sync-fail","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-sync-fail","name":"Agent","input":{"name":"BadType","description":"Invalid","prompt":"Go","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"user","uuid":"r-sync-fail","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"bg-sync-fail","is_error":true,"content":"Unknown subagent type"}
+        ]}
+    }));
+    assert_eq!(lead.snapshot.subagents[0].status, ToolStatus::Failed);
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert!(lead.snapshot.subagents.is_empty());
+}
+
+#[test]
+fn surviving_agent_in_flight_child_tool_keeps_its_kind_across_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-live","message":{"id":"m-live","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-tool","name":"Agent","input":{"name":"Reader","description":"Read files","prompt":"Read","run_in_background":true}}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-tool","session_id":session,
+        "task_id":"a-tool","tool_use_id":"bg-tool","task_type":"local_agent",
+        "description":"Read files","is_backgrounded":true,"spawn_depth":1
+    }));
+    lead.receive(json!({
+        "type":"assistant","uuid":"c-call","parent_tool_use_id":"bg-tool",
+        "message":{"id":"m-child","role":"assistant","content":[
+            {"type":"tool_use","id":"child-read","name":"Read","input":{"file_path":"/repo/lib.rs"}}
+        ]}
+    }));
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-tool"]);
+
+    lead.receive(json!({
+        "type":"user","uuid":"c-res","parent_tool_use_id":"bg-tool",
+        "message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":"child-read","content":"fn main() {}"}
+        ]}
+    }));
+    assert!(lead.snapshot.subagents[0].items.iter().any(|item| matches!(
+        &item.content,
+        ItemContent::Command {
+            action: CommandAction::Read,
+            command,
+            output,
+            status: ToolStatus::Succeeded,
+            ..
+        } if command == "/repo/lib.rs" && output == "fn main() {}"
+    )));
+}
+
+#[test]
+fn live_background_agent_profile_survives_many_short_lived_agents_before_clear() {
+    let mut lead = Lead::default();
+    let session = "00000000-0000-4000-8000-000000000001";
+    lead.receive(json!({
+        "type":"assistant","uuid":"a-long","message":{"id":"m-long","role":"assistant","content":[
+            {"type":"tool_use","id":"bg-long","name":"Agent","input":{
+                "name":"LongRunner","description":"Long audit","model":"opus",
+                "prompt":"Audit","run_in_background":true
+            }}
+        ]}
+    }));
+    lead.receive(json!({
+        "type":"system","subtype":"task_started","uuid":"ts-long","session_id":session,
+        "task_id":"a-long","tool_use_id":"bg-long","task_type":"local_agent",
+        "description":"Long audit","is_backgrounded":true,"spawn_depth":1
+    }));
+    for index in 0..MAX_TOOLS + 8 {
+        let id = format!("short-{index}");
+        lead.receive(json!({
+            "type":"assistant","uuid":format!("a-{id}"),"message":{"id":format!("m-{id}"),"role":"assistant","content":[
+                {"type":"tool_use","id":id,"name":"Agent","input":{"name":format!("Short{index}"),"description":"Quick","prompt":"Go"}}
+            ]}
+        }));
+        lead.receive(json!({
+            "type":"user","uuid":format!("r-{id}"),"message":{"role":"user","content":[
+                {"type":"tool_result","tool_use_id":id,"content":"Done"}
+            ]}
+        }));
+    }
+
+    lead.receive(json!({"type":"conversation_reset"}));
+    assert_eq!(subagent_ids(&lead.snapshot), ["bg-long"]);
+    let live = &lead.snapshot.subagents[0];
+    assert_eq!(live.kind, "LongRunner");
+    assert_eq!(live.description, "Long audit");
+    assert_eq!(live.model.as_deref(), Some("opus"));
+}

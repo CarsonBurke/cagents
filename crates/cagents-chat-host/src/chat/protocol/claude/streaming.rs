@@ -108,6 +108,17 @@ pub(super) struct ActiveMessages {
 }
 
 impl ActiveMessages {
+    /// Drops active streams except those whose parent scope matches `keep`,
+    /// keeping `block_count` in sync with the retained streams.
+    pub(super) fn retain_parents(&mut self, keep: impl Fn(&str) -> bool) {
+        self.by_parent.retain(|parent, _| keep(parent));
+        self.block_count = self
+            .by_parent
+            .values()
+            .map(|message| message.blocks.len())
+            .sum();
+    }
+
     /// Starts `parent`'s message `id`, returning the unsettled tool calls
     /// of the message it displaces, if any.
     fn start<'a>(
@@ -368,14 +379,18 @@ impl Claude {
                 } else {
                     // Only actual new child API activity clears a retryable
                     // child failure; an unrelated background notice cannot.
+                    let resumed_status = self
+                        .unconfirmed_agents
+                        .remove(parent)
+                        .then_some(ToolStatus::Running);
+                    if let Some(status) = resumed_status {
+                        self.set_represented_status(parent, status);
+                    }
                     step.events.push(Event::Subagent {
                         id: parent.into(),
                         kind: String::new(),
                         description: String::new(),
-                        status: self
-                            .unconfirmed_agents
-                            .remove(parent)
-                            .then_some(ToolStatus::Running),
+                        status: resumed_status,
                         background: None,
                         model: None,
                         waiting: Some(false),
