@@ -1369,7 +1369,7 @@ fn held_palette_pane_action_cannot_change_scope_after_actual_update_prepare() {
             response,
         })));
         assert!(
-            app.update_prepared,
+            app.window_exit.update_prepared,
             "real Prepare admitted the palette-open window"
         );
         drop(app.update(held.clone()));

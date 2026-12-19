@@ -173,7 +173,7 @@ impl State {
 
 impl Cagents {
     pub(super) fn browser_factory_task(&mut self) -> Task<Message> {
-        if self.exit.is_some() {
+        if self.window_exit.exit.is_some() {
             return Task::none();
         }
         let Some(parent_id) = self.core.main_window_id() else {
@@ -241,7 +241,7 @@ impl Cagents {
         generation: Uuid,
         result: Result<BrowserFactoryBinding, BrowserUnavailable>,
     ) -> Task<Message> {
-        if self.exit.is_some()
+        if self.window_exit.exit.is_some()
             || !self
                 .browser_backend
                 .checking(generation, self.core.main_window_id())
@@ -299,7 +299,7 @@ impl Cagents {
     }
 
     pub(super) fn browser_factory_poll(&mut self, generation: Uuid) -> Task<Message> {
-        if self.exit.is_some()
+        if self.window_exit.exit.is_some()
             || !self
                 .browser_backend
                 .checking(generation, self.core.main_window_id())
@@ -390,7 +390,7 @@ impl Cagents {
         operation: Uuid,
         result: CapabilityProbe,
     ) -> Task<Message> {
-        if self.exit.is_some()
+        if self.window_exit.exit.is_some()
             || !self
                 .browser_backend
                 .checking(generation, self.core.main_window_id())
@@ -531,7 +531,7 @@ impl Cagents {
     /// on a second try, such as one the compositor was slow to answer. Panes
     /// it settled as unavailable load if this one finds the browser.
     pub(super) fn recheck_browser(&mut self) -> Task<Message> {
-        if self.exit.is_some() || !self.browser_backend.reopen() {
+        if self.window_exit.exit.is_some() || !self.browser_backend.reopen() {
             return Task::none();
         }
         self.browser_factory_task()

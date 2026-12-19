@@ -764,7 +764,7 @@ impl Cagents {
                     && matches!(directory, Directory::Available)
                     && !self.modal_is_open()
                     && !self.chrome_ui.is_open()
-                    && !self.update_prepared
+                    && !self.window_exit.update_prepared
                     && !self.focused_repository_is_saving()
                 {
                     // Explicit consent, after rechecking the exact existing

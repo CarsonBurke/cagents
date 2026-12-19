@@ -1250,7 +1250,7 @@ impl Cagents {
     }
 
     pub(super) fn window_update_blocker(&self) -> Option<&'static str> {
-        if self.window_close_save.is_some() {
+        if self.window_exit.window_close_save.is_some() {
             return Some("Wait for the window to finish saving before updating.");
         }
 

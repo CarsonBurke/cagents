@@ -1003,7 +1003,7 @@ impl Cagents {
     pub(super) fn sync_git_shown(&mut self) {
         // Without a refresh subscription nothing reads on a timer; focus
         // coming back runs a periodic check against the rows last noted.
-        if !self.refresh_ui.watching() || self.modal_is_open() || self.update_prepared {
+        if !self.refresh_ui.watching() || self.modal_is_open() || self.window_exit.update_prepared {
             return;
         }
         if !self.refresh_ui.git.entries.values().any(Entry::degraded) {

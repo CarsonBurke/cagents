@@ -2698,7 +2698,7 @@ fn a_menu_left_open_does_not_swallow_a_send() {
 fn a_send_while_an_update_is_prepared_says_so() {
     let mut peer = peer();
     write(&mut peer.app, peer.card, "first prompt");
-    peer.app.update_prepared = true;
+    peer.app.window_exit.update_prepared = true;
 
     let target = draft_runtime(&peer.app, peer.card).target;
     assert_send_refusal(target, SendRefusal::UpdatePrepared, "first prompt", || {

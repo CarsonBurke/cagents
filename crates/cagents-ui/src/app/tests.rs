@@ -135,7 +135,7 @@ fn update_prepare_vetoes_dirty_editor_without_closing_or_freezing() {
         response,
     }));
     assert!(receiver.try_recv().unwrap().starts_with("error:"));
-    assert!(!app.update_prepared);
+    assert!(!app.window_exit.update_prepared);
     assert!(app.cards.contains_key(&card));
     assert!(app.dirty_repository_close.is_none());
 }
@@ -143,14 +143,14 @@ fn update_prepare_vetoes_dirty_editor_without_closing_or_freezing() {
 #[test]
 fn cancelled_update_unfreezes_the_existing_window() {
     let mut app = context_inspector_test_app(true);
-    app.update_prepared = true;
+    app.window_exit.update_prepared = true;
     let (response, receiver) = std::sync::mpsc::sync_channel(1);
     let _ = app.update(Message::UiUpdate(instance::UiUpdateRequest {
         action: instance::UiUpdateAction::Cancel,
         response,
     }));
     assert_eq!(receiver.try_recv().unwrap(), "ok");
-    assert!(!app.update_prepared);
+    assert!(!app.window_exit.update_prepared);
     assert!(app.workspace.focused().is_some());
 }
 
@@ -163,7 +163,7 @@ fn update_freeze_drains_diff_basis_resolution_without_accepting_new_choices() {
     drop(runtime.update(RepositoryAction::SelectCommittedBasis { card, choice }));
     app.cards
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
-    app.update_prepared = true;
+    app.window_exit.update_prepared = true;
     let basis = DiffBasis::CommitToParent {
         oid: crate::repository::Oid::parse_object("ab".repeat(20)).unwrap(),
         parent: None,
@@ -1234,7 +1234,7 @@ async fn popup_close_callbacks_and_requests_preserve_the_main_window() {
     }
     drop(app.update(Message::WindowCloseRequested(popup)));
 
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert!(app.dirty_repository_close.is_none());
     assert!(app.transient_work_close.is_none());
     assert_eq!(app.core.main_window_id(), Some(main));
@@ -1248,7 +1248,7 @@ async fn popup_close_callbacks_and_requests_preserve_the_main_window() {
     let reply = window_close::close_save_reply(app.update(close)).await;
     drop(app.update(reply));
     assert_eq!(
-        app.exit,
+        app.window_exit.exit,
         Some(ApplicationExit {
             closing: Some(main),
             servers_reaped: false,
@@ -1273,7 +1273,7 @@ fn popup_close_preserves_unsaved_work_without_opening_application_confirmation()
     }
     drop(app.update(Message::WindowCloseRequested(popup)));
 
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert!(app.dirty_repository_close.is_none());
     assert!(app.transient_work_close.is_none());
     assert_eq!(app.core.main_window_id(), Some(main));
@@ -1286,7 +1286,7 @@ fn popup_close_preserves_unsaved_work_without_opening_application_confirmation()
         .on_close_requested(main)
         .expect("main close is admitted");
     drop(app.update(close));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert_eq!(app.core.main_window_id(), Some(main));
     let confirmation = app.dirty_repository_close.as_ref().unwrap();
     assert_eq!(confirmation.card, card);
@@ -1315,7 +1315,7 @@ fn committed_exit_closes_the_window_before_the_process_exits() {
         chats_closed: true,
         permission_changes_finished: true,
     });
-    assert_eq!(app.exit, closing);
+    assert_eq!(app.window_exit.exit, closing);
     // Released, so libcosmic's report of the closed window cannot end the
     // application under the reap the exit is still waiting on, and the
     // frames iced may draw before it removes the window must not panic.
@@ -1327,7 +1327,7 @@ fn committed_exit_closes_the_window_before_the_process_exits() {
     insert_dirty_repository(&mut app, card);
     let _ = app.update(Message::WindowCloseRequested(window));
     assert!(app.dirty_repository_close.is_none());
-    assert_eq!(app.exit, closing);
+    assert_eq!(app.window_exit.exit, closing);
 }
 
 #[tokio::test]
@@ -1347,10 +1347,10 @@ async fn termination_persists_window_state_without_waiting_for_a_close_confirmat
 
     drop(app.update(Message::WindowCloseRequested(window)));
     assert!(app.dirty_repository_close.is_some());
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
 
     drop(app.update(Message::TerminationRequested));
-    assert_eq!(app.exit.unwrap().closing, Some(window));
+    assert_eq!(app.window_exit.exit.unwrap().closing, Some(window));
     drop(app);
 
     let store = crate::persistence::StateStore::open(&path, boot).unwrap();
@@ -1376,9 +1376,9 @@ fn termination_can_commit_exit_with_a_retained_file_operation() {
     assert!(app.operation_recovery_pending());
 
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     drop(app.update(Message::TerminationRequested));
-    assert_eq!(app.exit.unwrap().closing, Some(window));
+    assert_eq!(app.window_exit.exit.unwrap().closing, Some(window));
 }
 
 #[test]
@@ -1458,7 +1458,7 @@ fn prepared_pr_checkout_rechecks_original_branch_source_and_update_admission() {
             )
             .unwrap(),
         );
-        app.update_prepared = changed == "update";
+        app.window_exit.update_prepared = changed == "update";
         let preparation = crate::model::OperationId::new();
         app.preparing_pr_checkouts.insert(card, preparation);
         app.report_notice(TransientNotice::progress(
@@ -1539,7 +1539,7 @@ fn pending_pull_request_checkout_fences_actual_window_close_and_update_dispatch(
             .contains("checkout reconciliation")
     );
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert_eq!(app.core.main_window_id(), Some(window));
     assert_eq!(app.transient_work_close, Some(window));
     assert!(app.cards.contains_key(&card));
@@ -1596,7 +1596,7 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
             "Unsaved automation".into(),
         ));
     drop(app.update(Message::WindowCloseRequested(window)));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert_eq!(app.transient_work_close, Some(window));
     assert!(app.modal_is_open());
     assert!(app.dialog().is_some());
@@ -1610,11 +1610,11 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
     assert!(!app.automation_ui.has_draft());
     // The discard schedules a fresh close request so device/repository/chat
     // blockers are checked again instead of entering exit directly.
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     let reply =
         window_close::close_save_reply(app.update(Message::WindowCloseRequested(window))).await;
     drop(app.update(reply));
-    assert!(app.exit.is_some());
+    assert!(app.window_exit.exit.is_some());
 }
 #[test]
 fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
@@ -1642,7 +1642,7 @@ fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
     drop(app.update(Message::DiscardAutomationAndClose(old)));
     assert!(app.automation_ui.draft_dirty());
     assert_eq!(app.transient_work_close, Some(window));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
 }
 #[test]
 fn automation_draft_modal_blocks_workspace_messages_and_keep_preserves_the_draft() {
@@ -1717,9 +1717,9 @@ fn exit_waits_for_both_the_window_and_the_language_servers() {
             )
         };
         let _ = app.update(first);
-        assert!(!app.exit.unwrap().is_complete());
+        assert!(!app.window_exit.exit.unwrap().is_complete());
         let _ = app.update(second);
-        assert!(app.exit.unwrap().is_complete());
+        assert!(app.window_exit.exit.unwrap().is_complete());
     }
 }
 
@@ -1734,7 +1734,7 @@ fn another_window_closing_does_not_finish_the_exit() {
     let _ = app.update(Message::LanguageServersReaped);
     let _ = app.update(Message::WindowClosed(window::Id::unique()));
 
-    assert!(!app.exit.unwrap().is_complete());
+    assert!(!app.window_exit.exit.unwrap().is_complete());
 }
 
 /// iced reports every window it removes; outside an exit that is not half
@@ -1744,7 +1744,7 @@ fn window_closed_outside_an_exit_is_ignored() {
     let mut app = context_inspector_test_app(false);
     let _ = app.update(Message::WindowClosed(window::Id::unique()));
     let _ = app.update(Message::LanguageServersReaped);
-    assert_eq!(app.exit, None);
+    assert_eq!(app.window_exit.exit, None);
 }
 
 #[test]
@@ -1758,7 +1758,7 @@ fn unresolved_repository_keeps_the_window_open_on_close() {
     let _ = app.update(Message::WindowCloseRequested(window));
 
     assert!(app.dirty_repository_close.is_some());
-    assert_eq!(app.exit, None);
+    assert_eq!(app.window_exit.exit, None);
     assert_eq!(app.core.main_window_id(), Some(window));
 }
 
@@ -4153,7 +4153,7 @@ async fn reviewed_update_prepare_flushes_folder_editor_selection_before_handoff(
         action: instance::UiUpdateAction::Cancel,
         response,
     })));
-    assert!(!app.update_prepared);
+    assert!(!app.window_exit.update_prepared);
 }
 
 /// Typing, caret moves and scrolling in an editor arrive once per key,
@@ -13983,14 +13983,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         session_recovery: session_recovery::State::default(),
         settings_draft: SettingsDraft::from_settings(&settings),
         settings_persistence: settings_persistence::State::new(&settings),
-        update_prepared: false,
-        update_flush_pending: false,
-        update_generation: 0,
-        update_committed: false,
-        window_close_save: None,
-        window_close_attempt: 0,
-        verified_exit_snapshot: None,
-        exit: None,
+        window_exit: window_lifecycle::ExitState::default(),
         document_tone_stale: false,
         settings,
         #[cfg(target_os = "linux")]

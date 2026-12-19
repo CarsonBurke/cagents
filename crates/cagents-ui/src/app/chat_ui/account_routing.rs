@@ -1211,7 +1211,7 @@ impl Cagents {
                 "The usage check timed out. Your message is kept.",
             );
         }
-        if self.update_prepared {
+        if self.window_exit.update_prepared {
             return self.decline_send(
                 target,
                 SendRefusal::UpdatePrepared,

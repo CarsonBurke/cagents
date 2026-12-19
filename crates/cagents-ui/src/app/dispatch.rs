@@ -109,7 +109,7 @@ impl Cagents {
         // that would have closed it may never be delivered.
         if self.chrome_ui.workspace_preview.is_some()
             && (matches!(&message, Message::Sidebar(action) if workspace_destination(action).is_some())
-                || self.update_prepared
+                || self.window_exit.update_prepared
                 || self.workspace_inputs_blocked()
                 || self.chat_ui.image_dialog.is_some())
         {
@@ -129,7 +129,10 @@ impl Cagents {
         // would be thought open until the app restarts.
         let surface_closed = matches!(message, Message::WindowCloseRequested(window)
             if self.core.main_window_id() != Some(window));
-        if self.update_prepared && !surface_closed && user_message_blocked_during_update(&message) {
+        if self.window_exit.update_prepared
+            && !surface_closed
+            && user_message_blocked_during_update(&message)
+        {
             // Nothing else would ever deliver this removal.
             if let Message::CommitClose(card) = message {
                 self.abandon_removal(card);
@@ -1299,7 +1302,7 @@ impl Cagents {
                 #[cfg(target_os = "linux")]
                 instance::UiUpdateAction::Recheck(_) => self.recheck_startup(request),
                 instance::UiUpdateAction::Prepare => {
-                    if self.update_prepared {
+                    if self.window_exit.update_prepared {
                         let _ = request
                             .response
                             .send("error: window is already preparing an update".into());
@@ -1314,11 +1317,7 @@ impl Cagents {
                     let drafts = self.flush_settings_drafts();
                     self.persist();
                     let save = self.capture_workspace_save();
-                    self.update_prepared = true;
-                    self.update_flush_pending = true;
-                    self.update_committed = false;
-                    self.update_generation = self.update_generation.wrapping_add(1);
-                    let generation = self.update_generation;
+                    let generation = self.window_exit.begin_update_prepare();
                     self.status = Some(TransientNotice::warning("Saving windows for update…"));
                     Task::batch([
                         drafts,
@@ -1339,15 +1338,13 @@ impl Cagents {
                     ])
                 }
                 instance::UiUpdateAction::Cancel => {
-                    if self.update_committed {
+                    if self.window_exit.update_committed {
                         let _ = request
                             .response
                             .try_send("error: window is already closing".into());
                         return Task::none();
                     }
-                    self.update_prepared = false;
-                    self.update_flush_pending = false;
-                    self.update_generation = self.update_generation.wrapping_add(1);
+                    self.window_exit.cancel_update_prepare();
                     self.status = Some(TransientNotice::warning(
                         "Update cancelled; window is ready.",
                     ));
@@ -1355,7 +1352,10 @@ impl Cagents {
                     Task::none()
                 }
                 instance::UiUpdateAction::Commit => {
-                    if !self.update_prepared || self.update_flush_pending || self.update_committed {
+                    if !self.window_exit.update_prepared
+                        || self.window_exit.update_flush_pending
+                        || self.window_exit.update_committed
+                    {
                         let _ = request
                             .response
                             .send("error: window was not prepared".into());
@@ -1367,8 +1367,10 @@ impl Cagents {
                     }
                     self.persist();
                     let save = self.capture_workspace_save();
-                    self.update_flush_pending = true;
-                    let generation = self.update_generation;
+                    let generation = self
+                        .window_exit
+                        .begin_update_commit_flush()
+                        .expect("commit precondition checked above");
                     cosmic::task::future(async move {
                         let (saved, result) = flush_workspace(save).await;
                         Message::UiUpdateFlushed {
@@ -1391,28 +1393,28 @@ impl Cagents {
                 if let Ok(saved) = saved {
                     self.acknowledge_settings_save(saved);
                 }
-                if generation != self.update_generation || !self.update_prepared {
+                if !self.window_exit.matches_active_update(generation) {
                     let _ =
                         response.try_send("error: window update preparation was cancelled".into());
                     return Task::none();
                 }
-                self.update_flush_pending = false;
+                self.window_exit.update_flush_pending = false;
                 match result {
                     Ok(()) => {
                         if response.try_send("ok".into()).is_err() {
-                            self.update_prepared = false;
+                            self.window_exit.update_prepared = false;
                             self.status = Some(TransientNotice::warning(
                                 "Updater disconnected; window is ready.",
                             ));
                             return Task::none();
                         }
                         if committing {
-                            self.update_committed = true;
+                            self.window_exit.update_committed = true;
                             return self.exit_after_language_servers();
                         }
                     }
                     Err(error) => {
-                        self.update_prepared = false;
+                        self.window_exit.update_prepared = false;
                         self.status = Some(TransientNotice::error(error.clone()));
                         let _ = response.try_send(format!("error: {error}").replace('\n', " "));
                     }
@@ -1420,14 +1422,9 @@ impl Cagents {
                 Task::none()
             }
             Message::UiUpdateWatchdog(generation) => {
-                if self.update_prepared
-                    && !self.update_committed
-                    && generation == self.update_generation
-                {
+                if self.window_exit.should_watchdog_update(generation) {
                     if !instance::update_in_progress() {
-                        self.update_prepared = false;
-                        self.update_flush_pending = false;
-                        self.update_generation = self.update_generation.wrapping_add(1);
+                        self.window_exit.cancel_update_prepare();
                         self.status =
                             Some(TransientNotice::warning("Update ended; window is ready."));
                     } else {
@@ -1453,8 +1450,8 @@ impl Cagents {
                 }
                 // libcosmic reports the closed window through this same
                 // request, and a second close must not reopen the exit.
-                if self.exit.is_some()
-                    || self.window_close_save.is_some()
+                if self.window_exit.exit.is_some()
+                    || self.window_exit.window_close_save.is_some()
                     || self.dirty_repository_close.is_some()
                 {
                     return Task::none();
@@ -2743,7 +2740,7 @@ impl Cagents {
             Message::Commands(action) => self.update_commands(action),
             Message::PromptAnswering(action) => {
                 let task = self.update_prompt_answering(action);
-                if self.exit.is_some_and(|exit| !exit.permission_changes_finished)
+                if self.window_exit.exit.is_some_and(|exit| !exit.permission_changes_finished)
                     && !self.prompt_answering.changes_pending()
                 {
                     Task::batch([
@@ -2871,12 +2868,12 @@ impl Cagents {
             }
             Message::LanguageServersReaped => self.advance_exit(|exit| exit.servers_reaped = true),
             Message::ExitDaemonRequestsTimedOut => {
-                if self.exit.is_some_and(|exit| !exit.chats_closed) {
+                if self.window_exit.exit.is_some_and(|exit| !exit.chats_closed) {
                     tracing::warn!(
                         "exiting before the daemon acknowledged every chat close handoff"
                     );
                 }
-                if self.exit.is_some_and(|exit| !exit.permission_changes_finished) {
+                if self.window_exit.exit.is_some_and(|exit| !exit.permission_changes_finished) {
                     tracing::warn!("exiting before every session's prompt-answering switch settled");
                 }
                 self.advance_exit(|exit| {

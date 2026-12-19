@@ -954,7 +954,7 @@ async fn attention_committed_window_close_stops_claiming_viewed_content_during_e
         Some(session.id)
     );
     let close = app.update(Message::WindowCloseRequested(window));
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     let receipt = close_save_reply(close).await;
     assert!(matches!(
         &receipt,
@@ -962,7 +962,7 @@ async fn attention_committed_window_close_stops_claiming_viewed_content_during_e
     ));
     // Deliver the real save receipt and hold the reap task it returns.
     drop(app.update(receipt));
-    assert!(app.exit.is_some());
+    assert!(app.window_exit.exit.is_some());
     assert!(app.core.main_window_id().is_none());
     assert!(
         app.refresh_ui.focused,
@@ -1029,7 +1029,7 @@ async fn window_close_receipt_rechecks_background_edits_and_withdraws_attention(
     insert_dirty_repository(&mut app, editor);
     drop(app.update(receipt));
 
-    assert!(app.exit.is_none());
+    assert!(app.window_exit.exit.is_none());
     assert_eq!(app.core.main_window_id(), Some(window));
     assert_eq!(
         app.dirty_repository_close.as_ref().unwrap().intent,
@@ -2630,7 +2630,7 @@ fn lifecycle_notice_does_not_open_over_dirty_modal_or_changed_backend_and_old_ge
                 workspace.generation += 1;
                 app.durable = Arc::new(workspace);
             }
-            "update" => app.update_prepared = true,
+            "update" => app.window_exit.update_prepared = true,
             "close" => {
                 app.workspace
                     .request_close(app.workspace.focused().unwrap())

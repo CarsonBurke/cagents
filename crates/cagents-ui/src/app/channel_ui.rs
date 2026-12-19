@@ -1201,7 +1201,7 @@ impl Cagents {
                 }
             };
         }
-        if self.update_prepared
+        if self.window_exit.update_prepared
             || self.focused_repository_is_saving()
             || (self.modal_is_open() && !action.answers_own_dialog())
         {
@@ -2993,7 +2993,10 @@ impl Cagents {
         let deferred = &self.channel_ui.deferred_project_deletions;
         // Leaving the channel rebuilds the strip. Let a pane's accepted close
         // commit or release its reservation before changing the strip.
-        if deferred.is_empty() || self.update_prepared || self.workspace.pending_close().is_some() {
+        if deferred.is_empty()
+            || self.window_exit.update_prepared
+            || self.workspace.pending_close().is_some()
+        {
             return None;
         }
         let ready = self

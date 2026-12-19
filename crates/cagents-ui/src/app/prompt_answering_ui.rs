@@ -98,7 +98,7 @@ mod tests {
         assert_eq!(app.core.main_window_id(), None);
         drop(app.update(Message::WindowClosed(window)));
         drop(app.update(Message::LanguageServersReaped));
-        assert!(!app.exit.unwrap().is_complete());
+        assert!(!app.window_exit.exit.unwrap().is_complete());
 
         // A settled request releases the next one, even after the window closes.
         for sequence in [first.sequence, first.sequence + 1] {
@@ -106,7 +106,10 @@ mod tests {
                 sequence,
                 result: Arc::new(Err("offline".into())),
             })));
-            assert_eq!(app.exit.unwrap().is_complete(), sequence != first.sequence);
+            assert_eq!(
+                app.window_exit.exit.unwrap().is_complete(),
+                sequence != first.sequence
+            );
         }
     }
 
