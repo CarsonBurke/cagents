@@ -135,7 +135,7 @@ pub fn evidence(
             let windows: AccountEvidence = account
                 .windows
                 .iter()
-                .filter(|(_, window)| window.kind != WindowKind::Scoped)
+                .filter(|(window_key, window)| whole_account(window_key, window))
                 .filter_map(|(window_key, window)| {
                     let evidence = window_evidence(window, workload, series, subagent_load, now);
                     (evidence.stretches > 0).then(|| (window_key.clone(), evidence))
@@ -144,6 +144,14 @@ pub fn evidence(
             (!windows.is_empty()).then(|| (key.clone(), windows))
         })
         .collect()
+}
+
+/// Whether `window` may be one every conversation on its account draws on.
+/// A key naming a scope (`limit:scope`), a model pool (`agy:…`) or a scoped
+/// slot (`id:slot`) is one some models draw on, whatever its kind; routing
+/// decides exactly, and this only spares learning what it would discard.
+fn whole_account(key: &str, window: &WindowHistory) -> bool {
+    window.kind != WindowKind::Scoped && !key.contains(':')
 }
 
 /// What one window's runs say. Its readings divide time into stretches:

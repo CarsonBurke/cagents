@@ -494,11 +494,7 @@ fn command_basis(
         // the learned rates, from all of the account's work, can't tell apart.
         let learned = account
             .evidence
-            .filter(|_| {
-                pool_group.is_none()
-                    && window.kind != WindowKind::Scoped
-                    && super::model_pool(window).is_none()
-            })
+            .filter(|_| whole_account(variant.provider, pool_group, window))
             .and_then(|evidence| evidence.get(&window.key));
         modeled.push(capacity::Window {
             remaining: f64::from(window.left()),
@@ -566,6 +562,29 @@ fn command_basis(
     })
 }
 
+/// The models or surface `window` is limited to, where it is.
+fn model_scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
+    match provider {
+        Provider::Claude => claude::window_scope(window).or_else(|| {
+            claude::stable_window_key(&window.key)
+                .split_once(':')
+                .map(|(_, scope)| scope)
+        }),
+        Provider::Codex if window.kind == WindowKind::Scoped => codex::window_scope(window),
+        Provider::Omp if window.kind == WindowKind::Scoped => omp::window_scope(window),
+        _ => None,
+    }
+}
+
+/// Whether every conversation on the account draws on `window`, so that
+/// rates learned from all of its work apply to it.
+fn whole_account(provider: Provider, pool_group: Option<&str>, window: &UsageWindow) -> bool {
+    pool_group.is_none()
+        && window.kind != WindowKind::Scoped
+        && model_scope(provider, window).is_none()
+        && super::model_pool(window).is_none()
+}
+
 fn command_window_kind(
     variant: &CommandVariant<'_>,
     pool_group: Option<&str>,
@@ -577,17 +596,7 @@ fn command_window_kind(
             .then(|| AntigravityPool::window_kind(bucket, window.span_secs));
     }
 
-    let scoped = match variant.provider {
-        Provider::Claude => claude::window_scope(window).or_else(|| {
-            claude::stable_window_key(&window.key)
-                .split_once(':')
-                .map(|(_, scope)| scope)
-        }),
-        Provider::Codex if window.kind == WindowKind::Scoped => codex::window_scope(window),
-        Provider::Omp if window.kind == WindowKind::Scoped => omp::window_scope(window),
-        _ => None,
-    };
-    if let Some(scope) = scoped {
+    if let Some(scope) = model_scope(variant.provider, window) {
         let model = variant.model?;
         let matches_scope = matches_model_scope(variant.provider, model, scope)
             || variant.provider == Provider::Codex

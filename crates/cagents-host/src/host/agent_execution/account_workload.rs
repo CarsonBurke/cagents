@@ -280,8 +280,9 @@ impl Sampler {
         let Some(at) = self.last else {
             return false;
         };
-        let since = self.written_at.unwrap_or(at);
-        let mut changed = workload.cover(self.covered_from.unwrap_or(at), at);
+        // After an interruption, what was worked since was worked after it.
+        let since = self.covered_from.unwrap_or(at);
+        let mut changed = workload.cover(since, at);
         self.pending.retain(|key, pending| {
             let worked = pending.worked.round() as u64;
             let delegated = pending.delegated.round() as u64;

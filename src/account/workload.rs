@@ -301,10 +301,8 @@ impl Workload {
         let mut changed = false;
         self.accounts.retain(|key, series| {
             if keep.is_some_and(|keep| !keep.contains(key))
-                || series
-                    .knots
-                    .last()
-                    .is_none_or(|last| last.at < oldest && series.load.is_idle())
+                // Past its hold, a load says nothing.
+                || series.knots.last().is_none_or(|last| last.at < oldest)
             {
                 changed = true;
                 return false;

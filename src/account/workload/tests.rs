@@ -176,3 +176,73 @@ fn the_file_round_trips_and_a_damaged_one_reads_as_empty() {
     std::fs::write(path(directory.path()), b"\x02garbage").unwrap();
     assert_eq!(read(&path(directory.path())), Workload::default());
 }
+
+#[test]
+fn changes_of_load_within_a_minute_move_the_last_knot_and_keep_counts_exact() {
+    let mut series = Series::default();
+    series.advance(T, T + 10 * MINUTE, 10 * MINUTE, 0, None, load(1, 0));
+    // A change well after the knot before it adds a knot, even with two.
+    series.advance(
+        T + 10 * MINUTE,
+        T + 10 * MINUTE + 20_000,
+        20_000,
+        0,
+        None,
+        load(2, 0),
+    );
+    assert_eq!(series.knots.len(), 3);
+    // Another change within a minute of that knot's predecessor moves the
+    // last knot instead, and no steady line continues across the merge.
+    series.advance(
+        T + 10 * MINUTE + 20_000,
+        T + 10 * MINUTE + 40_000,
+        40_000,
+        0,
+        Some(load(2, 0)),
+        load(1, 0),
+    );
+    assert_eq!(series.knots.len(), 3);
+    let last = *series.knots.last().unwrap();
+    assert_eq!(
+        (last.at, last.worked),
+        (T + 10 * MINUTE + 40_000, 10 * MINUTE + 60_000)
+    );
+    assert_eq!(series.knots[1].worked, 10 * MINUTE);
+    series.advance(
+        T + 10 * MINUTE + 40_000,
+        T + 12 * MINUTE,
+        80_000,
+        0,
+        Some(load(1, 0)),
+        load(1, 0),
+    );
+    assert_eq!(series.knots.len(), 4);
+}
+
+#[test]
+fn work_after_an_idle_stretch_starts_where_the_stretch_ended() {
+    let mut series = Series::default();
+    series.advance(T, T + HOUR, HOUR, 0, None, Load::default());
+    // Idle for hours; then a minute of work measured from `since`.
+    series.advance(
+        T + 5 * HOUR,
+        T + 5 * HOUR + MINUTE,
+        MINUTE,
+        0,
+        None,
+        load(1, 0),
+    );
+    assert_eq!(series.hours_at(T + 3 * HOUR, 0.6), 1.0);
+    assert_eq!(series.hours_at(T + 5 * HOUR, 0.6), 1.0);
+    assert!(series.hours_at(T + 5 * HOUR + MINUTE, 0.6) > 1.0);
+}
+
+#[test]
+fn a_series_last_measured_working_is_still_forgotten_with_age() {
+    let mut workload = Workload::default();
+    let mut series = Series::default();
+    series.advance(T, T + HOUR, HOUR, 0, None, load(3, 0));
+    workload.accounts.insert("a".into(), series);
+    assert!(workload.prune(None, T + HOUR + RETENTION_MS + 1));
+    assert!(workload.accounts.is_empty());
+}

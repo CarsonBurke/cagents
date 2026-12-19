@@ -1162,3 +1162,22 @@ fn an_account_learned_to_spend_slowly_carries_more_work() {
     };
     assert!(fast.committed_basis_points > other.committed_basis_points);
 }
+
+#[test]
+fn only_windows_every_conversation_draws_on_take_learned_rates() {
+    let session = window(WindowKind::Session, 0.2, Some(4 * HOUR));
+    assert!(whole_account(Provider::Claude, None, &session));
+    assert!(!whole_account(Provider::Claude, Some("gemini"), &session));
+    // An unfamiliar Claude limit read as a session window still names the
+    // models it limits.
+    let named = UsageWindow {
+        key: "five_hour_opus:claude-opus".into(),
+        ..session.clone()
+    };
+    assert!(!whole_account(Provider::Claude, None, &named));
+    let scoped = UsageWindow {
+        kind: WindowKind::Scoped,
+        ..session
+    };
+    assert!(!whole_account(Provider::Codex, None, &scoped));
+}
