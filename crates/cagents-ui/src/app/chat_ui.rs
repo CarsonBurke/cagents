@@ -2027,6 +2027,7 @@ fn open_folded_messages(
     opened: &mut Revised<HashMap<String, bool>>,
     search: &mut find::Disclosure,
     expanded: &HashSet<String>,
+    unfolded: &HashSet<String>,
     previous: &[turn::Turn],
     next: &[turn::Turn],
     next_items: &[Arc<chat::Item>],
@@ -2039,7 +2040,17 @@ fn open_folded_messages(
         else {
             continue;
         };
-        if !expanded.contains(&first.id) || search.reader_turn(&turn.key, opened).is_some() {
+        let item_expanded = expanded.contains(&first.id);
+        let open_step_parts: Vec<&str> = unfolded
+            .iter()
+            .filter_map(|key| {
+                let (id, part) = key.rsplit_once('#')?;
+                (id == first.id && coordination::is_step_open_part(part)).then_some(key.as_str())
+            })
+            .collect();
+        if (!item_expanded && open_step_parts.is_empty())
+            || search.reader_turn(&turn.key, opened).is_some()
+        {
             continue;
         }
         let was = previous
@@ -2051,7 +2062,11 @@ fn open_folded_messages(
         }
         // A message the search opened opens its group for the search too,
         // which gives both back when it ends.
-        if search.opened_item(&first.id) {
+        let opened_by_search = (item_expanded && search.opened_item(&first.id))
+            || (!item_expanded
+                && !open_step_parts.is_empty()
+                && open_step_parts.iter().all(|key| search.opened_part(key)));
+        if opened_by_search {
             search.turn(&turn.key, opened);
         } else {
             search.inherit_turn(&turn.key, true, opened);

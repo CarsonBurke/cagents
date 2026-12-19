@@ -9220,6 +9220,40 @@ fn each_step_of_a_multi_message_card_opens_its_own_detail_and_the_call_folds() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(disclosure(runtime), [false, true, false]);
     assert!(runtime.row_expanded(&item));
+    // Multi-step cards label their shared command fold explicitly so it does
+    // not read as belonging only to the last step row.
+    let cached = &runtime.cache[&item.id];
+    let settings = design::markdown_settings(&cosmic::Theme::dark(), design::TEXT_TRANSCRIPT);
+    let mut card = runtime.coordination_card(
+        &item,
+        cached,
+        cached.coordination.as_deref().expect("a card"),
+        settings,
+    );
+    let mut tree = iced::advanced::widget::Tree::new(&card);
+    let renderer = crate::app::tests::headless_renderer();
+    let limits =
+        iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(600.0, 2000.0));
+    let node = card.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let accessible = card.as_widget().a11y_nodes(
+        iced::advanced::Layout::new(&node),
+        &tree,
+        iced::mouse::Cursor::Unavailable,
+    );
+    assert!(
+        a11y_nodes(&accessible).any(|node| {
+            node.node().role() == iced_accessibility::accesskit::Role::Button
+                && node.node().label() == Some("Shared command")
+        }),
+        "multi-step card fold should be labeled 'Shared command'"
+    );
+    assert!(
+        !a11y_nodes(&accessible).any(|node| {
+            node.node().role() == iced_accessibility::accesskit::Role::Button
+                && node.node().label() == Some("Command")
+        }),
+        "multi-step card fold must not use the single-step 'Command' label"
+    );
     let open = selectable(runtime);
     assert!(open.contains("The frame-cost fix is in."), "{open}");
     assert!(!open.contains("Rebase when you are ready."), "{open}");

@@ -276,6 +276,10 @@ impl Disclosure {
     pub fn opened_item(&self, id: &str) -> bool {
         self.items.contains(id)
     }
+    /// Whether this search, not the reader, unfolded part `key`.
+    pub fn opened_part(&self, key: &str) -> bool {
+        self.parts.contains(key)
+    }
     pub fn manual_item(&mut self, id: &str) {
         self.items.remove(id);
     }

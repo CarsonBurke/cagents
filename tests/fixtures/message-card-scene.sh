@@ -242,7 +242,7 @@ if [ "$scene" = multi ]; then
         "$ne" drive click "$asked" >/dev/null 2>&1 || log "click failed"
         sleep 2
         shot multi-open
-        click 'Command' && shot multi-command
+        (click 'Shared command' || click 'Command') && shot multi-command
     else
         log "not found: the ask"
     fi

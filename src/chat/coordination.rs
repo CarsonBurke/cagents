@@ -804,22 +804,47 @@ fn printed(
     let count = invoked.len();
     let opens = |at: usize, line: &str| prints[at].headed() && opens(&invoked[at].0, line);
     let lines: Vec<&str> = output.split_inclusive('\n').collect();
+    let asks = |at: usize| {
+        prints[at].headed() && matches!(&invoked[at].0, Kind::Message(message) if message.waits)
+    };
+    let blank = |index: usize| {
+        lines
+            .get(index)
+            .is_some_and(|line| line.trim_end_matches(['\n', '\r']).is_empty())
+    };
+    let is_message_heading =
+        |line: &str| !crate::control::transcript_output::read_messages(line).is_empty();
+    let blank_between_replies = |line_index: usize| {
+        let Some(prev) = line_index.checked_sub(1) else {
+            return false;
+        };
+        if !blank(prev) {
+            return false;
+        }
+        // An empty-body reply ends on `"{heading}\n\n"` (one blank line right
+        // after its heading), whereas a second reply within the same `ask`
+        // after an empty body puts two blank lines between headings.
+        let after_empty_body_heading = prev
+            .checked_sub(1)
+            .and_then(|before| lines.get(before))
+            .is_some_and(|before| is_message_heading(before.trim_end_matches(['\n', '\r'])));
+        !after_empty_body_heading
+    };
     // An answered ask prints only its answers, each headed by who sent it,
     // optionally preceded by a cold-wake notice separated from the replies by a
-    // blank line. Such a line begins the ask only straight after a send or
-    // reply, which prints no messages of its own and never puts a blank line
-    // after its own delivery notes; after an inbox, a launch or another ask,
-    // it is one of theirs.
+    // blank line. Within one ask, each subsequent reply is also preceded by a
+    // blank line (never a cold-wake notice), while the previous ask ends on a
+    // non-blank body/receipt line or a single blank line after an empty-body
+    // heading. A send, reply, or hidden command prints no messages of its own;
+    // after an inbox or a launch, a message line stays theirs.
     let answers = |at: usize, next: usize, line_index: usize, line: &str| {
+        let cold_wake = line.starts_with("Session ") && blank(line_index + 1);
+        let heading = is_message_heading(line);
         next == at + 1
-            && prints[at] == Prints::Line
-            && prints[next].headed()
-            && matches!(&invoked[next].0, Kind::Message(message) if message.waits)
-            && (!crate::control::transcript_output::read_messages(line).is_empty()
-                || (line.starts_with("Session ")
-                    && lines
-                        .get(line_index + 1)
-                        .is_some_and(|after| after.trim().is_empty())))
+            && asks(next)
+            && (cold_wake || heading)
+            && (matches!(prints[at], Prints::Line | Prints::Hidden)
+                || (asks(at) && (cold_wake || !blank_between_replies(line_index))))
     };
     let mut starts = vec![output.len(); count];
     starts[0] = 0;
@@ -836,9 +861,7 @@ fn printed(
                     .find(|&next| opens(next, text) || prints[next].headed())
                     .filter(|&next| opens(next, text) || answers(at, next, line_index, text))
             };
-            let next_is_blank = lines
-                .get(line_index + 1)
-                .is_some_and(|after| after.trim().is_empty());
+            let next_is_blank = blank(line_index + 1);
             let next = match (prints[at], opened) {
                 // Notes may follow a receipt; the next invocation's line
                 // ends them, or else the line after it begins one that has
@@ -2170,6 +2193,97 @@ mod tests {
             [format!("{SENT_A}{cold_send}"), cold_ask.to_owned()]
         );
         assert!(read[0].outcome.receipt.is_some());
+        assert_eq!(read[1].outcome.messages.len(), 1);
+    }
+
+    /// #8220: consecutive `ask` invocations split cleanly even when the first
+    /// received multiple replies (joined by blank lines) or either woke a cold
+    /// session (`Session ...\n\n<reply>`).
+    #[test]
+    fn consecutive_asks_split_with_multiple_replies_cold_wakes_and_errors() {
+        // 1. Single reply each.
+        let reply_a = "ab12  from session aaaaaaaa\n  First answer.\n";
+        let reply_b = "cd34  from session bbbbbbbb\n  Second answer.\n";
+        let output = format!("{reply_a}{reply_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [reply_a, reply_b]);
+        assert_eq!(read[0].outcome.messages.len(), 1);
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        // 2. First ask received two replies separated by a blank line; both stay on A.
+        let multi_a = "ab12  from session aaaaaaaa\n  Part one.\n\nef56  from session aaaaaaaa\n  Part two.\n";
+        let output = format!("{multi_a}{reply_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [multi_a, reply_b]);
+        assert_eq!(read[0].outcome.messages.len(), 2);
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        // 3. Both asks print cold-wake notices followed by blank lines before replies.
+        let cold_a = "Session aaaaaaaa's prompt cache had likely expired.\n\nab12  from session aaaaaaaa\n  Ready A.\n";
+        let cold_b = "Session bbbbbbbb's prompt cache had likely expired.\n\ncd34  from session bbbbbbbb\n  Ready B.\n";
+        let output = format!("{cold_a}{cold_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [cold_a, cold_b]);
+        assert_eq!(read[0].outcome.messages.len(), 1);
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        // 4. First ask gets two replies, second prints nothing or prints a CLI error.
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", multi_a);
+        assert_eq!(printed_by(&read, multi_a), [multi_a, ""]);
+        assert_eq!(read[0].outcome.messages.len(), 2);
+        assert!(read[1].outcome.messages.is_empty());
+
+        let err_b = "cagents: no session named b\n";
+        let output = format!("{multi_a}{err_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [multi_a, err_b]);
+        assert_eq!(read[0].outcome.messages.len(), 2);
+        assert_eq!(read[1].outcome.error.as_deref(), Some("no session named b"));
+
+        // 5. First ask fails, second ask succeeds.
+        let err_a = "cagents: no session named a\n";
+        let output = format!("{err_a}{reply_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [err_a, reply_b]);
+        assert_eq!(read[0].outcome.error.as_deref(), Some("no session named a"));
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        // 6. Multi-paragraph reply body (blank line indented with two spaces) stays on A.
+        let multipara_a = "ab12  from session aaaaaaaa\n  Para one.\n  \n  Para two.\n";
+        let output = format!("{multipara_a}{reply_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [multipara_a, reply_b]);
+        assert_eq!(read[0].outcome.messages.len(), 1);
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        // 7. Empty-body reply on A (`heading\n\n`) splits cleanly before B,
+        //    whereas two replies inside A after an empty body (`heading\n\n\nheading`) stay on A.
+        let empty_a = "ab12  from session aaaaaaaa\n\n";
+        let output = format!("{empty_a}{reply_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [empty_a, reply_b]);
+        assert_eq!(read[0].outcome.messages.len(), 1);
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        let empty_then_second_a =
+            "ab12  from session aaaaaaaa\n\n\nef56  from session aaaaaaaa\n  Follow-up.\n";
+        let output = format!("{empty_then_second_a}{reply_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [empty_then_second_a, reply_b]);
+        assert_eq!(read[0].outcome.messages.len(), 2);
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        // 8. Hidden predecessor (`>/dev/null`) does not swallow the following ask's reply.
+        let read = steps("cagents ask a 'q1' >/dev/null; cagents ask b 'q2'", reply_b);
+        assert_eq!(printed_by(&read, reply_b), ["", reply_b]);
+        assert!(read[0].outcome.messages.is_empty());
+        assert_eq!(read[1].outcome.messages.len(), 1);
+
+        // 9. Cold-wake notice on B still splits even after an empty-body reply on A.
+        let output = format!("{empty_a}{cold_b}");
+        let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
+        assert_eq!(printed_by(&read, &output), [empty_a, cold_b]);
+        assert_eq!(read[0].outcome.messages.len(), 1);
         assert_eq!(read[1].outcome.messages.len(), 1);
     }
 
