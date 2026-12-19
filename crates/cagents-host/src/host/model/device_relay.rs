@@ -47,6 +47,56 @@ pub(super) const DROP: &str = "DROP TABLE device_lineages;
      ALTER TABLE messages DROP COLUMN carried_from;
      ALTER TABLE messages DROP COLUMN sender_device;";
 
+/// Schema 62. Records when each peer lineage last proved itself so lineages
+/// that no longer have mail or live agents can be pruned after retention.
+pub(super) fn migrate_seen(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    tx.execute_batch(
+        "ALTER TABLE device_peer_lineages ADD COLUMN seen_ms INTEGER NOT NULL DEFAULT 0;",
+    )
+    .map_err(|error| error.to_string())?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64;
+    tx.execute(
+        "UPDATE device_peer_lineages SET seen_ms = COALESCE(
+             (SELECT MAX(created_ms) FROM messages
+              WHERE recipient_lineage = device_peer_lineages.lineage
+                 OR sender_lineage = device_peer_lineages.lineage),
+             ?1
+         )",
+        [now],
+    )
+    .map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+pub(super) const DROP_SEEN: &str = "ALTER TABLE device_peer_lineages DROP COLUMN seen_ms;";
+
+/// Drops peer lineages last seen before `before` that no longer have any
+/// messages in the mailbox or any live agent they started on this device.
+pub(super) fn prune_peer_lineages_in(
+    tx: &rusqlite::Transaction<'_>,
+    before: u64,
+) -> Result<usize, String> {
+    tx.execute(
+        "DELETE FROM device_peer_lineages
+         WHERE seen_ms < ?1
+           AND NOT EXISTS(
+               SELECT 1 FROM messages
+               WHERE recipient_lineage = device_peer_lineages.lineage
+                  OR sender_lineage = device_peer_lineages.lineage
+           )
+           AND NOT EXISTS(
+               SELECT 1 FROM live_agents
+               WHERE CASE WHEN json_valid(origin) THEN json_extract(origin, '$.Child.parent') END
+                   = device_peer_lineages.lineage
+           )",
+        [before as i64],
+    )
+    .map_err(|error| error.to_string())
+}
+
 /// A reply waits here, rather than going to the linked computer, while the
 /// message it answers is one its sender waits on here: a session of this
 /// computer, or a linked computer's session asking through a connection made
@@ -70,18 +120,25 @@ fn lineage(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<Lineage> {
 
 impl Registry {
     /// Records that `peer`'s session of lineage `remote` there proved itself
-    /// here as `lineage`, its peer lineage.
+    /// here as `lineage`, its peer lineage, at `seen_ms`.
     pub(crate) fn note_peer_lineage(
         &mut self,
         peer: uuid::Uuid,
         remote: Lineage,
         lineage: Lineage,
+        seen_ms: u64,
     ) -> Result<(), String> {
         self.db
             .execute(
-                "INSERT INTO device_peer_lineages(lineage, peer, remote) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(lineage) DO NOTHING",
-                params![lineage.to_string(), peer.to_string(), remote.to_string()],
+                "INSERT INTO device_peer_lineages(lineage, peer, remote, seen_ms)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(lineage) DO UPDATE SET seen_ms = MAX(seen_ms, excluded.seen_ms)",
+                params![
+                    lineage.to_string(),
+                    peer.to_string(),
+                    remote.to_string(),
+                    seen_ms as i64
+                ],
             )
             .map(drop)
             .map_err(|error| error.to_string())
@@ -289,5 +346,113 @@ impl Registry {
             )
             .map(drop)
             .map_err(store_error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent_execution::{
+        Origin,
+        mailbox::{Party, State},
+    };
+
+    fn test_message(from: Lineage, to: Lineage, created_ms: u64) -> Message {
+        Message {
+            id: MessageId::new(),
+            from: Party {
+                lineage: Some(from),
+                session: None,
+                title: None,
+                device: None,
+            },
+            to: Party {
+                lineage: Some(to),
+                session: None,
+                title: None,
+                device: None,
+            },
+            reply_to: None,
+            body: "hello".into(),
+            wait_until_ms: None,
+            state: State::Pending,
+            created_ms,
+        }
+    }
+
+    #[test]
+    fn prune_messages_drops_old_peer_lineages_without_messages_or_live_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut registry = Registry::at(&dir.path().join("registry.sqlite3")).unwrap();
+        let peer = uuid::Uuid::new_v4();
+        let old_unused = Lineage(TerminalId::new());
+        let old_with_msg = Lineage(TerminalId::new());
+        let old_with_live_agent = Lineage(TerminalId::new());
+        let recent_unused = Lineage(TerminalId::new());
+        let refreshed = Lineage(TerminalId::new());
+
+        registry
+            .note_peer_lineage(peer, Lineage(TerminalId::new()), old_unused, 100)
+            .unwrap();
+        registry
+            .note_peer_lineage(peer, Lineage(TerminalId::new()), old_with_msg, 100)
+            .unwrap();
+        registry
+            .note_peer_lineage(peer, Lineage(TerminalId::new()), old_with_live_agent, 100)
+            .unwrap();
+        registry
+            .note_peer_lineage(peer, Lineage(TerminalId::new()), recent_unused, 900)
+            .unwrap();
+        registry
+            .note_peer_lineage(peer, Lineage(TerminalId::new()), refreshed, 100)
+            .unwrap();
+        // Re-proving refreshes seen_ms so it survives pruning.
+        registry
+            .note_peer_lineage(peer, Lineage(TerminalId::new()), refreshed, 800)
+            .unwrap();
+
+        // Keep one recent message on `old_with_msg` and one live agent owned by `old_with_live_agent`.
+        let msg = test_message(Lineage(TerminalId::new()), old_with_msg, 600);
+        registry.post_message(&msg).unwrap();
+        let live_origin = serde_json::to_string(&Origin::Child {
+            parent: old_with_live_agent,
+        })
+        .unwrap();
+        registry
+            .db
+            .execute(
+                "INSERT INTO agents(id, origin, record, session_id, closed)
+                 VALUES (?1, ?2, '{}', ?3, 0)",
+                params![
+                    TerminalId::new().to_string(),
+                    live_origin,
+                    TerminalId::new().to_string(),
+                ],
+            )
+            .unwrap();
+
+        // Prune before t=500: only `old_unused` is dropped.
+        registry.prune_messages(500).unwrap();
+        assert_eq!(registry.peer_of(old_unused).unwrap(), None);
+        assert_eq!(registry.peer_of(old_with_msg).unwrap(), Some(peer));
+        assert_eq!(registry.peer_of(old_with_live_agent).unwrap(), Some(peer));
+        assert_eq!(registry.peer_of(recent_unused).unwrap(), Some(peer));
+        assert_eq!(registry.peer_of(refreshed).unwrap(), Some(peer));
+
+        // Once `old_with_msg`'s message is pruned (before t=700), `old_with_msg`
+        // is also dropped in the same transaction.
+        registry.prune_messages(700).unwrap();
+        assert_eq!(registry.peer_of(old_with_msg).unwrap(), None);
+        assert_eq!(registry.peer_of(old_with_live_agent).unwrap(), Some(peer));
+        assert_eq!(registry.peer_of(recent_unused).unwrap(), Some(peer));
+        assert_eq!(registry.peer_of(refreshed).unwrap(), Some(peer));
+
+        // Once the live agent is closed, `old_with_live_agent` is dropped too.
+        registry
+            .db
+            .execute("UPDATE agents SET closed = 1", [])
+            .unwrap();
+        registry.prune_messages(700).unwrap();
+        assert_eq!(registry.peer_of(old_with_live_agent).unwrap(), None);
     }
 }

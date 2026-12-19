@@ -2028,7 +2028,17 @@ fn process_wire_request(
         if stream.is_some_and(|stream| request_abandoned(stream, false)) {
             return Err(WireFailure::Abandoned);
         }
-        let delivery = reply.send().map_err(agent_acceptance_refusal)?;
+        let sent = reply.send().map_err(agent_acceptance_refusal)?;
+        let delivery = if sent.needs_record() {
+            let _shared = gate.shared();
+            if ensure_control_open(host).is_ok() {
+                sent.record().map_err(agent_acceptance_refusal)?
+            } else {
+                sent.into_delivery()
+            }
+        } else {
+            sent.into_delivery()
+        };
         let reply = match operation {
             Operation::SendMessage(_) => Reply::Sent(delivery.sent),
             Operation::Send(_) => Reply::Delivered(delivery),

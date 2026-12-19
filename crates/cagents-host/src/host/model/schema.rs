@@ -248,6 +248,9 @@ pub(super) fn downgrade(path: &Path, target: u32) -> Result<Option<u32>, String>
     checkpoint("commands_preserved")?;
     for step in (target + 1..=version).rev() {
         match step {
+            62 => tx
+                .execute_batch(super::device_relay::DROP_SEEN)
+                .map_err(|error| error.to_string())?,
             // An older daemon reads an unnamed channel as it reads one New
             // channel made, so the names schema 61 took away stay away.
             61 => {}
@@ -575,6 +578,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
     static FIFTY_NINE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     static SIXTY_ONE: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
+    static SIXTY_TWO: OnceLock<Result<(Layout, Layout), String>> = OnceLock::new();
     let published = match version {
         12 => &TWELVE,
         13 => &THIRTEEN,
@@ -626,6 +630,7 @@ fn published_layouts(version: u32) -> Result<&'static (Layout, Layout), String> 
         59 => &FIFTY_NINE,
         60 => &SIXTY,
         61 => &SIXTY_ONE,
+        62 => &SIXTY_TWO,
         _ => return Err(format!("unsupported published registry layout {version}")),
     };
     published

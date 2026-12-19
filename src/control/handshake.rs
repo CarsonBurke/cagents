@@ -80,6 +80,22 @@ impl ControlClient {
         )
     }
 
+    /// Like [`Self::connect_with_hangup`], bounded by `deadline` across both
+    /// socket connect (including SSH bridge startup) and daemon handshake.
+    pub fn connect_with_hangup_before(
+        socket_path: &Path,
+        deadline: Instant,
+        connected: impl FnOnce(Hangup) -> io::Result<()>,
+    ) -> Result<Self, ControlError> {
+        Self::connect_with_policy_at(
+            socket_path,
+            deadline,
+            deadline,
+            |stream| connected(Hangup(stream.try_clone()?)),
+            HandshakePolicy::ReportCapacity,
+        )
+    }
+
     /// The stable identity reported by this connection's daemon, when supported.
     pub fn device_id(&self) -> Option<crate::device::DeviceId> {
         self.device_id
@@ -103,22 +119,34 @@ impl ControlClient {
         connected: impl FnOnce(&UnixStream) -> io::Result<()>,
         policy: HandshakePolicy,
     ) -> Result<Self, ControlError> {
+        let now = Instant::now();
+        let deadline = now + Self::handshake_timeout(crate::device::is_bridge_socket(socket_path));
+        Self::connect_with_policy_at(
+            socket_path,
+            deadline,
+            deadline.min(now + io_timeout()),
+            connected,
+            policy,
+        )
+    }
+
+    fn connect_with_policy_at(
+        socket_path: &Path,
+        deadline: Instant,
+        write_deadline: Instant,
+        connected: impl FnOnce(&UnixStream) -> io::Result<()>,
+        policy: HandshakePolicy,
+    ) -> Result<Self, ControlError> {
         #[cfg(feature = "ui")]
         let health_request = crate::daemon_health::begin();
-        let deadline =
-            Instant::now() + Self::handshake_timeout(crate::device::is_bridge_socket(socket_path));
         let result = (|| {
-            let stream = connect_until(
-                socket_path,
-                deadline.min(Instant::now() + io_timeout()),
-                || false,
-            )
-            .map_err(ControlError::Connect)?;
+            let stream = connect_until(socket_path, write_deadline, || false)
+                .map_err(ControlError::Connect)?;
             connected(&stream).map_err(ControlError::Configure)?;
             Self::from_stream_at(
                 stream,
                 deadline,
-                deadline.min(Instant::now() + io_timeout()),
+                write_deadline,
                 policy,
                 None::<fn() -> Instant>,
             )
@@ -483,5 +511,69 @@ impl HandshakeClient {
             local.record(device_id);
         }
         Ok((proof.clone(), capabilities, device_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    #[test]
+    fn connect_with_hangup_before_honors_caller_deadline_and_delivers_hangup() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("silent.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let accept = std::thread::spawn(move || {
+            // Accept and hold the connection silent until the client times out.
+            let _held = listener.accept().ok();
+            std::thread::sleep(Duration::from_millis(600));
+        });
+
+        let delivered = Arc::new(AtomicBool::new(false));
+        let delivered_flag = delivered.clone();
+        let started = Instant::now();
+        let err = ControlClient::connect_with_hangup_before(
+            &socket,
+            started + Duration::from_millis(150),
+            move |_hangup| {
+                delivered_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .expect_err("silent server must time out");
+        let elapsed = started.elapsed();
+
+        assert!(
+            delivered.load(Ordering::SeqCst),
+            "hangup handle must be delivered before waiting for handshake"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "deadline was ignored: waited {elapsed:?} (err: {err})"
+        );
+        assert!(
+            matches!(
+                err,
+                ControlError::ReplyTimeout { .. } | ControlError::Frame(_)
+            ),
+            "unexpected error: {err:?}"
+        );
+
+        // An already-expired deadline fails promptly without blocking.
+        let expired_start = Instant::now();
+        let expired = ControlClient::connect_with_hangup_before(
+            &socket,
+            expired_start - Duration::from_millis(10),
+            |_| Ok(()),
+        );
+        assert!(expired.is_err());
+        assert!(expired_start.elapsed() < Duration::from_secs(1));
+
+        let _ = accept.join();
     }
 }

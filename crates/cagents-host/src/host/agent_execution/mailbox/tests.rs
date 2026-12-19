@@ -2644,7 +2644,7 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
     store
         .lock()
         .unwrap()
-        .note_peer_lineage(peer, laptop, linked)
+        .note_peer_lineage(peer, laptop, linked, 1)
         .unwrap();
     let party = |lineage| Party {
         lineage: Some(lineage),

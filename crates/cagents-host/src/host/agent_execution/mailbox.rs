@@ -740,7 +740,7 @@ fn leave(
     outgoing: Outgoing,
 ) -> Result<(Delivery, Option<Vec<Member>>), AcceptanceError> {
     if let Some(reply) = device_reply(host, authority, &outgoing)? {
-        return Ok((reply.send()?, None));
+        return Ok((reply.send()?.record()?, None));
     }
     let (origin, session) = mailbox_caller(host, authority)?;
     let (delivery, members) = leave_as(
@@ -772,8 +772,10 @@ pub(in crate::host) struct DeviceReply {
 impl DeviceReply {
     /// Carries the reply to its device and says how it reaches its
     /// recipient there. Reaching the device can take a while, so nothing
-    /// here waits on it: no lock and no control admission is held.
-    pub(in crate::host) fn send(self) -> Result<Delivery, AcceptanceError> {
+    /// here waits on it: no lock and no control admission is held. Call
+    /// [`devices::RelayedDelivery::record`] under control admission once the
+    /// remote device accepted it.
+    pub(in crate::host) fn send(self) -> Result<devices::RelayedDelivery, AcceptanceError> {
         devices::reply(
             &self.registry,
             &self.device,
@@ -1896,6 +1898,7 @@ impl Handle {
         let (queued_failed, deferred) = self.start_queued(host);
         let compaction_due = self.deliver_compactions(host, &limits);
         let delivery = self.deliver_messages(host, &limits);
+        self.0.devices.kick_with_room(&self.0.registry);
         self.poll_late_answers();
         let (released, delivery_failed) = delivery?;
         let update = {

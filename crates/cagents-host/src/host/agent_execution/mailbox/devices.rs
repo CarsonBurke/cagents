@@ -79,6 +79,9 @@ struct ControlState {
     kicked: bool,
     /// Ends the open connection, and with it a watch under way.
     hangup: Option<Hangup>,
+    /// Sessions whose mail was left on the device because their local mailbox
+    /// was at [`MAX_PENDING`], so delivery freeing room kicks this watcher.
+    full: BTreeSet<Lineage>,
 }
 
 impl Control {
@@ -89,6 +92,7 @@ impl Control {
     fn stop(&self) {
         let mut state = self.state();
         state.stopped = true;
+        state.full.clear();
         if let Some(hangup) = &state.hangup {
             hangup.hang_up();
         }
@@ -99,6 +103,25 @@ impl Control {
     /// ending it if it is open.
     fn kick(&self) {
         let mut state = self.state();
+        state.kicked = true;
+        state.full.clear();
+        if let Some(hangup) = &state.hangup {
+            hangup.hang_up();
+        }
+        self.changed.notify_all();
+    }
+
+    fn set_full(&self, full: BTreeSet<Lineage>) {
+        self.state().full = full;
+    }
+
+    fn clear_full_and_kick(&self, ready: &BTreeSet<Lineage>) {
+        let mut state = self.state();
+        let before = state.full.len();
+        state.full.retain(|lineage| !ready.contains(lineage));
+        if state.full.len() == before {
+            return;
+        }
         state.kicked = true;
         if let Some(hangup) = &state.hangup {
             hangup.hang_up();
@@ -210,6 +233,48 @@ impl Relays {
         }
     }
 
+    /// Kicks any watcher whose watch excluded a session for a full local
+    /// mailbox once that session has dropped below [`MAX_PENDING`].
+    pub(super) fn kick_with_room(&self, registry: &SharedRegistry) {
+        // Lock order: `RelaysState` -> `ControlState` (both released before
+        // touching `registry`), then `registry` alone, then `ControlState` alone.
+        let waiting: Vec<(Arc<Control>, BTreeSet<Lineage>)> = {
+            let state = self.state();
+            state
+                .watchers
+                .values()
+                .filter_map(|watcher| {
+                    let full = watcher.control.state().full.clone();
+                    (!full.is_empty()).then(|| (watcher.control.clone(), full))
+                })
+                .collect()
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        let candidates: BTreeSet<Lineage> = waiting
+            .iter()
+            .flat_map(|(_, full)| full.iter().copied())
+            .collect();
+        let ready: BTreeSet<Lineage> = {
+            let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            candidates
+                .into_iter()
+                .filter(|&lineage| {
+                    registry
+                        .pending_for(lineage)
+                        .is_ok_and(|pending| pending < MAX_PENDING)
+                })
+                .collect()
+        };
+        if ready.is_empty() {
+            return;
+        }
+        for (control, _) in waiting {
+            control.clear_full_and_kick(&ready);
+        }
+    }
+
     /// Stops every relay. One still reaching its device, which nothing can
     /// interrupt, ends once it has; it takes no mail after this.
     pub(super) fn stop(&self) {
@@ -275,7 +340,7 @@ fn connect(
         .connect_saved(device)?
         .existing_socket_path()?;
     prove(
-        ControlClient::connect_with_hangup(&socket, connected)?,
+        ControlClient::connect_with_hangup_before(&socket, deadline, connected)?,
         device,
         deadline,
     )
@@ -333,7 +398,15 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
             }
             let mut refused = BTreeSet::new();
             while !control.stopped() {
-                carry(device, link, &mut client, &mut refused, host, registry)?;
+                carry(
+                    device,
+                    link,
+                    &mut client,
+                    &mut refused,
+                    control,
+                    host,
+                    registry,
+                )?;
                 // Only a device that answers is in reach again: one that
                 // refuses each watch is asked ever less often.
                 failures = 0;
@@ -343,6 +416,7 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
         let kicked = {
             let mut state = control.state();
             state.hangup = None;
+            state.full.clear();
             std::mem::take(&mut state.kicked)
         };
         let failure = match ended {
@@ -379,6 +453,7 @@ fn carry(
     link: uuid::Uuid,
     client: &mut ControlClient,
     refused: &mut BTreeSet<Lineage>,
+    control: &Control,
     host: &Weak<HostLock>,
     registry: &SharedRegistry,
 ) -> Result<(), Failure> {
@@ -387,23 +462,35 @@ fn carry(
     {
         let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
         let mut still = BTreeSet::new();
+        let mut full = BTreeSet::new();
         for &lineage in refused.iter() {
             if !registry
                 .uses_device(device, lineage)
                 .map_err(Failure::Failed)?
-                || registry.pending_for(lineage).map_err(Failure::Failed)? >= MAX_PENDING
             {
                 still.insert(lineage);
+            } else if registry.pending_for(lineage).map_err(Failure::Failed)? >= MAX_PENDING {
+                still.insert(lineage);
+                full.insert(lineage);
             }
         }
         *refused = still;
+        // Record full lineages while still holding `registry` so a concurrent
+        // delivery dropping below `MAX_PENDING` cannot slip between our check
+        // and `control.set_full`. Lock order: `registry` -> `ControlState`.
+        control.set_full(full);
     }
     let watch = Relay::Watch {
         refused: refused.iter().copied().collect(),
     };
     // Longer than the device holds a watch, so only a lost connection runs
     // out of time.
-    let mail = match client.relay(watch, Instant::now() + RELAY_WATCH + REQUEST)? {
+    let mail = client.relay(watch, Instant::now() + RELAY_WATCH + REQUEST);
+    // Clear `full` as soon as `Watch` returns so local delivery cannot hang up
+    // the socket mid-`Acknowledge`; the next `carry` re-populates `full` under
+    // `registry` before blocking in `Watch` again.
+    control.set_full(BTreeSet::new());
+    let mail = match mail? {
         Some(RelayReply::Mail(mail)) => mail,
         Some(_) => return Err(Failure::Failed("the device answered out of turn".into())),
         None => return Err(Failure::Unsupported),
@@ -560,6 +647,39 @@ const REPLY_DEADLINE: Duration = Duration::from_secs(25);
 /// The least time worth sending a reply again in.
 const REPLY_RETRY_LEFT: Duration = Duration::from_secs(8);
 
+/// A reply the linked device already accepted, awaiting optional local
+/// recording of its held-reply window under control admission.
+pub(in crate::host) struct RelayedDelivery {
+    registry: SharedRegistry,
+    delivery: Delivery,
+}
+
+impl RelayedDelivery {
+    /// Whether this reply waits on an answer and needs a local `messages` row
+    /// so the returning answer is held for the sender.
+    pub(in crate::host) fn needs_record(&self) -> bool {
+        self.delivery.sent.message.wait_until_ms.is_some()
+    }
+
+    /// Records the held reply locally (when `wait_until_ms` is set) and
+    /// returns the delivery receipt. Call under control admission.
+    pub(in crate::host) fn record(self) -> Result<Delivery, AcceptanceError> {
+        if self.delivery.sent.message.wait_until_ms.is_some() {
+            self.registry
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_relayed_reply(&self.delivery.sent.message)?;
+        }
+        Ok(self.delivery)
+    }
+
+    /// Returns the delivery receipt without writing to SQLite (used when the
+    /// daemon is closing after the remote device already accepted the reply).
+    pub(in crate::host) fn into_delivery(self) -> Delivery {
+        self.delivery
+    }
+}
+
 /// Carries `body`, `replier`'s answer to `original`, which `device` relayed,
 /// back to the device at once, and says how it reaches its recipient there.
 pub(super) fn reply(
@@ -569,7 +689,7 @@ pub(super) fn reply(
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
-) -> Result<Delivery, AcceptanceError> {
+) -> Result<RelayedDelivery, AcceptanceError> {
     let connected = |deadline| connect(device, deadline, |_| Ok(())).map(|(client, _)| client);
     reply_over(
         connected, registry, device, replier, original, body, wait_ms,
@@ -586,7 +706,7 @@ fn reply_over(
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
-) -> Result<Delivery, AcceptanceError> {
+) -> Result<RelayedDelivery, AcceptanceError> {
     let id = MessageId::new();
     let request = Relay::Reply {
         id,
@@ -610,35 +730,34 @@ fn reply_over(
         }
     };
     let (reach, waits) = match replied {
-        Ok(Some(RelayReply::Replied { reach, waits })) => (reach, waits),
+        Ok(Some(RelayReply::Replied { reach, waits })) => (reach.into(), waits),
         Ok(Some(_)) => return Err(unreachable_device(device, "it answered out of turn")),
         Ok(None) => return Err(unreachable_device(device, Failure::Unsupported)),
         Err(Failure::Refused(error)) => return Err(undelivered(device, error)),
         Err(failure) => return Err(unreachable_device(device, failure)),
     };
-    recorded(
-        registry,
-        id,
-        replier,
-        original,
-        body,
-        wait_ms.filter(|_| waits),
-        reach,
-    )
+    Ok(RelayedDelivery {
+        registry: registry.clone(),
+        delivery: built_delivery(
+            id,
+            replier,
+            original,
+            body,
+            wait_ms.filter(|_| waits),
+            reach,
+        ),
+    })
 }
 
-/// The reply `id` the device took, as its sender reads it. One its sender
-/// waits on is recorded here, so the device's answer to it is held for the
-/// sender as one between this computer's sessions is.
-fn recorded(
-    registry: &SharedRegistry,
+/// Builds the delivery receipt for reply `id` that the device took.
+fn built_delivery(
     id: MessageId,
     replier: Replier,
     original: &Message,
     body: String,
     wait_ms: Option<u64>,
     reach: super::Reach,
-) -> Result<Delivery, AcceptanceError> {
+) -> Delivery {
     let now = super::super::now();
     let message = Message {
         id,
@@ -660,17 +779,11 @@ fn recorded(
         state: State::Delivered,
         created_ms: now,
     };
-    if message.wait_until_ms.is_some() {
-        registry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .record_relayed_reply(&message)?;
-    }
-    Ok(Delivery {
+    Delivery {
         sent: Sent { message, reach },
         recipient: None,
         taken: None,
-    })
+    }
 }
 
 /// Relays mail from each device a person allows sessions here to use, as
@@ -811,7 +924,7 @@ mod tests {
             device_registry
                 .lock()
                 .unwrap()
-                .note_peer_lineage(peer, lineage, peer_lineage(peer, lineage))
+                .note_peer_lineage(peer, lineage, peer_lineage(peer, lineage), now())
                 .unwrap();
         }
         for lineage in [here, other] {
@@ -838,8 +951,21 @@ mod tests {
         assert_eq!(link, peer);
         let host = Arc::downgrade(&device);
         let mut refused = BTreeSet::new();
-        assert!(carry("desktop", link, &mut client, &mut refused, &host, &local).is_ok());
+        let control = Control::default();
+        assert!(
+            carry(
+                "desktop",
+                link,
+                &mut client,
+                &mut refused,
+                &control,
+                &host,
+                &local,
+            )
+            .is_ok()
+        );
         assert_eq!(refused, BTreeSet::from([stranger]));
+        assert!(control.state().full.is_empty());
         let kept = local.lock().unwrap().deliverable_to(here, now()).unwrap();
         assert_eq!(
             kept.iter().map(|message| message.id).collect::<Vec<_>>(),
@@ -905,6 +1031,7 @@ mod tests {
             "Thanks, fixing it".into(),
             Some(30_000),
         )
+        .and_then(RelayedDelivery::record)
         .unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(delivery.sent.message.to.lineage, kept_answer.from.lineage);
         assert_eq!(delivery.sent.reach, Reach::Offline);
@@ -939,7 +1066,18 @@ mod tests {
             .unwrap()
             .post_message(&answer_back)
             .unwrap();
-        assert!(carry("desktop", link, &mut client, &mut refused, &host, &local).is_ok());
+        assert!(
+            carry(
+                "desktop",
+                link,
+                &mut client,
+                &mut refused,
+                &control,
+                &host,
+                &local,
+            )
+            .is_ok()
+        );
         let local = local.lock().unwrap();
         let held = local.message(answer_back.id).unwrap().expect("kept here");
         assert_eq!(held.state, State::Pending);
@@ -998,5 +1136,117 @@ mod tests {
         ));
         relays.follow_links(&Weak::new(), &registry);
         assert!(relays.state().watchers.is_empty());
+    }
+
+    #[test]
+    fn kick_with_room_wakes_watcher_once_full_mailbox_drops_below_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry: SharedRegistry = Arc::new(Mutex::new(
+            Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+        ));
+        let full_lineage = Lineage(TerminalId::new());
+        let sender = Lineage(TerminalId::new());
+        {
+            let mut reg = registry.lock().unwrap();
+            for index in 0..MAX_PENDING {
+                let msg = mail(sender, full_lineage, None, &format!("msg-{index}"));
+                reg.post_message(&msg).unwrap();
+            }
+        }
+        let control = Arc::new(Control::default());
+        control.set_full(BTreeSet::from([full_lineage]));
+        let relays = Relays::default();
+        relays.state().watchers.insert(
+            "desktop".into(),
+            Watcher {
+                control: control.clone(),
+                thread: std::thread::spawn(|| {}),
+            },
+        );
+
+        // Still at MAX_PENDING: must not kick.
+        relays.kick_with_room(&registry);
+        assert!(!control.state().kicked);
+        assert_eq!(control.state().full, BTreeSet::from([full_lineage]));
+
+        // Read/deliver pending messages so pending drops below MAX_PENDING: must
+        // kick and clear the lineage from `full`.
+        let _ = registry
+            .lock()
+            .unwrap()
+            .read_messages(
+                Some(full_lineage),
+                None,
+                &crate::agent_execution::mailbox::Inbox {
+                    all: false,
+                    replies_to: None,
+                },
+                crate::host::agent_execution::now(),
+            )
+            .unwrap();
+        relays.kick_with_room(&registry);
+        assert!(control.state().kicked);
+        assert!(control.state().full.is_empty());
+    }
+
+    #[test]
+    fn relayed_delivery_separates_remote_send_from_local_record() {
+        let directory = tempfile::tempdir().unwrap();
+        let registry: SharedRegistry = Arc::new(Mutex::new(
+            Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
+        ));
+        let (replier_lineage, peer_sender) =
+            (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
+        let original = mail(peer_sender, replier_lineage, None, "Question?");
+        let make = |wait_ms| RelayedDelivery {
+            registry: registry.clone(),
+            delivery: built_delivery(
+                MessageId::new(),
+                Replier {
+                    lineage: replier_lineage,
+                    session: None,
+                    title: Some("Lead".into()),
+                },
+                &original,
+                "Answer".into(),
+                wait_ms,
+                super::super::Reach::Conversation,
+            ),
+        };
+
+        // Skipping record (e.g. closing daemon) writes no SQLite row while keeping
+        // the delivery receipt intact.
+        let skipped = make(Some(30_000));
+        assert!(skipped.needs_record());
+        let skipped_id = skipped.delivery.sent.message.id;
+        let delivery = skipped.into_delivery();
+        assert_eq!(delivery.sent.message.id, skipped_id);
+        assert!(delivery.sent.message.wait_until_ms.is_some());
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .message(skipped_id)
+                .unwrap()
+                .is_none()
+        );
+
+        // Recording under open admission writes the held-reply row.
+        let recorded = make(Some(30_000));
+        let recorded_id = recorded.delivery.sent.message.id;
+        let delivery = recorded.record().unwrap();
+        assert_eq!(delivery.sent.message.id, recorded_id);
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .message(recorded_id)
+                .unwrap()
+                .is_some()
+        );
+
+        // Non-waiting replies do not require a local write.
+        let non_waiting = make(None);
+        assert!(!non_waiting.needs_record());
     }
 }

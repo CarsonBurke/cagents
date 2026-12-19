@@ -1596,7 +1596,7 @@ fn each_actual_migration_failure_rolls_back_all_prior_steps_and_header() {
     for step in [
         1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
         27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
-        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+        50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62,
     ] {
         let dir = fixture_dir();
         let path = dir.path().join("rollback.sqlite3");
@@ -2209,4 +2209,70 @@ fn hot_journal_child() {
         libc::raise(libc::SIGKILL);
     }
     panic!("SIGKILL returned");
+}
+
+#[test]
+fn schema_62_backfills_peer_lineage_seen_ms_and_downgrades_cleanly() {
+    let dir = fixture_dir();
+    let path = dir.path().join("schema62.sqlite3");
+    let mut db = Connection::open(&path).unwrap();
+    {
+        let tx = db.transaction().unwrap();
+        reference_migration(&tx, 61).unwrap();
+        tx.pragma_update(None, "user_version", 61).unwrap();
+        tx.execute(
+            "INSERT INTO device_peer_lineages(lineage, peer, remote) VALUES ('l-msg', 'p1', 'r1')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO device_peer_lineages(lineage, peer, remote) VALUES ('l-empty', 'p1', 'r2')",
+            [],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO messages(id, recipient_lineage, body, state, created_ms)
+             VALUES ('m1', 'l-msg', 'hi', 'pending', 123456)",
+            [],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+    }
+    drop(db);
+
+    let registry = Registry::at(&path).unwrap();
+    drop(registry);
+
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(inspect(&db).unwrap().version, SCHEMA_VERSION);
+    let msg_seen: i64 = db
+        .query_row(
+            "SELECT seen_ms FROM device_peer_lineages WHERE lineage = 'l-msg'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let empty_seen: i64 = db
+        .query_row(
+            "SELECT seen_ms FROM device_peer_lineages WHERE lineage = 'l-empty'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(msg_seen, 123456);
+    assert!(
+        empty_seen > 0,
+        "unmessaged lineage must backfill non-zero seen_ms"
+    );
+    drop(db);
+
+    assert_eq!(downgrade(&path, 61).unwrap(), Some(SCHEMA_VERSION));
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(inspect(&db).unwrap().version, 61);
+    let count: i64 = db
+        .query_row("SELECT COUNT(*) FROM device_peer_lineages", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(count, 2);
 }
