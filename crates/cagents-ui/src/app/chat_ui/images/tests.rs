@@ -402,14 +402,18 @@ fn a_kept_stored_image_opens_its_copy_and_a_failure_says_why() {
     assert!(progress.message.starts_with("Opening Image 3 from "));
     app.status = None;
     drop(app.open_stored_image_in_system(reference.clone(), true));
-    assert_eq!(app.stored_image_opens.len(), 1, "one open at a time");
+    assert_eq!(
+        app.external_opens.stored_image_opens.len(),
+        1,
+        "one open at a time"
+    );
     assert_eq!(app.status, Some(progress), "the dismissed notice returns");
     drop(app.stored_image_kept(
         "Image 3".into(),
         reference.clone(),
         Err(StoredCopyFailure::Altered),
     ));
-    assert!(app.stored_image_opens.is_empty());
+    assert!(app.external_opens.stored_image_opens.is_empty());
     assert_eq!(
         app.status.as_ref().map(|notice| notice.message.as_str()),
         Some(

@@ -93,7 +93,7 @@ impl Cagents {
             return Task::none();
         }
         let digest = reference.sha256.clone();
-        if let Some(notice) = self.stored_image_opens.get(&digest) {
+        if let Some(notice) = self.external_opens.stored_image_opens.get(&digest) {
             // Already on its way: say again how it is going, in case its
             // notice was dismissed.
             if let Some(notice) = notice {
@@ -115,7 +115,9 @@ impl Cagents {
         if let Some(notice) = &notice {
             self.status = Some(notice.clone());
         }
-        self.stored_image_opens.insert(digest, notice);
+        self.external_opens
+            .stored_image_opens
+            .insert(digest, notice);
         cosmic::task::future(async move {
             let kept = reference.clone();
             let result = tokio::task::spawn_blocking(move || stored_copy::keep(&kept, remote))
@@ -137,7 +139,13 @@ impl Cagents {
         result: Result<PathBuf, StoredCopyFailure>,
     ) -> Task<Message> {
         let digest = &reference.sha256;
-        if self.stored_image_opens.remove(digest).flatten().is_some() {
+        if self
+            .external_opens
+            .stored_image_opens
+            .remove(digest)
+            .flatten()
+            .is_some()
+        {
             self.resolve_notice(NoticeKey::StoredImageOpen(digest.clone()));
         }
         match result {

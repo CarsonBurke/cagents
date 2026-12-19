@@ -418,8 +418,7 @@ pub struct Cagents {
     // a timer of the current generation is pending; timer futures cannot be
     // cancelled, so superseding one means bumping the generation and letting
     // the stale delivery be dropped.
-    lifecycle_sweep_deadline: Option<Instant>,
-    lifecycle_sweep_generation: u64,
+    lifecycle_sweep: lifecycle_reconcile::SweepState,
     /// A save of navigation alone is scheduled; see [`NAVIGATION_SAVE_DELAY`].
     navigation_save: Option<DeferredSave>,
     replica_capture: ReplicaCapture,
@@ -456,10 +455,6 @@ pub struct Cagents {
     hover_focus: Option<HoverFocus>,
     /// See [`REPORTED_TITLE_SAVE_DELAY`].
     reported_title_save: ReportedTitleSave,
-    /// Where the camera was heading when the last sweep found cards on screen
-    /// that it was only passing, which that sweep left cold. The camera
-    /// coming to rest or heading elsewhere is then a reason to sweep again.
-    lifecycle_sweep_destination: Option<f32>,
     /// The main window's latest input, whichever widget or overlay took it;
     /// hover activation reads it. See [`crate::input_trace`].
     input_trace: crate::input_trace::InputTrace,
@@ -543,14 +538,7 @@ pub struct Cagents {
     browser_parent_lifetime: Option<Arc<ParentWindowLifetime>>,
     /// Hands URLs to the system browser; tests record them instead.
     system_url_opener: file_manager::SystemUrlOpener,
-    /// Device files being copied here to open in this computer's apps.
-    device_file_opens: HashMap<uuid::Uuid, file_ui::DeviceFileOpen>,
-    /// Device files open in this computer's app whose saves go back to the
-    /// device.
-    device_copies: HashMap<uuid::Uuid, device_copy::EditedCopy>,
-    /// Images the app stores itself being copied for another app, by
-    /// digest, with the progress notice of one read from the device.
-    stored_image_opens: HashMap<String, Option<TransientNotice>>,
+    external_opens: file_ui::ExternalOpensState,
     window_geometry: window_lifecycle::WindowGeometry,
     core: Core,
     settings_path: Option<PathBuf>,
@@ -1676,9 +1664,7 @@ impl Application for Cagents {
             #[cfg(target_os = "linux")]
             browser_parent_lifetime: None,
             system_url_opener: file_manager::SystemUrlOpener::default(),
-            device_file_opens: HashMap::new(),
-            device_copies: HashMap::new(),
-            stored_image_opens: HashMap::new(),
+            external_opens: file_ui::ExternalOpensState::default(),
             window_geometry: window_lifecycle::WindowGeometry::default(),
             settings_path,
             settings_write_blocked,
@@ -1846,8 +1832,7 @@ impl Application for Cagents {
             settings_invalid: HashMap::new(),
             settings_save_error: None,
             status: status.map(TransientNotice::error),
-            lifecycle_sweep_deadline: None,
-            lifecycle_sweep_generation: 0,
+            lifecycle_sweep: lifecycle_reconcile::SweepState::default(),
             navigation_save: None,
             replica_capture: ReplicaCapture::default(),
             navigation_save_generation: 0,
@@ -1859,7 +1844,6 @@ impl Application for Cagents {
             held_key: held_key::HeldKey::default(),
             hover_focus: None,
             reported_title_save: ReportedTitleSave::default(),
-            lifecycle_sweep_destination: None,
             input_trace: crate::input_trace::InputTrace::default(),
         };
         // One notice per lost card, not a single joined line, so distinct

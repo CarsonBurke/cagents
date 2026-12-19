@@ -461,7 +461,7 @@ impl Cagents {
         let Some(derived) = derived else {
             return Task::none();
         };
-        if sweep_needs_rearming(self.lifecycle_sweep_deadline, derived) {
+        if sweep_needs_rearming(self.lifecycle_sweep.deadline, derived) {
             self.arm_lifecycle_sweep(derived)
         } else {
             Task::none()

@@ -355,8 +355,8 @@ fn an_elapsed_sweep_projects_only_what_it_changed() {
     let now = Instant::now();
 
     // Superseded by a later arming.
-    app.lifecycle_sweep_generation = 2;
-    app.lifecycle_sweep_deadline = Some(now);
+    app.lifecycle_sweep.generation = 2;
+    app.lifecycle_sweep.deadline = Some(now);
     assert_eq!(
         projections_of(&mut app, Message::LifecycleSweepElapsed(1)),
         0
@@ -365,22 +365,22 @@ fn an_elapsed_sweep_projects_only_what_it_changed() {
 
     // Woke before its deadline, so it waits again.
     let later = now + Duration::from_secs(60);
-    app.lifecycle_sweep_deadline = Some(later);
+    app.lifecycle_sweep.deadline = Some(later);
     assert_eq!(
         projections_of(&mut app, Message::LifecycleSweepElapsed(2)),
         0
     );
-    assert_eq!(app.lifecycle_sweep_generation, 3, "re-armed");
-    assert_eq!(app.lifecycle_sweep_deadline, Some(later));
+    assert_eq!(app.lifecycle_sweep.generation, 3, "re-armed");
+    assert_eq!(app.lifecycle_sweep.deadline, Some(later));
     assert_eq!(app.exposure(first), Exposure::Offscreen, "nothing swept");
 
     // Due, and its reconcile only moves exposures.
-    app.lifecycle_sweep_deadline = Some(now);
+    app.lifecycle_sweep.deadline = Some(now);
     assert_eq!(
         projections_of(&mut app, Message::LifecycleSweepElapsed(3)),
         0
     );
-    assert_ne!(app.lifecycle_sweep_deadline, Some(now), "the sweep ran");
+    assert_ne!(app.lifecycle_sweep.deadline, Some(now), "the sweep ran");
     assert_eq!(app.exposure(first), Exposure::Visible);
     projection_oracle::assert_projected(&mut app);
 }

@@ -42,6 +42,7 @@ impl Cagents {
     /// it was closed.
     pub(super) fn compare_device_copy(&mut self, id: uuid::Uuid) -> Task<Message> {
         if !self
+            .external_opens
             .device_copies
             .get(&id)
             .is_some_and(|copy| matches!(copy.state, State::Conflict(_)))
@@ -81,7 +82,7 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let Some(copy) = self.device_copies.get(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get(&id) else {
             return Task::none();
         };
         // A copy that isn't text says so in the comparison's place.
@@ -152,7 +153,7 @@ impl Cagents {
         }
         let comparison = self.device_ui.comparison.take().expect("just found");
         if !chose && !comparison.opened_dialog {
-            if let Some(copy) = self.device_copies.get(&id) {
+            if let Some(copy) = self.external_opens.device_copies.get(&id) {
                 self.device_ui.notice = Some(format!(
                     "{} now holds {}'s version, so there's nothing to choose.",
                     copy.name, copy.record.device
@@ -243,7 +244,8 @@ impl Cagents {
                 .comparison
                 .as_ref()
                 .is_some_and(|comparison| {
-                    self.device_copies
+                    self.external_opens
+                        .device_copies
                         .get(&comparison.id)
                         .is_some_and(|copy| matches!(copy.state, State::Conflict(_)))
                 })
@@ -268,7 +270,7 @@ impl Cagents {
         size: iced::Size,
     ) -> Option<Element<'_, Message>> {
         let comparison = self.device_ui.comparison.as_ref()?;
-        let copy = self.device_copies.get(&comparison.id)?;
+        let copy = self.external_opens.device_copies.get(&comparison.id)?;
         if !matches!(copy.state, State::Conflict(_)) {
             return None;
         }
@@ -393,6 +395,7 @@ impl Cagents {
     /// The copies waiting on the person, in the order their banners show.
     pub(super) fn device_copies_waiting(&self) -> Vec<uuid::Uuid> {
         let mut waiting: Vec<_> = self
+            .external_opens
             .device_copies
             .iter()
             .map(|(&id, copy)| (copy.name.as_str(), id))
@@ -410,7 +413,7 @@ impl Cagents {
             .into_iter()
             .filter(|&id| id != compared)
             .filter_map(|id| {
-                let copy = self.device_copies.get(&id)?;
+                let copy = self.external_opens.device_copies.get(&id)?;
                 let mut row = vec![
                     crate::ui_controls::passive_icon(
                         crate::ui_controls::Icon::Warning,
@@ -795,7 +798,11 @@ mod tests {
 
         // Nor onto a choice that throws edits away at a second Return.
         let (asked, _e) = in_conflict(&mut app, "one\nmine\n", "one\ntheirs\n");
-        app.device_copies.get_mut(&asked).unwrap().state = State::Failed {
+        app.external_opens
+            .device_copies
+            .get_mut(&asked)
+            .unwrap()
+            .state = State::Failed {
             failure: Failure::Refused("refused".into()),
             discard: true,
         };

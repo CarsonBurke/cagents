@@ -475,7 +475,7 @@ impl Cagents {
     ) -> uuid::Uuid {
         let id = uuid::Uuid::new_v4();
         let name = super::file_ui::file_name(&writable.record.path);
-        self.device_copies.insert(
+        self.external_opens.device_copies.insert(
             id,
             EditedCopy {
                 copy,
@@ -496,7 +496,7 @@ impl Cagents {
     }
 
     pub(super) fn device_copy_subscription(&self) -> Subscription<Message> {
-        let copies = self.device_copies.iter().map(|(&id, copy)| {
+        let copies = self.external_opens.device_copies.iter().map(|(&id, copy)| {
             Subscription::run_with((id, copy.copy.clone()), watch).map(Message::DeviceCopy)
         });
         let left = crate::device::selected().map(|device| {
@@ -512,7 +512,7 @@ impl Cagents {
     /// closes; while Device is open, its banner shows the notice with its
     /// choices.
     fn report_device_copy(&mut self, id: uuid::Uuid, notice: TransientNotice, choice: bool) {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return;
         };
         let notice = notice.with_key(NoticeKey::DeviceCopy(id));
@@ -544,7 +544,7 @@ impl Cagents {
 
     /// What the copy `id` waits on the person for, as its notice says it.
     fn device_copy_notice(&self, id: uuid::Uuid) -> Option<TransientNotice> {
-        let copy = self.device_copies.get(&id)?;
+        let copy = self.external_opens.device_copies.get(&id)?;
         let (name, device) = (&copy.name, &copy.record.device);
         let location = copy_location(&copy.copy);
         let kept = "Your edits are kept in this computer's copy.";
@@ -671,7 +671,7 @@ impl Cagents {
             Event::Replaced(id, replaced) => self.device_version_kept(id, replaced),
             Event::KeepLocal(id) => {
                 self.chose_in_device_dialog(id);
-                let Some(copy) = self.device_copies.get_mut(&id) else {
+                let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
                     return Task::none();
                 };
                 let State::Conflict(device) = copy.state.clone() else {
@@ -705,7 +705,7 @@ impl Cagents {
             Event::CloseComparison => self.close_device_copy_comparison(),
             Event::Retry(id) => {
                 self.chose_in_device_dialog(id);
-                let Some(copy) = self.device_copies.get_mut(&id) else {
+                let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
                     return Task::none();
                 };
                 if !matches!(copy.state, State::Failed { discard: false, .. }) {
@@ -718,7 +718,7 @@ impl Cagents {
                 self.read_device_copy(id, true)
             }
             Event::Reveal(id) => {
-                let Some(copy) = self.device_copies.get(&id) else {
+                let Some(copy) = self.external_opens.device_copies.get(&id) else {
                     return Task::none();
                 };
                 let path = copy.copy.clone();
@@ -731,7 +731,12 @@ impl Cagents {
                 self.discard_device_copy(id, confirmed)
             }
             Event::KeepEdits(id) => {
-                let asked = match self.device_copies.get_mut(&id).map(|copy| &mut copy.state) {
+                let asked = match self
+                    .external_opens
+                    .device_copies
+                    .get_mut(&id)
+                    .map(|copy| &mut copy.state)
+                {
                     Some(State::Failed { discard, .. }) => std::mem::take(discard),
                     _ => false,
                 };
@@ -794,7 +799,7 @@ impl Cagents {
     /// Reads the copy `id` now, off the UI thread, `asked` by the person's
     /// choice.
     fn read_device_copy(&self, id: uuid::Uuid, asked: bool) -> Task<Message> {
-        let Some(copy) = self.device_copies.get(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get(&id) else {
             return Task::none();
         };
         let path = copy.copy.clone();
@@ -815,6 +820,7 @@ impl Cagents {
     /// was under way, now that it ended.
     fn settle_device_copy(&mut self, id: uuid::Uuid) -> Task<Message> {
         let dirty = self
+            .external_opens
             .device_copies
             .get_mut(&id)
             .is_some_and(|copy| std::mem::take(&mut copy.dirty));
@@ -828,7 +834,7 @@ impl Cagents {
     /// A copy still changing as it was read settles again, and its watch
     /// reads it then; only a read the person asked for answers now.
     fn device_copy_unread(&mut self, id: uuid::Uuid, asked: bool) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         match copy.state {
@@ -853,7 +859,7 @@ impl Cagents {
     }
 
     fn device_copy_watched(&mut self, id: uuid::Uuid, change: Change) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         if let Change::Unwatched(error) = change {
@@ -880,7 +886,7 @@ impl Cagents {
     }
 
     fn device_copy_changed(&mut self, id: uuid::Uuid, change: Change) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         let other = copy.local.digest() != change.digest();
@@ -960,7 +966,7 @@ impl Cagents {
     }
 
     fn send_device_copy(&mut self, id: uuid::Uuid, content: String) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         copy.state = State::Sending;
@@ -1000,7 +1006,7 @@ impl Cagents {
     }
 
     fn device_copy_sent(&mut self, id: uuid::Uuid, content: String, sent: Sent) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         if copy.state != State::Sending {
@@ -1068,7 +1074,7 @@ impl Cagents {
     }
 
     fn device_copy_failed(&mut self, id: uuid::Uuid, failure: Failure) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         copy.state = State::Failed {
@@ -1083,7 +1089,7 @@ impl Cagents {
     /// be saved, or, `confirmed`, stops watching it and deletes it, so no
     /// later window on this device takes it over and asks again.
     fn discard_device_copy(&mut self, id: uuid::Uuid, confirmed: bool) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         let State::Failed { discard, .. } = &mut copy.state else {
@@ -1100,6 +1106,7 @@ impl Cagents {
             return Task::none();
         }
         let copy = self
+            .external_opens
             .device_copies
             .remove(&id)
             .expect("the copy was just found");
@@ -1150,7 +1157,7 @@ impl Cagents {
     }
 
     fn keep_device_version(&mut self, id: uuid::Uuid) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         let State::Conflict(device) = &copy.state else {
@@ -1188,7 +1195,7 @@ impl Cagents {
     }
 
     fn device_version_kept(&mut self, id: uuid::Uuid, replaced: Replaced) -> Task<Message> {
-        let Some(copy) = self.device_copies.get_mut(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get_mut(&id) else {
             return Task::none();
         };
         let State::Replacing { device, set_aside } = copy.state.clone() else {
@@ -1246,7 +1253,7 @@ impl Cagents {
 
     /// Writes the copy `id`'s record as its base now is, off the UI thread.
     fn record_device_copy(&self, id: uuid::Uuid) -> Task<Message> {
-        let Some(copy) = self.device_copies.get(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get(&id) else {
             return Task::none();
         };
         let path = copy.copy.clone();
@@ -1270,7 +1277,7 @@ impl Cagents {
         &self,
         id: uuid::Uuid,
     ) -> Vec<(String, String, Message, &'static str)> {
-        let Some(copy) = self.device_copies.get(&id) else {
+        let Some(copy) = self.external_opens.device_copies.get(&id) else {
             return Vec::new();
         };
         let device = &copy.record.device;
@@ -1349,6 +1356,7 @@ impl Cagents {
         id: uuid::Uuid,
     ) -> [(String, String, Message, &'static str); 2] {
         let (name, device) = self
+            .external_opens
             .device_copies
             .get(&id)
             .map_or(("", ""), |copy| (&copy.name, &copy.record.device));
@@ -1376,7 +1384,7 @@ impl Cagents {
     /// behind it. What the choice comes to is reported there too.
     fn chose_in_device_dialog(&mut self, id: uuid::Uuid) {
         if self.device_ui.open
-            && let Some(copy) = self.device_copies.get_mut(&id)
+            && let Some(copy) = self.external_opens.device_copies.get_mut(&id)
         {
             copy.in_dialog = true;
         }
@@ -1463,7 +1471,7 @@ pub(super) mod tests {
             .unwrap();
         let mut app = app();
         drop(app.update(Message::DeviceCopy(event)));
-        let recovered = app.device_copies.values().next().unwrap();
+        let recovered = app.external_opens.device_copies.values().next().unwrap();
         assert_eq!(recovered.copy, test.copy);
         assert_eq!(recovered.record.base.text, "original");
         assert!(copy_edits::hold(folder).is_err(), "the new window owns it");
@@ -1535,7 +1543,7 @@ pub(super) mod tests {
     }
 
     fn state(app: &Cagents, id: uuid::Uuid) -> State {
-        app.device_copies[&id].state.clone()
+        app.external_opens.device_copies[&id].state.clone()
     }
 
     fn event(kind: notify::EventKind, paths: &[&Path]) -> notify::Result<notify::Event> {
@@ -1690,7 +1698,7 @@ pub(super) mod tests {
         changed(&mut app, id, "original");
         assert_eq!(state(&app, id), State::Idle, "nothing to send");
         changed(&mut app, id, "edited");
-        let copy = &app.device_copies[&id];
+        let copy = &app.external_opens.device_copies[&id];
         assert_eq!(copy.state, State::Sending);
         assert!(
             copy.record
@@ -1698,7 +1706,10 @@ pub(super) mod tests {
                 .contains(&copy_edits::digest("edited"))
         );
         changed(&mut app, id, "edited again");
-        assert!(app.device_copies[&id].dirty, "one save at a time");
+        assert!(
+            app.external_opens.device_copies[&id].dirty,
+            "one save at a time"
+        );
 
         let saved = Base {
             text: "edited".into(),
@@ -1718,7 +1729,7 @@ pub(super) mod tests {
             Some("Saved /remote/project/first to the device")
         );
         assert!(in_window(&app, id).is_none(), "the dialog says it");
-        let copy = &app.device_copies[&id];
+        let copy = &app.external_opens.device_copies[&id];
         assert_eq!(copy.record.base, saved);
         assert!(copy.record.submitted.is_empty());
         assert!(!copy.dirty, "the copy is read again");
@@ -1848,7 +1859,7 @@ pub(super) mod tests {
         // over the device's version the person saw and no other.
         std::fs::write(&test.copy, "mine, as saved").unwrap();
         round(&mut app, Message::DeviceCopy(Event::KeepLocal(id))).await;
-        let copy = &app.device_copies[&id];
+        let copy = &app.external_opens.device_copies[&id];
         assert_eq!(copy.state, State::Sending);
         assert_eq!(copy.record.base, theirs);
         assert!(
@@ -1870,7 +1881,7 @@ pub(super) mod tests {
         // Binary content saved while the save is under way is read again
         // once it ends rather than forgotten.
         drop(app.update(Message::DeviceCopy(Event::Changed(id, not_text(b"\0")))));
-        assert!(app.device_copies[&id].dirty);
+        assert!(app.external_opens.device_copies[&id].dirty);
         let theirs = Base {
             text: "theirs".into(),
             revision: other_revision(),
@@ -1920,7 +1931,7 @@ pub(super) mod tests {
         assert_eq!(std::fs::read_to_string(&test.copy).unwrap(), "mine, since");
         assert_eq!(state(&app, id), State::Conflict(theirs.clone()));
         assert_eq!(
-            app.device_copies[&id].local,
+            app.external_opens.device_copies[&id].local,
             Change::Text("mine, since".into())
         );
         assert!(in_window(&app, id).is_some());
@@ -1934,7 +1945,7 @@ pub(super) mod tests {
 
         round(&mut app, Message::DeviceCopy(Event::KeepDevice(id))).await;
         assert_eq!(std::fs::read_to_string(&test.copy).unwrap(), "theirs");
-        let copy = &app.device_copies[&id];
+        let copy = &app.external_opens.device_copies[&id];
         assert_eq!(copy.state, State::Idle);
         assert_eq!(copy.record.base, theirs);
         assert!(std::fs::read_to_string(&record).unwrap().contains("theirs"));
@@ -2008,7 +2019,7 @@ pub(super) mod tests {
         // Chosen after all, they go.
         std::fs::write(&test.copy, "mine").unwrap();
         round(&mut app, Message::DeviceCopy(Event::KeepLocal(id))).await;
-        let copy = &app.device_copies[&id];
+        let copy = &app.external_opens.device_copies[&id];
         assert_eq!(copy.state, State::Sending);
         assert_eq!(copy.record.set_aside, None);
 
@@ -2027,7 +2038,7 @@ pub(super) mod tests {
                 assert!(matches!(state(&app, id), State::Conflict(_)));
             }
             changed(&mut app, id, "mine, and more");
-            let copy = &app.device_copies[&id];
+            let copy = &app.external_opens.device_copies[&id];
             if asked {
                 assert!(matches!(copy.state, State::Conflict(_)), "still asked");
                 assert!(
@@ -2068,7 +2079,10 @@ pub(super) mod tests {
                 .unwrap()
                 .contains(&test.copy.display().to_string())
         );
-        assert_eq!(app.device_copies[&id].record.base.text, "original");
+        assert_eq!(
+            app.external_opens.device_copies[&id].record.base.text,
+            "original"
+        );
         let choices: Vec<_> = app
             .device_copy_choices(id)
             .into_iter()
@@ -2230,7 +2244,7 @@ pub(super) mod tests {
         std::fs::write(&rescued, "rescued").unwrap();
         round(&mut app, ask).await;
         round(&mut app, confirm).await;
-        assert!(!app.device_copies.contains_key(&id));
+        assert!(!app.external_opens.device_copies.contains_key(&id));
         // The notices stay open for the answer, with the keyboard in them,
         // though the question was the only one.
         assert!(app.focused_popup_control().is_some());
@@ -2342,7 +2356,7 @@ pub(super) mod tests {
             };
             sent(&mut app, id, "mine", Sent::Resend(touched.clone()));
             assert_eq!(state(&app, id), State::Sending);
-            assert_eq!(app.device_copies[&id].record.base, touched);
+            assert_eq!(app.external_opens.device_copies[&id].record.base, touched);
         }
         sent(
             &mut app,

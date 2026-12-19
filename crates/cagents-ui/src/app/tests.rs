@@ -13928,8 +13928,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
             LspManager::new(settings.language_servers.clone())
                 .with_lifecycle(settings.lsp_idle_timeout_seconds, settings.lsp_max_sessions),
         ),
-        lifecycle_sweep_deadline: None,
-        lifecycle_sweep_generation: 0,
+        lifecycle_sweep: lifecycle_reconcile::SweepState::default(),
         navigation_save: None,
         replica_capture: ReplicaCapture::default(),
         navigation_save_generation: 0,
@@ -13941,7 +13940,6 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         held_key: held_key::HeldKey::default(),
         hover_focus: None,
         reported_title_save: ReportedTitleSave::default(),
-        lifecycle_sweep_destination: None,
         input_trace: crate::input_trace::InputTrace::default(),
         terminal_wake_tx,
         terminal_wake_rx,
@@ -14006,9 +14004,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         #[cfg(target_os = "linux")]
         browser_parent_lifetime: None,
         system_url_opener: file_manager::SystemUrlOpener::default(),
-        device_file_opens: Default::default(),
-        device_copies: Default::default(),
-        stored_image_opens: Default::default(),
+        external_opens: file_ui::ExternalOpensState::default(),
         window_geometry: window_lifecycle::WindowGeometry::default(),
         core,
         settings_path: None,
