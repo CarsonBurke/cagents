@@ -215,6 +215,23 @@ impl StatusRead {
             .as_deref()
             .is_none_or(|metadata| StatusMetadata::of(worktree).as_ref() != Some(metadata))
     }
+
+    /// Whether a rescan must re-read status for `worktree`: either no prior
+    /// status evidence exists or the checkout's Git metadata changed since it
+    /// was captured.
+    pub fn needs_rescan(prior: Option<&Self>, worktree: &Path) -> bool {
+        prior.is_none_or(|read| read.metadata_changed(worktree))
+    }
+}
+
+/// Whether the checkout at `root` no longer has a Git marker (e.g., it was
+/// removed or replaced with a non-directory), so a status read failure means
+/// the checkout vanished rather than an error on its siblings.
+pub fn checkout_removed(root: &Path) -> bool {
+    match cagents::git_marker::present(&root.join(".git")) {
+        Ok(present) => !present,
+        Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
+    }
 }
 
 /// How much watching a worktree's own files is worth to its owner.

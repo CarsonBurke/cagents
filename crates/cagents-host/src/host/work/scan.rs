@@ -279,7 +279,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         // Git may still list a linked worktree whose marker was removed.
         // Suppress its row and watch entry while retaining the listed
         // candidate so a repaired marker can come back on a selective scan.
-        if !primary && (listed || old.is_none()) && checkout_removed(&record.path) {
+        if !primary && (listed || old.is_none()) && git_watch::checkout_removed(&record.path) {
             continue;
         }
         let prior_status = previous.and_then(|previous| previous.status_reads.get(&record.id));
@@ -319,8 +319,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
         let reread = full
             || change.worktrees.contains(&record.id)
             || old.is_none_or(|old| old.error.is_some() || moved(old))
-            || (change.rescan
-                && prior_status.is_none_or(|read| read.metadata_changed(&record.path)));
+            || (change.rescan && git_watch::StatusRead::needs_rescan(prior_status, &record.path));
         if !reread && let Some(read) = prior_status {
             status_reads.insert(record.id, read.clone());
         }
@@ -374,7 +373,7 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
                 }
                 // Its own removal is often what the scan was woken for, and
                 // one missing checkout must not fail its siblings.
-                Err(_) if checkout_removed(&record.path) => continue,
+                Err(_) if git_watch::checkout_removed(&record.path) => continue,
                 Err(error) => worktree.error = Some(error.to_string()),
             }
         } else if let Some(old) = old {
@@ -735,42 +734,29 @@ pub(super) fn scan(input: Input<'_>) -> Result<Local, String> {
             .filter(|record| roots.contains_key(&record.id))
             .cloned()
             .collect::<Vec<_>>();
-        // A failed read may have been the only one told which checkouts
-        // changed. Carry those IDs until a read succeeds, so a retry
-        // refreshes them without discarding every other census.
-        let changed = previous
-            .map(|previous| &previous.plan_retry)
-            .into_iter()
-            .flatten()
-            .chain(&change.worktrees)
-            .chain(&rescanned)
-            .copied()
-            .collect::<BTreeSet<_>>();
-        match git_watch::Project::read_changed_with_interest(
+        let unavailable = records
+            .iter()
+            .filter(|record| !record.bare && !roots.contains_key(&record.id))
+            .map(|record| record.path.clone())
+            .collect();
+        let prior_retry = previous.map(|previous| &previous.plan_retry);
+        let empty = BTreeSet::new();
+        let refresh = git_watch::Project::refresh_plan(
             id,
             repository.to_path_buf(),
             &checkouts,
+            unavailable,
             cancellation,
             previous_plan.as_deref(),
-            &changed,
+            prior_retry.unwrap_or(&empty),
+            change.worktrees.iter().chain(&rescanned).copied(),
             &interest,
-        ) {
-            Ok(plan) => {
-                let unavailable = records
-                    .iter()
-                    .filter(|record| !record.bare && !roots.contains_key(&record.id))
-                    .map(|record| record.path.clone())
-                    .collect();
-                (
-                    Some(Arc::new(plan.with_unavailable_checkouts(unavailable))),
-                    None,
-                )
-            }
+        );
+        plan_retry = refresh.retry;
+        match refresh.plan {
+            Some(plan) => (Some(Arc::new(plan)), None),
             // Without a plan the project is polled; its cards still stand.
-            Err(error) => {
-                plan_retry = changed;
-                (previous_plan, Some(error))
-            }
+            None => (previous_plan, refresh.error),
         }
     } else {
         (
@@ -943,13 +929,6 @@ fn dirty(root: &Path, status: &StatusSnapshot) -> Dirty {
 /// Whether a failed read is explained by the directory no longer being a
 /// checkout, as during `git worktree remove`; a permission or transient I/O
 /// failure is not evidence of that.
-fn checkout_removed(root: &Path) -> bool {
-    match crate::git_marker::present(&root.join(".git")) {
-        Ok(present) => !present,
-        Err(error) => error.kind() == std::io::ErrorKind::NotADirectory,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

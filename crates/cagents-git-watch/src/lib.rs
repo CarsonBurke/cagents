@@ -35,7 +35,7 @@ use census::{
     Census, FileIdentity, LinkedAdministration, Tracked, WORKTREE_METADATA_DIRECTORIES,
     WorktreeMetadata, directory_identity,
 };
-pub use census::{Interest, StatusRead, Worktree};
+pub use census::{Interest, StatusRead, Worktree, checkout_removed};
 #[cfg(test)]
 use link_probe::{
     FIRST_LINK_CHECK, LINK_PROBE_TIMEOUT, LinkProbe, LinkProbeUnavailable, MAX_LINK_CHECK_INTERVAL,
@@ -94,6 +94,15 @@ pub struct Project {
     /// Why the shared metadata itself may change without an event. A reason
     /// confined to one worktree's files is that worktree's own.
     polling: Option<String>,
+}
+
+/// Result of refreshing a [`Project`] watch plan while carrying forward any
+/// worktree IDs from an earlier failed attempt so a subsequent retry refreshes
+/// them without discarding unaffected censuses.
+pub struct PlanRefresh {
+    pub plan: Option<Project>,
+    pub error: Option<String>,
+    pub retry: BTreeSet<WorktreeId>,
 }
 
 impl Project {
@@ -163,6 +172,48 @@ impl Project {
             changed,
             interest,
         )
+    }
+
+    /// Refreshes a watch plan while preserving `prior_retry` worktree IDs if
+    /// planning fails, so a retry refreshes every checkout that changed during
+    /// the outage without discarding unaffected censuses.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh_plan(
+        id: ProjectId,
+        common_dir: PathBuf,
+        records: &[WorktreeRecord],
+        unavailable: BTreeSet<PathBuf>,
+        cancellation: &CancellationToken,
+        previous: Option<&Self>,
+        prior_retry: &BTreeSet<WorktreeId>,
+        changed: impl IntoIterator<Item = WorktreeId>,
+        interest: &dyn Fn(WorktreeId) -> Interest,
+    ) -> PlanRefresh {
+        let merged = prior_retry
+            .iter()
+            .copied()
+            .chain(changed)
+            .collect::<BTreeSet<_>>();
+        match Self::read_changed_with_interest(
+            id,
+            common_dir,
+            records,
+            cancellation,
+            previous,
+            &merged,
+            interest,
+        ) {
+            Ok(plan) => PlanRefresh {
+                plan: Some(plan.with_unavailable_checkouts(unavailable)),
+                error: None,
+                retry: BTreeSet::new(),
+            },
+            Err(error) => PlanRefresh {
+                plan: None,
+                error: Some(error),
+                retry: merged,
+            },
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
