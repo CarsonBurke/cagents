@@ -1687,7 +1687,14 @@ impl Application for Cagents {
         for warning in settings_warnings {
             app.notices.record(TransientNotice::warning(warning));
         }
-        app.forget_names_taken_as_titles();
+        let separate_legacy_titles = window_view
+            .as_ref()
+            .is_some_and(|view| !view.titles_separated);
+        let cleared_legacy_titles = if separate_legacy_titles {
+            app.forget_names_taken_as_titles()
+        } else {
+            false
+        };
         app.sidebar_state
             .restore_unread_updates(app.durable.agent_updates.clone());
         app.sidebar_model
@@ -1784,6 +1791,16 @@ impl Application for Cagents {
             app.update_prompt_answering(crate::prompt_answering_ui::Action::Refresh),
             app.pull_request_memory.load(),
         ];
+        if separate_legacy_titles {
+            if cleared_legacy_titles {
+                app.persist();
+            }
+            if app.chrome_ui.forgotten_titles.is_empty() {
+                // No open shared panes still need registry reconciliation;
+                // mark the migration complete in the window view now.
+                tasks.push(app.save_window_view_soon());
+            }
+        }
         if let Some(cache) = crate::browser_cache::directory() {
             tasks.push(iced::Task::future(crate::browser_cache::maintain(cache)).discard());
         }

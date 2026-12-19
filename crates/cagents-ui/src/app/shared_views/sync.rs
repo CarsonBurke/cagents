@@ -2417,7 +2417,7 @@ impl Cagents {
         }
         let title = self
             .card_state(card)
-            .map(|card| card.title.clone())
+            .map(|card| self.card_display_title(card).to_owned())
             .unwrap_or_default();
         let channel = crate::model::ChannelId::new();
         // The destination is only useful after the registry accepts it. Keep
@@ -3561,6 +3561,24 @@ impl Cagents {
             {
                 seeded.user_title = None;
             }
+            if self.chrome_ui.forgotten_titles.contains(&seeded.id) {
+                if shared
+                    .user_title
+                    .as_deref()
+                    .or(current.user_title.as_deref())
+                    == Some(shared.title.as_str())
+                    && (shared.user_title.is_none() || shared.user_title == current.user_title)
+                    && seeded.title == current.title
+                {
+                    // The registry still carries the legacy user name in
+                    // `pane.title` (whether `shared.user_title` was already
+                    // published or not); rebase the seed baseline so the
+                    // cleared own title is published once instead of
+                    // overwritten back (#7854).
+                    seeded.title = shared.title.clone();
+                }
+                self.chrome_ui.forgotten_titles.remove(&seeded.id);
+            }
         }
     }
 
@@ -3947,6 +3965,9 @@ impl Cagents {
                     .filter(|pane| matches!(pane.kind, CardKind::Chat(_)))
                     .map(|pane| pane.id),
             );
+            for pane in panes {
+                self.chrome_ui.forgotten_titles.remove(&pane.id);
+            }
             self.shared_views
                 .baseline
                 .insert(scope.clone(), panes.clone());

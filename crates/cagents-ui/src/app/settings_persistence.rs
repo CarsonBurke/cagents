@@ -185,13 +185,16 @@ impl Cagents {
     /// focused card, out of whichever channel held it.
     pub(super) fn rehome_utility_card(&mut self, id: CardId) -> Task<Message> {
         let (index, durable_index) = self.pane_insertion_indices();
+        let given_name = self.given_pane_name(id).map(str::to_owned);
         let durable = Arc::make_mut(&mut self.durable);
         let Some(from) = durable.cards.iter().position(|card| card.id == id) else {
             return Task::none();
         };
         let card = durable.cards.remove(from);
         let (title, width) = (
-            browser_host::presentation_title(&card.kind, &card.title).to_owned(),
+            given_name.unwrap_or_else(|| {
+                browser_host::presentation_title(&card.kind, &card.title).to_owned()
+            }),
             card.width_fraction,
         );
         let durable_index = if from < durable_index {
@@ -267,6 +270,7 @@ impl Cagents {
         let mut view = WindowView {
             user_titles: (*self.chrome_ui.user_titles).clone(),
             published_titles: self.chrome_ui.published_titles.clone(),
+            titles_separated: self.chrome_ui.forgotten_titles.is_empty(),
             projects_sidebar_collapsed: self.chrome_ui.projects_collapsed,
             sidebar_width: self.settings.sidebar_width,
             inspector_width: self.settings.inspector_width,

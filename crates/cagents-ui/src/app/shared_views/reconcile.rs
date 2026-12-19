@@ -1033,7 +1033,7 @@ impl Cagents {
     /// How a notice names local pane `alias`.
     pub(super) fn alias_name(&self, alias: CardId) -> String {
         self.card_state(alias)
-            .map(|card| card.title.trim())
+            .map(|card| self.card_display_title(card).trim())
             .filter(|title| !title.is_empty())
             .map_or_else(
                 || "A pane".to_owned(),

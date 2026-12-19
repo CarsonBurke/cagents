@@ -698,7 +698,7 @@ impl Cagents {
     fn offer_label(&self, outcome: &Outcome) -> String {
         self.session_card(outcome.work.id)
             .and_then(|(card, _)| self.card_state(card))
-            .map(|state| state.title.trim().to_owned())
+            .map(|state| self.card_display_title(state).trim().to_owned())
             .filter(|title| !title.is_empty())
             .or_else(|| {
                 let label = outcome.label.trim();

@@ -762,7 +762,10 @@ impl Cagents {
         let title = runtime
             .selected_path()
             .map(|path| path.display().to_string())
-            .or_else(|| self.card_state(card).map(|state| state.title.clone()))
+            .or_else(|| {
+                self.card_state(card)
+                    .map(|state| self.card_display_title(state).to_owned())
+            })
             .unwrap_or_else(|| "Repository".into());
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::title(if runtime.has_durability_warning() {

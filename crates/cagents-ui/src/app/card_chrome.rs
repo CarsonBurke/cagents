@@ -646,6 +646,54 @@ impl Cagents {
             .flatten()
     }
 
+    /// What `card`'s tab shows without a given name: an editor's open file
+    /// name, a terminal's reported or process title (with its disambiguating
+    /// ordinal if another tab in the same scope shares that title), or
+    /// `card_own_title`.
+    pub(super) fn card_automatic_title<'a>(&'a self, card: &'a CardState) -> Cow<'a, str> {
+        if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card.id)
+            && let Some(path) = runtime.selected_path()
+            && let Some(name) = path.file_name()
+        {
+            return name.to_string_lossy();
+        }
+        let own = self.card_own_title(card);
+        if let CardKind::Terminal(session) = &card.kind {
+            let directory = self
+                .terminal_ui
+                .working_directories
+                .get(&card.id)
+                .unwrap_or(&session.launch.working_directory);
+            let title = Self::terminal_title_or_process(session, own, directory);
+            let ordinal = self
+                .shown_terminal_ordinal(card.id)
+                .or_else(|| self.predicted_terminal_ordinal(card, &title));
+            if let Some(ordinal) = ordinal {
+                return Cow::Owned(format!("{title} ({ordinal})"));
+            }
+            return title;
+        }
+        Cow::Borrowed(own)
+    }
+
+    fn predicted_terminal_ordinal(&self, card: &CardState, title: &str) -> Option<u32> {
+        let ordinal = self.chrome_ui.terminal_ordinals.get(&card.id).copied()?;
+        let scope = self.unchanneled_card_worktree(card);
+        let channeled = self
+            .durable
+            .channels
+            .iter()
+            .any(|channel| channel.cards.contains(&card.id));
+        let place = scope.filter(|_| !channeled);
+        let key = self.automatic_title_beside_place(card, title, place);
+        let scope = scope.unwrap_or_else(|| Path::new(""));
+        self.chrome_ui
+            .terminal_titles
+            .iter()
+            .any(|(other, tab)| *other != card.id && tab.scope == scope && tab.key == key)
+            .then_some(ordinal)
+    }
+
     /// What `card`'s tab is titled, or `None` for a tab that shows no
     /// number: not a terminal, closed beyond the strip, or titled by the user.
     pub(super) fn terminal_tab_title<'a>(
@@ -796,12 +844,21 @@ impl Cagents {
         title: &'a str,
         place: Option<&Path>,
     ) -> &'a str {
-        let CardKind::Terminal(session) = &card.kind else {
-            return title;
-        };
         if self.given_pane_name(card.id).is_some() {
             return title;
         }
+        self.automatic_title_beside_place(card, title, place)
+    }
+
+    fn automatic_title_beside_place<'a>(
+        &self,
+        card: &CardState,
+        title: &'a str,
+        place: Option<&Path>,
+    ) -> &'a str {
+        let CardKind::Terminal(session) = &card.kind else {
+            return title;
+        };
         let directory = self
             .terminal_ui
             .working_directories

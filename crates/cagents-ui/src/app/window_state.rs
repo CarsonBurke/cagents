@@ -162,6 +162,11 @@ pub(super) struct WindowView {
     /// again where the registry lacks them, as they were.
     #[serde(default)]
     pub(super) published_titles: HashSet<CardId>,
+    /// Whether this window has completed the one-time migration clearing legacy
+    /// `card.title == user_title` copies into separate own titles (#7854).
+    /// Absent (`false`) on views saved before this migration finished.
+    #[serde(default)]
+    pub(super) titles_separated: bool,
     #[serde(default)]
     pub(super) projects_sidebar_collapsed: bool,
     pub(super) sidebar_width: f32,

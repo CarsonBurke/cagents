@@ -1188,12 +1188,13 @@ impl Cagents {
             self.retain_local_pane(card_id);
         }
         self.register_channel_card(card_id);
+        let initial_title = self.card_display_title(&card).to_owned();
         let update = self
             .workspace
             .add_card(
                 WorkspaceCard::new(
                     card_id,
-                    card.title,
+                    initial_title,
                     CardWidth::Fraction(card.width_fraction),
                 )
                 .expect("new chat card is valid"),
