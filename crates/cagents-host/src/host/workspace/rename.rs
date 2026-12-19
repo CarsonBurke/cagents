@@ -21,6 +21,10 @@ use crate::{
     },
 };
 
+/// Why an agent can't remove a name an agent gave.
+const ONLY_THE_PERSON: &str =
+    "Only the person can remove a name an agent gave. Remove your own with `--clear`";
+
 /// Conflicting edits a rename reads again before it gives up.
 const ATTEMPTS: usize = 3;
 
@@ -64,11 +68,15 @@ pub(in crate::host) fn remove_agent_name(
     origin: ClientId,
     target: RemoveAgentName,
 ) -> Result<crate::terminal_ipc::named::RemoveAgentNameReply, ProtocolError> {
-    let mover = terminals::mover(host, origin)?;
+    let mover = terminals::mover(host, origin).map_err(|error| {
+        if error.message == terminals::NO_LIVE_SESSION {
+            denied(ONLY_THE_PERSON)
+        } else {
+            error
+        }
+    })?;
     if matches!(mover, Mover::Agent { .. }) {
-        return Err(denied(
-            "Only the person can remove a name an agent gave. Remove your own with `--clear`",
-        ));
+        return Err(denied(ONLY_THE_PERSON));
     }
     let (pane, channel, sequence, removed) = retrying(|| match target {
         RemoveAgentName::Pane(id) => rename_pane(host, origin, &mover, Layer::Agent, Some(id), ""),

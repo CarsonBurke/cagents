@@ -2634,7 +2634,12 @@ impl Cagents {
     /// What rename `target`'s `draft` would do to a name only an agent gave
     /// it: keep it as the person's, or remove it.
     fn rename_draft(&self, target: RenameTarget, draft: &str) -> RenameDraft {
-        let Some(name) = normalize_card_name(draft) else {
+        // The daemon stores a channel's name shortened, as the agent's was.
+        let name = match target {
+            RenameTarget::Pane(_) => normalize_card_name(draft),
+            RenameTarget::Channel(_) => crate::workspace_model::channel_title(draft),
+        };
+        let Some(name) = name else {
             return RenameDraft::Blank;
         };
         let given = match target {
@@ -2668,7 +2673,10 @@ impl Cagents {
                     context.connect_for(false, transport::Purpose::Mutation, activity)?;
                 match client.remove_agent_name(target) {
                     Ok(Some(_)) => Ok(()),
-                    Ok(None) => Err("restart cagents to update it, then try again".to_owned()),
+                    Ok(None) => Err(
+                        "This computer's cagents service is older than this window. Restart cagents, then try again."
+                            .to_owned(),
+                    ),
                     Err(error) => Err(super::request_failure::message(error, activity, scoped)),
                 }
             })

@@ -241,7 +241,7 @@ pub(super) fn remove_agent_name(
         RemoveAgentName::Channel(id) => ("channel.rename", format!("channel {id}")),
     };
     let human = match (removed.removed, &removed.person) {
-        (false, _) => format!("No agent named {which}; nothing to remove."),
+        (false, _) => format!("No agent has named {which}; nothing to remove."),
         (true, Some(person)) => format!(
             "Removed the name an agent gave {which}; it still shows your name \"{person}\"."
         ),
