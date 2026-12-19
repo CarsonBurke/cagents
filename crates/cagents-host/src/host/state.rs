@@ -1254,7 +1254,6 @@ pub(crate) struct HostState {
     /// They reconnect for a baseline that includes startup reconciliation.
     #[cfg(target_os = "linux")]
     reopening_model_watchers: BTreeMap<ClientId, ReopeningModelWatch>,
-    pub(super) notification_closed: BTreeSet<TerminalId>,
     /// Leaf-locked notification watchers, pending activations, and mobile
     /// watch/bridge registry shared with [`HostLock`].
     pub(super) watchers_state: watchers::SharedWatchers,
@@ -1557,7 +1556,6 @@ impl HostState {
             execution_startups: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             reopening_model_watchers: BTreeMap::new(),
-            notification_closed: BTreeSet::new(),
             watchers_state,
             phone_watch: Arc::default(),
             presentation,
@@ -2560,14 +2558,16 @@ impl HostState {
         // Retain this actual departing worker before absence becomes visible.
         self.published_terminal_workers
             .observe(terminal_id, record.handle.execution_instance());
-        self.notification_closed.remove(&terminal_id);
+        // Retire the presentation worker before retiring notifications so
+        // lock-free activity observers see worker absence ahead of the FIFO
+        // notification-retire message.
+        self.presentation.retire_worker(terminal_id);
         if let Some(notifications) = self.services.notifications() {
             notifications.retire(terminal_id);
         }
         if let Some(courier) = self.services.mailbox() {
             courier.wake();
         }
-        self.presentation.retire_worker(terminal_id);
         Some(record)
     }
 
@@ -2582,7 +2582,8 @@ impl HostState {
         // replacement worker that acquired the same durable session meanwhile.
         match self.terminals.get(&terminal_id) {
             Some(record) if expected.is_some_and(|handle| record.handle.same_worker(handle)) => {
-                self.notification_closed.insert(terminal_id);
+                self.presentation
+                    .mark_notification_closed(terminal_id, &record.handle);
             }
             Some(_) => return,
             None => {}
@@ -2946,7 +2947,6 @@ impl HostState {
         session.resume_hint =
             crate::model::agent_recovery::observed_hint_from_launch(&session.launch);
         self.inventory_changed();
-        self.notification_closed.remove(&terminal_id);
         self.terminal_completions.watch(terminal_id, &handle);
         self.presentation.register_worker(
             terminal_id,

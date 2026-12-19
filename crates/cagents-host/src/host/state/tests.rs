@@ -1432,18 +1432,18 @@ fn explicit_close_fences_attention_without_discarding_completed_history() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(
-        !host.notification_closed.contains(&id),
+        !host.presentation.is_notification_closed(id),
         "natural completion retains attention"
     );
     host.close_terminal_attention(id, Some(&handle));
-    assert!(host.notification_closed.contains(&id));
+    assert!(host.presentation.is_notification_closed(id));
     assert!(
         host.terminals.contains_key(&id),
         "completed history remains readable"
     );
     host.retire_terminal(id);
     assert!(
-        !host.notification_closed.contains(&id),
+        !host.presentation.is_notification_closed(id),
         "fence storage follows record lifetime"
     );
     let replacement =
@@ -1454,12 +1454,12 @@ fn explicit_close_fences_attention_without_discarding_completed_history() {
     host.close_terminal_attention(id, Some(&handle));
     host.close_terminal_attention(id, None);
     assert!(
-        !host.notification_closed.contains(&id),
+        !host.presentation.is_notification_closed(id),
         "stale closure must not fence a replacement worker"
     );
     replacement.shutdown().unwrap();
     host.close_terminal_attention(id, Some(&replacement));
-    assert!(host.notification_closed.contains(&id));
+    assert!(host.presentation.is_notification_closed(id));
 }
 
 #[test]

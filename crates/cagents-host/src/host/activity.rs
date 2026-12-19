@@ -380,20 +380,18 @@ fn work(
 }
 
 fn candidates(host: &SharedHost) -> Option<(Vec<Candidate>, bool)> {
-    let (gate, waiting) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down() {
-            return None;
-        }
-        let waiting = state.services.notifications().map(|notifications| {
-            (
-                notifications,
-                state.proof().boot_id.clone(),
-                state.terminals.keys().copied().collect::<Vec<_>>(),
-            )
-        });
-        (Arc::clone(&state.control_gate), waiting)
-    };
+    if host.shutting_down() {
+        return None;
+    }
+    let gate = Arc::clone(host.control_gate());
+    let proof = host.proof();
+    let waiting = host.services().notifications().map(|notifications| {
+        (
+            notifications,
+            proof.boot_id.clone(),
+            host.presentation().terminal_ids(),
+        )
+    });
     // Session notices outside the snapshot require a SQLite lookup. Keep it
     // outside the host lock and control gate, and preserve watches on errors.
     let waiting = waiting
@@ -409,20 +407,18 @@ fn candidates(host: &SharedHost) -> Option<(Vec<Candidate>, bool)> {
         None
     });
     let _control = gate.shared();
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if state.shutting_down() {
+    if host.shutting_down() {
         return None;
     }
-    let proof = state.proof();
-    Some((
-        state
-            .terminals
+    let notifications = host.services().notifications();
+    let candidates = host.presentation().with_workers(|workers| {
+        workers
             .iter()
-            .filter_map(|(&id, record)| {
-                if let Some(notifications) = state.services.notifications()
-                    && !state.notification_closed.contains(&id)
+            .filter_map(|(&id, worker)| {
+                if let Some(notifications) = notifications.as_ref()
+                    && !worker.notification_closed
                 {
-                    if let Some(exited) = record.handle.exited_waiting_agent() {
+                    if let Some(exited) = worker.handle.exited_waiting_agent() {
                         // Read from the worker still registered for this exact
                         // proof. Another foreground provider may already exist.
                         notifications.clear_terminal_waiting(id, &proof.boot_id, exited);
@@ -431,23 +427,23 @@ fn candidates(host: &SharedHost) -> Option<(Vec<Candidate>, bool)> {
                         && boot == &proof.boot_id
                         && sessions.binary_search(&id).is_ok()
                     {
-                        record.handle.watch_waiting_agent(waiting.get(&id).copied());
+                        worker.handle.watch_waiting_agent(waiting.get(&id).copied());
                     }
                 }
-                if record.handle.is_completed() {
+                if worker.handle.is_completed() {
                     return None;
                 }
-                let process = record.handle.cached_agent_process()?;
+                let process = worker.handle.cached_agent_process()?;
                 matches!(process.provider, Provider::Claude | Provider::Codex).then(|| Candidate {
                     id,
                     process,
-                    handle: record.handle.clone(),
+                    handle: worker.handle.clone(),
                     proof: proof.clone(),
                 })
             })
-            .collect(),
-        retry_waits,
-    ))
+            .collect()
+    });
+    Some((candidates, retry_waits))
 }
 
 fn coordinate(
@@ -510,13 +506,11 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
     let observer = Arc::clone(host.agent_observer());
     let probes = Arc::clone(host.agent_probes());
     let current = || {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        !state.shutting_down()
-            && state.proof() == &candidate.proof
-            && state
-                .terminals
-                .get(&candidate.id)
-                .is_some_and(|record| record.handle.same_worker(&candidate.handle))
+        !host.shutting_down()
+            && host.proof() == &candidate.proof
+            && host
+                .presentation()
+                .has_same_worker(candidate.id, &candidate.handle)
             && candidate.handle.cached_agent_process().as_ref() == Some(&candidate.process)
     };
     // Provider I/O can take seconds, so it runs outside the control gate and
@@ -568,18 +562,21 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
     } else {
         BTreeSet::new()
     };
-    if observation.attention.is_some() || observation.clear_attention.is_some() {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if !state.shutting_down()
-            && !state.notification_closed.contains(&candidate.id)
-            && state.proof() == &candidate.proof
-            && state
-                .terminals
-                .get(&candidate.id)
-                .is_some_and(|record| record.handle.same_worker(&candidate.handle))
-            && candidate.handle.cached_agent_process().as_ref() == Some(&candidate.process)
-            && let Some(notifications) = state.services.notifications()
-        {
+    if (observation.attention.is_some() || observation.clear_attention.is_some())
+        && let Some(notifications) = host.services().notifications()
+    {
+        host.presentation().with_workers(|workers| {
+            let Some(worker) = workers.get(&candidate.id) else {
+                return;
+            };
+            if host.shutting_down()
+                || worker.notification_closed
+                || host.proof() != &candidate.proof
+                || !worker.handle.same_worker(&candidate.handle)
+                || candidate.handle.cached_agent_process().as_ref() != Some(&candidate.process)
+            {
+                return;
+            }
             match observation.clear_attention {
                 Some(AttentionClear::TurnStarted) => {
                     notifications.session_started_turn(candidate.id, predecessors)
@@ -598,12 +595,10 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
                     candidate.process.launch.working_directory.clone(),
                     evidence,
                 );
-                let title = observation.title.as_deref().or_else(|| {
-                    state
-                        .terminals
-                        .get(&candidate.id)
-                        .and_then(|record| record.conversation_title())
-                });
+                let title = observation
+                    .title
+                    .as_deref()
+                    .or(worker.conversation_title.as_deref());
                 if let Some(title) = title {
                     event.content = Some(crate::notifications::Content {
                         conversation: crate::notifications::presentation::title(title),
@@ -621,7 +616,7 @@ fn observe(host: &Weak<HostLock>, candidate: &Candidate) -> Outcome {
                     notifications.record(event);
                 }
             }
-        }
+        });
     }
     candidate.handle.apply_agent_activity(
         candidate.process.clone(),
@@ -923,5 +918,26 @@ mod tests {
         wake.stop();
         waiter.join().unwrap();
         assert!(wake.generation().is_none());
+    }
+
+    #[test]
+    fn activity_candidates_and_observe_do_not_block_on_host_mutex() {
+        let host = super::super::account_lifecycle::tests::host();
+        let client = 1;
+        host.lock().unwrap().register_client(client);
+        let candidate = candidate();
+        let weak = Arc::downgrade(&host);
+
+        // Hold HostMutex<HostState> across candidate scanning, observation, and
+        // peer delivery queue lookup: none of these paths may serialize on it.
+        let _host_guard = host.lock().unwrap();
+        let (found, retry_waits) = candidates(&host).expect("host is open");
+        assert!(found.is_empty());
+        assert!(!retry_waits);
+        assert!(matches!(observe(&weak, &candidate), Outcome::Failed));
+        assert_eq!(host.watchers().deliveries_for(&[client]).len(), 1);
+        drop(_host_guard);
+
+        let _ = candidate.handle.shutdown();
     }
 }

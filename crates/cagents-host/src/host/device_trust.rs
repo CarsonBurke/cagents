@@ -22,7 +22,7 @@ use crate::{
     device_trust::{CAPABILITY_LIFETIME, Claim, LinkKey, LinkStatus, Reply, Request, SECRET_BYTES},
     host::{
         delivery::DeliveryQueue,
-        state::{ClientId, HostLock, HostState, SharedHost},
+        state::{ClientId, HostLock, SharedHost},
     },
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
 };
@@ -301,14 +301,6 @@ impl Peers {
     }
 }
 
-/// The delivery queues of connections whose device capability ended.
-fn queues(state: &HostState, clients: &[ClientId]) -> Vec<Arc<DeliveryQueue>> {
-    clients
-        .iter()
-        .filter_map(|client| state.clients.get(client).cloned())
-        .collect()
-}
-
 /// Closes those connections, discarding what was queued for them. Called
 /// without the host lock, since a backlog can hold whole terminal frames. A
 /// closed connection's state is cleared as it leaves; until then it is
@@ -353,10 +345,7 @@ fn reap(host: &Weak<HostLock>) {
             (lapsed, next)
         };
         if !lapsed.is_empty() {
-            let delivery = {
-                let state = shared.lock().unwrap_or_else(|p| p.into_inner());
-                queues(&state, &lapsed)
-            };
+            let delivery = shared.watchers().deliveries_for(&lapsed);
             close(delivery);
         }
         drop(shared);
@@ -688,9 +677,8 @@ pub(in crate::host) fn process_with(
         let _store = STORE.lock().unwrap_or_else(|p| p.into_inner());
         let reply = apply_at(path, request)?;
         let revoked = ended.map(|peer| {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            let clients = state.peers.lock().revoke(peer);
-            queues(&state, &clients)
+            let clients = host.peers().lock().revoke(peer);
+            host.watchers().deliveries_for(&clients)
         });
         (reply, revoked)
     };
