@@ -11,11 +11,23 @@
 //!
 //! Neither replaces the prior outright. The rate is the posterior mean of a
 //! Gamma prior on how much faster or slower the account is than the prior
-//! assumes, updated as if each hour's cost at the prior rate were one count:
-//! the prior weighs as much as `1 / shared_cv²` hours of work, so a few hours
-//! move it partway and a working day mostly replaces it. Its uncertainty
-//! narrows the same way, but never below [`MIN_SHARED_CV`], since how
-//! someone works changes. The background shrinks toward none, which is what
+//! assumes, updated as if the cost of [`UNIT_HOURS`] of work at the prior
+//! rate were one count. A conversation's rate persists across its turns, so
+//! an hour of it is not an independent observation; the unit is about one
+//! conversation's working stretch. The prior weighs as much as
+//! `UNIT_HOURS / shared_cv²` hours of work, so a few hours move it partway
+//! and a few working days mostly replace it. Its uncertainty narrows the same
+//! way, but never below [`MIN_SHARED_CV`], since how someone works changes.
+//!
+//! Only windows every conversation on the account draws on are learned. A
+//! window scoped to some models, such as a weekly Opus allowance, moves only
+//! with the work of those models, which the workload does not separate; it
+//! keeps the prior.
+//!
+//! Once a window's history passes its bound, its oldest runs are merged, and
+//! a merged run hides a rise inside what reads as a held figure. Such runs
+//! are old and count for little by then; the error they leave goes either
+//! way. The background shrinks toward none, which is what
 //! the model assumed before anything was learned. Older evidence counts less,
 //! halving every [`HALF_LIFE_MS`], so the rates follow a change of plan or of
 //! habits.
@@ -26,18 +38,20 @@ use std::collections::BTreeMap;
 
 use super::{HOUR_MS, Rate};
 use crate::account::{
+    WindowKind,
     history::{UsageHistory, WindowHistory},
     workload::{Series, Workload},
 };
 
 /// How long it takes evidence to count half as much, in milliseconds.
 pub const HALF_LIFE_MS: f64 = 7.0 * 24.0 * HOUR_MS;
-/// Hours of work whose cost at the prior rate counts as one observation.
-const UNIT_HOURS: f64 = 1.0;
+/// Hours of work whose cost at the prior rate counts as one observation:
+/// about one conversation's working stretch.
+pub const UNIT_HOURS: f64 = 2.0;
 /// How many idle hours the prior of no background weighs.
 pub const BACKGROUND_PRIOR_HOURS: f64 = 6.0;
 /// The least uncertainty a learned rate keeps.
-pub const MIN_SHARED_CV: f64 = 0.15;
+pub const MIN_SHARED_CV: f64 = 0.25;
 /// How long, in milliseconds, a provider may take to show work in its
 /// figures. A stretch is idle only if nothing worked this long before it
 /// either, so a late report of earlier work does not pass for background.
@@ -105,8 +119,8 @@ pub type AccountEvidence = BTreeMap<String, Evidence>;
 
 /// What `history` says about each account, by its cache key, given the
 /// `workload` measured beside it, as of `now`, Unix milliseconds. Each
-/// subagent counts as `subagent_load` of a conversation. Windows with no
-/// usable stretch are left out.
+/// subagent counts as `subagent_load` of a conversation. Windows scoped to
+/// some models, and windows with no usable stretch, are left out.
 pub fn evidence(
     history: &UsageHistory,
     workload: &Workload,
@@ -121,6 +135,7 @@ pub fn evidence(
             let windows: AccountEvidence = account
                 .windows
                 .iter()
+                .filter(|(_, window)| window.kind != WindowKind::Scoped)
                 .filter_map(|(window_key, window)| {
                     let evidence = window_evidence(window, workload, series, subagent_load, now);
                     (evidence.stretches > 0).then(|| (window_key.clone(), evidence))

@@ -40,15 +40,19 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 pub const FILE_NAME: &str = "account-workload.bin";
-#[cfg(any(feature = "ui", feature = "host", test))]
+#[cfg(any(feature = "ui", feature = "host"))]
 const VERSION: u32 = 1;
 /// How long a knot or a span of coverage is kept after it ended, matching
 /// the usage history's [`super::history::RETENTION`].
 pub const RETENTION_MS: u64 = super::history::RETENTION * 1_000;
-/// The most knots one series keeps. A day of conversations starting and
-/// finishing every few minutes adds a few hundred; past this, the oldest
-/// half is thinned.
-pub const MAX_KNOTS: usize = 2_048;
+/// The most knots one series keeps: at most one a minute, about three days
+/// of many agents starting and stopping; past this, the oldest half is
+/// thinned, so older work is known more coarsely.
+pub const MAX_KNOTS: usize = 4_096;
+/// The least time between two knots, in milliseconds. A change of load
+/// sooner than this moves the last knot instead: the readings learned from
+/// are minutes apart, so finer detail teaches nothing.
+pub const KNOT_SPACING_MS: u64 = 60_000;
 /// The most spans of coverage kept. Each daemon start, suspend or long
 /// pause begins one.
 pub const MAX_SPANS: usize = 512;
@@ -173,18 +177,32 @@ impl Series {
             // which its last knot already says.
             return false;
         }
+        if self.load.is_idle() && since > last.at && since < at {
+            // Idle until this stretch: what it worked started after `since`,
+            // not back at the last knot.
+            self.knots.push(Knot { at: since, ..last });
+            self.steady = None;
+        }
+        let last = *self.knots.last().expect("checked");
         let knot = Knot {
             at,
             worked: last.worked.saturating_add(worked),
             delegated: last.delegated.saturating_add(delegated),
         };
-        if self.knots.len() >= 2 && steady.is_some() && steady == self.steady {
+        let steady_line = steady.is_some() && steady == self.steady;
+        let crowded = self.knots.len() >= 3
+            && at.saturating_sub(self.knots[self.knots.len() - 2].at) < KNOT_SPACING_MS;
+        if self.knots.len() >= 2 && (steady_line || crowded) {
             *self.knots.last_mut().expect("checked") = knot;
         } else {
             self.knots.push(knot);
             self.bound();
         }
-        self.steady = steady;
+        self.steady = if crowded && !steady_line {
+            None
+        } else {
+            steady
+        };
         self.load = load;
         true
     }

@@ -1030,6 +1030,12 @@ impl Cache {
         )
     }
 
+    /// Path of the workload file, whose replacement says when
+    /// [`Cache::consumption`] may have something new.
+    pub fn workload_path(&self) -> PathBuf {
+        workload::path(&self.directory)
+    }
+
     /// Adds what the daemon measured to the workload, under the usage
     /// cache's lock so that a second daemon briefly serving beside it during
     /// an update adds to the same count rather than replacing it.

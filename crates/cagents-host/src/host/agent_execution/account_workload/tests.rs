@@ -112,6 +112,8 @@ fn an_interruption_counts_nothing_and_starts_coverage_again() {
         vec![on(a, true)]
     });
     let before = worked(&workload);
+    let paused = workload.accounts[KEY].knots.last().unwrap().at;
+    let measured = workload.accounts[KEY].hours_at(paused, 0.6);
     let resumed = T + 10 * TICK_MS + 3_600_000;
     sampler.observe(resumed, vec![on(a, true)]);
     sampler.flush(&mut workload);
@@ -119,6 +121,9 @@ fn an_interruption_counts_nothing_and_starts_coverage_again() {
     assert!(worked(&workload) - before <= 2 * TICK_MS);
     assert_eq!(workload.coverage.len(), 2);
     assert!(!workload.covers(T + 11 * TICK_MS, resumed));
+    // The work before the pause stays where it was measured, rather than
+    // being spread across the time away.
+    assert_eq!(workload.accounts[KEY].hours_at(paused, 0.6), measured);
 }
 
 #[test]

@@ -490,8 +490,15 @@ fn command_basis(
             span_ms,
         });
         let prior = capacity::Rate::prior(span_ms);
+        // A model's own allowance moves only with that model's work, which
+        // the learned rates, from all of the account's work, can't tell apart.
         let learned = account
             .evidence
+            .filter(|_| {
+                pool_group.is_none()
+                    && window.kind != WindowKind::Scoped
+                    && super::model_pool(window).is_none()
+            })
             .and_then(|evidence| evidence.get(&window.key));
         modeled.push(capacity::Window {
             remaining: f64::from(window.left()),

@@ -193,8 +193,11 @@ impl Sampler {
             .filter(|step| *step <= MAX_STEP_MS);
         if step.is_none() {
             // The first sample, or one after an interruption: nothing is
-            // known of the time before it.
+            // known of the time before it, so no load held across it.
             self.covered_from = Some(now);
+            for pending in self.pending.values_mut() {
+                pending.steady = false;
+            }
         }
         let last = self.last.unwrap_or(now);
         let step = step.unwrap_or(0) as f64;
@@ -215,7 +218,8 @@ impl Sampler {
                 (false, true) => step / 2.0,
                 (false, false) => finished.map_or(0.0, |until| until.min(step) / 2.0),
             };
-            let delegated = f64::from(was_subagents + observation.subagents) / 2.0 * step;
+            let delegated =
+                (f64::from(was_subagents) + f64::from(observation.subagents)) / 2.0 * step;
             if let Resolved::Account(key) = &observation.account {
                 let pending = self.pending.entry(key.clone()).or_default();
                 pending.worked += worked;

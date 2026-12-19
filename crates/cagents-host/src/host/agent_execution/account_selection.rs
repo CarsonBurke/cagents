@@ -262,6 +262,44 @@ pub(in crate::host) fn route_chat(
     })
 }
 
+type Evidence = BTreeMap<String, capacity::learning::AccountEvidence>;
+
+/// Identifies one version of a file replaced whole: its inode changes with
+/// every replacement.
+type FileStamp = Option<(u64, u64, std::time::SystemTime)>;
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    Some((metadata.ino(), metadata.len(), metadata.modified().ok()?))
+}
+
+/// The evidence last learned and the files it was learned from. Learning
+/// decodes the whole usage history and workload, which change every few
+/// minutes at most, while launches can come many a minute; it is learned
+/// again only once either file was replaced.
+type LearnedFrom = (FileStamp, FileStamp, std::path::PathBuf);
+static LEARNED: Mutex<Option<(LearnedFrom, Arc<Evidence>)>> = Mutex::new(None);
+
+/// What `cache`'s history and workload say as of `now`, Unix milliseconds.
+fn learned(cache: &Cache, now: u64) -> Arc<Evidence> {
+    let history = cache.history_path();
+    let stamp = (
+        file_stamp(&history),
+        file_stamp(&cache.workload_path()),
+        history,
+    );
+    if let Some((learned_stamp, evidence)) = &*LEARNED.lock().unwrap_or_else(|p| p.into_inner())
+        && *learned_stamp == stamp
+    {
+        return Arc::clone(evidence);
+    }
+    // Learned outside the lock: two launches may both learn, never wait.
+    let evidence = Arc::new(cache.consumption(now));
+    *LEARNED.lock().unwrap_or_else(|p| p.into_inner()) = Some((stamp, Arc::clone(&evidence)));
+    evidence
+}
+
 /// What each account's hosted conversations are doing, for the capacity
 /// model, plus the launches reserved on it.
 #[derive(Debug, Default)]
@@ -347,7 +385,7 @@ pub(in crate::host) struct AccountSelection {
     cache: Option<Cache>,
     now: u64,
     readings: OnceCell<BTreeMap<String, RoutingEntry>>,
-    evidence: OnceCell<BTreeMap<String, capacity::learning::AccountEvidence>>,
+    evidence: OnceCell<Arc<Evidence>>,
     load: Load,
     proposal: Proposal,
 }
@@ -430,8 +468,7 @@ impl AccountSelection {
             .get_or_init(|| {
                 self.cache
                     .as_ref()
-                    .map(|cache| cache.consumption(self.now))
-                    .unwrap_or_default()
+                    .map_or_else(Default::default, |cache| learned(cache, self.now))
             })
             .get(key)
     }

@@ -42,6 +42,11 @@ impl Simulated {
 /// first hour to `work_hours` later, spending `rate` of the window per hour
 /// of work, while use outside cagents spends `background` per hour.
 fn simulate(periods: u64, work_hours: f64, rate: f64, background: f64) -> Simulated {
+    simulate_late(periods, work_hours, rate, background, 0)
+}
+
+/// [`simulate`], with the provider showing use `lag` milliseconds late.
+fn simulate_late(periods: u64, work_hours: f64, rate: f64, background: f64, lag: u64) -> Simulated {
     let work_ms = (work_hours * HOUR as f64) as u64;
     let mut window = WindowHistory {
         kind: WindowKind::Session,
@@ -72,9 +77,10 @@ fn simulate(periods: u64, work_hours: f64, rate: f64, background: f64) -> Simula
         series.advance(work_from, work_until, work_ms, 0, None, Load::default());
         let mut at = start;
         while at < start + PERIOD {
-            let worked = at.clamp(work_from, work_until) - work_from;
-            let spent =
-                rate * worked as f64 / HOUR as f64 + background * (at - start) as f64 / HOUR as f64;
+            let shown = at.saturating_sub(lag).max(start);
+            let worked = shown.clamp(work_from, work_until) - work_from;
+            let spent = rate * worked as f64 / HOUR as f64
+                + background * (shown - start) as f64 / HOUR as f64;
             let used = ((spent * 100.0).floor() * 100.0) as u32;
             let seconds = at / 1_000;
             match window.points.last_mut() {
@@ -107,10 +113,11 @@ fn a_lighter_account_is_learned_from_its_work_and_trusted_more_with_more_of_it()
     let true_rate = prior.per_hour / 5.0;
     let day = simulate(5, 2.0, true_rate, 0.0).rate();
     let week = simulate(33, 2.0, true_rate, 0.0).rate();
-    assert!(day.per_hour < prior.per_hour / 2.0, "{day:?}");
+    assert!(day.per_hour < 0.6 * prior.per_hour, "{day:?}");
     assert!(week.per_hour < day.per_hour, "{week:?} {day:?}");
+    // Still shrunk toward the prior, on the side of caution.
     assert!(
-        (week.per_hour - true_rate).abs() < 0.3 * true_rate,
+        week.per_hour > true_rate && week.per_hour < 1.6 * true_rate,
         "{week:?} against {true_rate}"
     );
     assert!(week.shared_cv < day.shared_cv && day.shared_cv < prior.shared_cv);
@@ -122,7 +129,7 @@ fn a_lighter_account_is_learned_from_its_work_and_trusted_more_with_more_of_it()
 fn a_heavier_account_raises_the_rate_above_the_prior() {
     let prior = Rate::prior(PERIOD);
     let learned = simulate(10, 1.0, prior.per_hour * 3.0, 0.0).rate();
-    assert!(learned.per_hour > 2.0 * prior.per_hour, "{learned:?}");
+    assert!(learned.per_hour > 1.8 * prior.per_hour, "{learned:?}");
 }
 
 #[test]
@@ -150,6 +157,19 @@ fn use_outside_cagents_is_learned_as_background_not_as_the_rate_of_work() {
     assert!(
         (mixed - clean).abs() < 0.25 * clean,
         "{mixed} against {clean}"
+    );
+}
+
+#[test]
+fn work_the_provider_shows_late_is_not_taken_for_background() {
+    let prior = Rate::prior(PERIOD);
+    let prompt = simulate(20, 2.0, prior.per_hour / 4.0, 0.0);
+    let late = simulate_late(20, 2.0, prior.per_hour / 4.0, 0.0, 5 * MINUTE);
+    assert!(late.evidence().background_per_hour() < 0.002);
+    let (prompt, late) = (prompt.rate().per_hour, late.rate().per_hour);
+    assert!(
+        (late - prompt).abs() < 0.1 * prompt,
+        "{late} against {prompt}"
     );
 }
 
@@ -188,6 +208,9 @@ fn evidence_is_keyed_by_account_and_window_and_leaves_out_windows_with_none() {
     lonely.points.truncate(1);
     lonely.points[0].until = lonely.points[0].from;
     account.windows.insert("seven_day".into(), lonely);
+    let mut opus = simulated.window.clone();
+    opus.kind = WindowKind::Scoped;
+    account.windows.insert("seven_day_opus".into(), opus);
     let mut workload = simulated.workload.clone();
     workload
         .accounts

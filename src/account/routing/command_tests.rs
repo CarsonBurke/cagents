@@ -1093,25 +1093,28 @@ fn an_account_learned_to_spend_slowly_carries_more_work() {
         window(WindowKind::Session, 0.25, Some(4 * HOUR)),
         window(WindowKind::Weekly, 0.25, Some(3 * DAY)),
     ]);
-    // Forty hours of work spent a fifth of what the priors assume.
-    let learned = |prior_per_hour: f64| capacity::learning::Evidence {
+    // Forty hours of work spent `factor` of what the priors assume.
+    let learned = |prior_per_hour: f64, factor: f64| capacity::learning::Evidence {
         work_hours: 40.0,
         busy_hours: 40.0,
-        busy_used: 40.0 * prior_per_hour / 5.0,
+        busy_used: 40.0 * prior_per_hour * factor,
         idle_hours: 0.0,
         idle_used: 0.0,
         stretches: 400,
     };
-    let evidence = capacity::learning::AccountEvidence::from([
-        (
-            "5-hour".to_owned(),
-            learned(capacity::Rate::prior(5 * HOUR * 1_000).per_hour),
-        ),
-        (
-            "Weekly".to_owned(),
-            learned(capacity::Rate::prior(WEEK * 1_000).per_hour),
-        ),
-    ]);
+    let evidence = |factor| {
+        capacity::learning::AccountEvidence::from([
+            (
+                "5-hour".to_owned(),
+                learned(capacity::Rate::prior(5 * HOUR * 1_000).per_hour, factor),
+            ),
+            (
+                "Weekly".to_owned(),
+                learned(capacity::Rate::prior(WEEK * 1_000).per_hour, factor),
+            ),
+        ])
+    };
+    let (slow, fast) = (evidence(0.2), evidence(2.0));
     let agents = busy(3);
     let accounts = [
         CommandAccount {
@@ -1120,7 +1123,7 @@ fn an_account_learned_to_spend_slowly_carries_more_work() {
         },
         CommandAccount {
             sessions: &agents,
-            evidence: Some(&evidence),
+            evidence: Some(&slow),
             ..account(&light, Provider::Codex, Some(&usage))
         },
     ];
@@ -1139,4 +1142,23 @@ fn an_account_learned_to_spend_slowly_carries_more_work() {
         "{chosen:?} against {other:?}"
     );
     assert!(chosen.risk_basis_points < other.risk_basis_points);
+
+    // One learned to spend faster than assumed carries less.
+    let accounts = [
+        CommandAccount {
+            sessions: &agents,
+            evidence: Some(&fast),
+            ..account(&light, Provider::Codex, Some(&usage))
+        },
+        CommandAccount {
+            sessions: &agents,
+            ..account(&assumed, Provider::Codex, Some(&usage))
+        },
+    ];
+    let decision = route(&[variant(Provider::Codex)], &accounts, None, NOW);
+    assert_eq!(decision.chosen().unwrap().account, assumed);
+    let Ok(RoutingBasis::Capacity(fast)) = &decision.candidates[0].outcome else {
+        panic!("{decision:?}");
+    };
+    assert!(fast.committed_basis_points > other.committed_basis_points);
 }
