@@ -848,6 +848,18 @@ impl Application for Editor {
                         };
                         return self.open_external_link(url);
                     }
+                    let typed = match &action {
+                        RepositoryAction::EditorAction {
+                            action:
+                                cagents_ui_kit::repository_widget::EditorAction::Edit(
+                                    cagents_ui_kit::repository_widget::EditorEdit::Insert(
+                                        character,
+                                    ),
+                                ),
+                            ..
+                        } => Some(*character),
+                        _ => None,
+                    };
                     let find_preferences_changed = matches!(
                         &action,
                         RepositoryAction::FindOptionsChanged { .. }
@@ -976,6 +988,9 @@ impl Application for Editor {
                         tasks.push(self.save_settings(false));
                     }
                     tasks.push(self.drain(id));
+                    if let Some(character) = typed {
+                        tasks.push(self.typed_completion(id, character));
+                    }
                     if loaded || saved {
                         tasks.push(self.resume_pending_files());
                     }

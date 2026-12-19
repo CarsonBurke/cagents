@@ -323,10 +323,16 @@ pub struct ProgressFixture {
 }
 
 pub async fn progress_fixture() -> (LspManager, ProgressFixture) {
+    progress_fixture_with(incremental_capabilities()).await
+}
+
+/// As [`progress_fixture`], with a server that announces `capabilities`,
+/// such as completion trigger characters.
+pub async fn progress_fixture_with(capabilities: Value) -> (LspManager, ProgressFixture) {
     let (root, worktree, file) = workspace();
     let mut manager = rust_manager();
     let doc = LspDocumentId(1);
-    let slot = install_fake(&mut manager, incremental_capabilities(), |_| Vec::new());
+    let slot = install_fake(&mut manager, capabilities, |_| Vec::new());
     let events = manager.events();
     manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "abc");
     let handle = handle_of(&slot).await;

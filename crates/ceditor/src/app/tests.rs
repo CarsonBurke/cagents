@@ -2769,10 +2769,206 @@ fn only_real_request_failures_show_and_they_clear_when_the_server_recovers() {
             .is_some_and(|error| error.contains("internal error"))
     );
 
+    // The next answer shows the server is serving the buffer again.
+    drop(app.update(language(card, Action::Hover(Some(LspPosition::new(0, 1))))));
+    let (hover, _) = pending(&app).2.unwrap();
+    drop(app.update(Message::Lsp(
+        generation,
+        Some(LspEvent::Hover {
+            request: hover,
+            doc,
+            markdown: None,
+            range: None,
+        }),
+    )));
+    assert!(app.tab(card).unwrap().lsp_error.is_none());
+
+    drop(app.update(language(card, Action::References)));
+    let current = pending(&app).1.unwrap();
+    drop(app.update(failed(current, LspError::Protocol("internal error".into()))));
+    assert!(app.tab(card).unwrap().lsp_error.is_some());
     drop(app.update(Message::Lsp(generation, Some(fixture.ready.clone()))));
     assert!(
         app.tab(card).unwrap().lsp_error.is_none(),
         "the server answering again clears its failure"
+    );
+    app.lsp.shutdown();
+}
+
+/// The messages `task` itself produces, without handling them.
+fn task_messages(executor: &tokio::runtime::Runtime, task: Task<Message>) -> Vec<Message> {
+    use cosmic::iced::futures::StreamExt;
+    let Some(stream) = iced::runtime::task::into_stream(task) else {
+        return Vec::new();
+    };
+    executor.block_on(
+        stream
+            .filter_map(|action| async move {
+                match action {
+                    iced::runtime::Action::Output(cosmic::Action::App(message)) => Some(message),
+                    _ => None,
+                }
+            })
+            .collect(),
+    )
+}
+
+/// #7817: a definition that arrives once the reader has moved to another
+/// tab does not pull them back; it waits in its tab's list. An older jump
+/// still resolving cannot land after a newer one in the same file.
+#[test]
+fn a_late_definition_neither_changes_tabs_nor_overtakes_a_newer_jump() {
+    use cagents_ui_kit::lsp::LocationKind;
+    use cagents_ui_kit::repository_widget::EditorLspAction as Action;
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let _entered = executor.enter();
+    let (mut app, directory, card, doc) = completion_find_fixture();
+    let path = app.tab(card).unwrap().lsp_path.clone().unwrap();
+    std::fs::write(directory.path().join("other.rs"), "other buffer\n").unwrap();
+    let other = add(
+        &mut app,
+        directory.path().to_str().unwrap(),
+        Some("other.rs"),
+    );
+    load_selected(&mut app, other);
+    drop(app.update(Message::Select(card)));
+
+    drop(app.update(language(card, Action::Definition(None))));
+    let request = app
+        .tab(card)
+        .unwrap()
+        .attachment
+        .pending_requests()
+        .0
+        .unwrap();
+    drop(app.update(Message::Select(other)));
+    drop(app.update(Message::Lsp(
+        app.lsp.generation(),
+        Some(LspEvent::Locations {
+            request,
+            doc,
+            kind: LocationKind::Definition,
+            items: vec![location_at(&path, 0, 5)],
+        }),
+    )));
+    assert_eq!(app.active, Some(other), "the reader stays where they went");
+    assert_eq!(caret(&app, card), Some((1, 1)));
+    let tab = app.tab(card).unwrap();
+    assert_eq!(
+        tab.locations
+            .as_ref()
+            .map(|list| (list.kind, list.items.len())),
+        Some((LocationKind::Definition, 1)),
+        "the answer waits in the tab it was asked from"
+    );
+    assert_eq!(language::location_rows(tab).len(), 2);
+
+    // A location in another file resolves off the UI thread; a jump within
+    // the file on screen, made meanwhile, supersedes it.
+    drop(app.update(Message::Select(card)));
+    let elsewhere = directory.path().join("other.rs").canonicalize().unwrap();
+    let mut far = location_at(&elsewhere, 0, 6);
+    far.target = cagents_ui_kit::lsp::LspTarget::External { path: elsewhere };
+    let pending = app.update(Message::OpenLocation(card, far));
+    drop(app.update(Message::OpenLocation(card, location_at(&path, 0, 5))));
+    assert_eq!(caret(&app, card), Some((1, 6)));
+    for message in task_messages(&executor, pending) {
+        drop(app.update(message));
+    }
+    assert_eq!(app.active, Some(card), "the older jump is dropped");
+    assert_eq!(caret(&app, card), Some((1, 6)));
+}
+
+/// #7817: typing a word or one of the server's trigger characters opens
+/// completions after a short pause, at the version and caret it was typed at.
+#[test]
+fn a_trigger_character_asks_for_completions_after_a_pause() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut capabilities = cagents_ui_kit::lsp::test_support::incremental_capabilities();
+    capabilities["completionProvider"] = serde_json::json!({ "triggerCharacters": ["."] });
+    let (manager, fixture) = executor.block_on(
+        cagents_ui_kit::lsp::test_support::progress_fixture_with(capabilities),
+    );
+    let _entered = executor.enter();
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("code.rs"), "abc\n").unwrap();
+    let mut app = editor();
+    let card = add(
+        &mut app,
+        directory.path().to_str().unwrap(),
+        Some("code.rs"),
+    );
+    load_selected(&mut app, card);
+    app.lsp = manager;
+    app.tab_mut(card)
+        .unwrap()
+        .set_lsp_document(Some(fixture.doc));
+    let insert = |character| {
+        Message::Repository(RepositoryAction::EditorAction {
+            card,
+            action: EditorAction::Edit(widget::text_editor::Edit::Insert(character)),
+        })
+    };
+    let deferred = |messages: Vec<Message>| {
+        messages
+            .into_iter()
+            .filter(|message| {
+                matches!(
+                    message,
+                    Message::Repository(RepositoryAction::Language {
+                        action: cagents_ui_kit::repository_widget::EditorLspAction::CompleteAt {
+                            ..
+                        },
+                        ..
+                    })
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // A space neither continues a word nor is one of the server's triggers.
+    let typed = app.update(insert(' '));
+    assert!(deferred(task_messages(&executor, typed)).is_empty());
+    let typed = app.update(insert('.'));
+    let mut asks = deferred(task_messages(&executor, typed));
+    assert_eq!(asks.len(), 1, "a trigger character asks once");
+    let ask = asks.pop().unwrap();
+    assert!(
+        app.tab(card)
+            .unwrap()
+            .attachment
+            .completion_request()
+            .is_none()
+    );
+
+    // Typing on before the pause ends makes that ask describe nothing.
+    let typed = app.update(insert('y'));
+    drop(task_messages(&executor, typed));
+    drop(app.update(ask));
+    assert!(
+        app.tab(card)
+            .unwrap()
+            .attachment
+            .completion_request()
+            .is_none()
+    );
+
+    let typed = app.update(insert('.'));
+    let ask = deferred(task_messages(&executor, typed)).pop().unwrap();
+    drop(app.update(ask));
+    assert!(
+        app.tab(card)
+            .unwrap()
+            .attachment
+            .completion_request()
+            .is_some(),
+        "an undisturbed pause asks the server"
     );
     app.lsp.shutdown();
 }

@@ -36,6 +36,9 @@ impl Editor {
     /// buffer it answers.
     pub(super) fn apply_lsp_event(&mut self, event: LspEvent) -> Task<Message> {
         let document = event.document();
+        // A jump moves the caret and may change tabs, so it lands only where
+        // the reader is still looking: otherwise it waits in the tab's list.
+        let (active, modal) = (self.active, self.modal_open());
         let Some(tab) = self
             .tabs
             .iter_mut()
@@ -44,6 +47,7 @@ impl Editor {
             return Task::none();
         };
         let id = tab.id;
+        let may_jump = active == Some(id) && !modal;
         let outcome = tab.attachment.apply_runtime_event(
             id,
             &mut self.lsp,
@@ -72,6 +76,8 @@ impl Editor {
                 kind,
                 definition_jump,
             } => {
+                // An answer means the server is serving this buffer again.
+                tab.lsp_error = None;
                 // Held by the tab rather than the buffer's answers, which the
                 // next edit or file clears.
                 let items = tab
@@ -82,7 +88,7 @@ impl Editor {
                     .map(|(_, items)| items)
                     .unwrap_or_default();
                 return match definition_jump {
-                    Some(mut targets) if targets.len() == 1 => {
+                    Some(mut targets) if targets.len() == 1 && may_jump => {
                         self.open_location(id, targets.pop().unwrap())
                     }
                     Some(targets) if targets.is_empty() => {
@@ -95,10 +101,10 @@ impl Editor {
                     }
                 };
             }
-            RuntimeEventOutcome::CompletionsApplied
-            | RuntimeEventOutcome::HoverApplied
-            | RuntimeEventOutcome::Progress(_)
-            | RuntimeEventOutcome::Ignored => {}
+            RuntimeEventOutcome::CompletionsApplied | RuntimeEventOutcome::HoverApplied => {
+                tab.lsp_error = None;
+            }
+            RuntimeEventOutcome::Progress(_) | RuntimeEventOutcome::Ignored => {}
         }
         Task::none()
     }
@@ -200,6 +206,21 @@ impl Editor {
             return None;
         }
         Some((doc, tab.runtime.cursor_position()?))
+    }
+
+    /// Opens completions shortly after the reader types one of the server's
+    /// trigger characters, unless they type on or move the caret first.
+    pub(super) fn typed_completion(&self, card: CardId, character: char) -> Task<Message> {
+        let Some(action) = self.tab(card).and_then(|tab| {
+            tab.attachment
+                .typed_completion(&self.lsp, &tab.runtime, character)
+        }) else {
+            return Task::none();
+        };
+        cosmic::task::future(async move {
+            tokio::time::sleep(editor_assistance::COMPLETION_TRIGGER_DELAY).await;
+            Message::Repository(RepositoryAction::Language { card, action })
+        })
     }
 
     /// Asks for completions at `card`'s caret; they open in a popup there.
@@ -304,6 +325,8 @@ impl Editor {
             }
         };
         let at = location.range.start;
+        // A later open or jump supersedes this one, and any still resolving.
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
         // Within the file on screen, a definition moves the caret at once.
         if location.coordinates == LspCoordinates::Scalar
             && let Some(tab) = self.tab(card)
@@ -312,8 +335,6 @@ impl Editor {
         {
             return self.go_to_line_here(card, line_target(at));
         }
-        // A later open or jump supersedes this one before it lands.
-        self.selection_epoch = self.selection_epoch.wrapping_add(1);
         let epoch = self.selection_epoch;
         let coordinates = location.coordinates;
         cosmic::task::future(async move {
@@ -363,11 +384,9 @@ impl Editor {
             LspCoordinates::Scalar => None,
             LspCoordinates::Utf16 => owner
                 .and_then(|owner| self.tab(owner))
-                .filter(|tab| {
-                    tab.lsp_path.as_deref().is_some_and(|path| {
-                        path.canonicalize().ok().as_deref() == Some(resolved.canonical.as_path())
-                    })
-                })
+                // The buffer's path joins the canonical folder and its file;
+                // a link inside the folder leaves the conversion to the disk.
+                .filter(|tab| tab.lsp_path.as_deref() == Some(resolved.canonical.as_path()))
                 .and_then(|tab| tab.attachment.document)
                 .and_then(|doc| self.lsp.scalar_position(doc, resolved.at).ok()),
         };
@@ -438,6 +457,7 @@ pub(super) fn location_rows(tab: &Tab) -> Vec<Element<'_, Message>> {
         (LocationKind::References, 0) => "No references found".to_owned(),
         (LocationKind::References, 1) => "1 reference".to_owned(),
         (LocationKind::References, count) => format!("{count} references"),
+        (LocationKind::Definition, 1) => "1 definition".to_owned(),
         (LocationKind::Definition, count) => format!("{count} definitions"),
     };
     let mut rows: Vec<Element<'_, Message>> = vec![
