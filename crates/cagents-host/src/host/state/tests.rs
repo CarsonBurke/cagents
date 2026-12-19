@@ -1435,7 +1435,8 @@ fn explicit_close_fences_attention_without_discarding_completed_history() {
         !host.presentation.is_notification_closed(id),
         "natural completion retains attention"
     );
-    host.close_terminal_attention(id, Some(&handle));
+    host.presentation
+        .close_terminal_attention_fence(id, Some(&handle));
     assert!(host.presentation.is_notification_closed(id));
     assert!(
         host.terminals.contains_key(&id),
@@ -1451,15 +1452,42 @@ fn explicit_close_fences_attention_without_discarding_completed_history() {
     host.reserve_spawn(id).unwrap();
     host.finish_spawn(1, session, replacement.clone(), false)
         .unwrap();
-    host.close_terminal_attention(id, Some(&handle));
-    host.close_terminal_attention(id, None);
+    host.presentation
+        .close_terminal_attention_fence(id, Some(&handle));
+    host.presentation.close_terminal_attention_fence(id, None);
     assert!(
         !host.presentation.is_notification_closed(id),
         "stale closure must not fence a replacement worker"
     );
     replacement.shutdown().unwrap();
-    host.close_terminal_attention(id, Some(&replacement));
+    host.presentation
+        .close_terminal_attention_fence(id, Some(&replacement));
     assert!(host.presentation.is_notification_closed(id));
+}
+
+#[test]
+fn close_terminal_attention_does_not_block_on_host_mutex() {
+    let host = crate::host::service::test_host();
+    let id = TerminalId::new();
+    let fixture = crate::terminal::RenderStreamFixture::new(|_| {});
+    let recipe = crate::model::LaunchRecipe::shell("/tmp".into()).unwrap();
+    {
+        let mut state = host.lock().unwrap();
+        state.register_client(1);
+        state.reserve_spawn(id).unwrap();
+        state
+            .finish_spawn(
+                1,
+                TerminalDescriptor::relaunchable(id, recipe, None).session,
+                fixture.handle.clone(),
+                false,
+            )
+            .unwrap();
+    }
+
+    let _host_guard = host.lock().unwrap();
+    host.close_terminal_attention(id, Some(&fixture.handle));
+    assert!(host.presentation().is_notification_closed(id));
 }
 
 #[test]

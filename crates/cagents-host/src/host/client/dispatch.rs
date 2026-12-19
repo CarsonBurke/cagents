@@ -1440,9 +1440,7 @@ pub(super) fn process_admitted_request(
                     ));
                 }
             }
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .close_terminal_attention(terminal_id, Some(&handle));
+            host.close_terminal_attention(terminal_id, Some(&handle));
             if let Some(paired) = paired {
                 super::super::chat::close_terminal_actor(host, terminal_id, &paired)?;
             }
@@ -1558,9 +1556,7 @@ pub(super) fn process_admitted_request(
                 super::super::chat::close_terminal_actor(host, session.id, &paired)?;
             }
             handle.shutdown().map_err(send_error)?;
-            host.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .close_terminal_attention(session.id, Some(&handle));
+            host.close_terminal_attention(session.id, Some(&handle));
             finish_terminal_close(host, close)?;
             Ok((
                 ServerResponse::TerminalCloseChecked {
@@ -1611,9 +1607,7 @@ pub(super) fn process_admitted_request(
                 handle.close_checked(allow_active)
             };
             if outcome == crate::terminal_ipc::TerminalCloseResult::Closed {
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .close_terminal_attention(terminal_id, Some(&handle));
+                host.close_terminal_attention(terminal_id, Some(&handle));
                 if let Some(paired) = paired {
                     super::super::chat::close_terminal_actor(host, terminal_id, &paired)?;
                 }

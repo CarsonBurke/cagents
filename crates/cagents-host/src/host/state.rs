@@ -778,6 +778,22 @@ impl HostLock {
         &self.held_followups
     }
 
+    /// Fences attention alerts and retires pending notifications for an
+    /// explicitly closed terminal without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn close_terminal_attention(
+        &self,
+        terminal_id: TerminalId,
+        expected: Option<&TerminalHandle>,
+    ) {
+        if self
+            .presentation
+            .close_terminal_attention_fence(terminal_id, expected)
+            && let Some(notifications) = self.services.notifications()
+        {
+            notifications.retire(terminal_id);
+        }
+    }
+
     pub(in crate::host) fn watchers(&self) -> &watchers::SharedWatchers {
         &self.watchers_state
     }
@@ -2585,28 +2601,6 @@ impl HostState {
             courier.wake();
         }
         Some(record)
-    }
-
-    pub(super) fn close_terminal_attention(
-        &mut self,
-        terminal_id: TerminalId,
-        expected: Option<&TerminalHandle>,
-    ) {
-        // Completed descriptors may remain available for history. Explicit
-        // closure still withdraws their alerts and fences in-flight observers.
-        // Shutdown waits outside this lock: an old receipt must not suppress a
-        // replacement worker that acquired the same durable session meanwhile.
-        match self.terminals.get(&terminal_id) {
-            Some(record) if expected.is_some_and(|handle| record.handle.same_worker(handle)) => {
-                self.presentation
-                    .mark_notification_closed(terminal_id, &record.handle);
-            }
-            Some(_) => return,
-            None => {}
-        }
-        if let Some(notifications) = self.services.notifications() {
-            notifications.retire(terminal_id);
-        }
     }
 
     #[cfg(test)]
