@@ -17,8 +17,9 @@ use crate::{
         State as DelegationState,
         directory::{Member, Sessions},
         topology::{
-            ChannelRollup, PendingApproval, ProjectRollup, ScopeRollup, SessionFilter, Topology,
-            TopologyNode, WorktreeRollup, build_rollup_at, build_topology, member_needs_attention,
+            ChannelRollup, PendingApproval, ProjectRollup, RollupReport, ScopeRollup,
+            SessionFilter, Topology, TopologyNode, WorktreeRollup, build_rollup_at, build_topology,
+            member_needs_attention,
         },
     },
     chat::pricing::CostEstimate,
@@ -164,6 +165,21 @@ pub enum Effect {
     FocusSession(TerminalId),
 }
 
+/// Cached topology, rollup, and cost projections derived from [`State`] inputs
+/// so `view()` performs no directory clones or topology/rollup rebuilds on
+/// redraws.
+#[derive(Debug)]
+struct DerivedView {
+    has_any_sessions: bool,
+    available_providers: Vec<Provider>,
+    total_attention_count: usize,
+    /// Filtered copy when filters are active; `None` borrows `State::directory`.
+    filtered: Option<Sessions>,
+    topology: Topology,
+    rollup: RollupReport,
+    costs: CostBreakdown,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     directory: Option<Sessions>,
@@ -177,6 +193,9 @@ pub struct State {
     hides_candidates: bool,
     in_flight: Option<u64>,
     next_ticket: u64,
+    derived: Option<DerivedView>,
+    #[cfg(test)]
+    topology_builds: u64,
 }
 
 impl State {
@@ -189,12 +208,23 @@ impl State {
     }
 
     pub fn fold_filter(&mut self) {
+        let before = self.filter.query().to_owned();
         self.filter.fold();
+        if self.filter.query() != before {
+            self.rebuild_derived();
+        }
     }
 
     /// Updates live token and spend figures observed for open chat panes.
     pub fn set_session_usage(&mut self, usage: HashMap<TerminalId, SessionUsage>) {
+        if self.session_usage == usage {
+            return;
+        }
         self.session_usage = usage;
+        if let (Some(directory), Some(derived)) = (&self.directory, &mut self.derived) {
+            let active = derived.filtered.as_ref().unwrap_or(directory);
+            derived.costs = CostBreakdown::from_sessions(active, &self.session_usage);
+        }
     }
 
     /// Starts a refresh if none is already in flight, returning its ticket.
@@ -225,6 +255,7 @@ impl State {
 
     pub fn reset(&mut self) {
         self.directory = None;
+        self.derived = None;
         self.error = None;
         self.loading = false;
         self.in_flight = None;
@@ -238,6 +269,7 @@ impl State {
         self.loading = false;
         self.error = None;
         self.in_flight = None;
+        self.rebuild_derived();
     }
 
     pub fn update(&mut self, action: Action) -> Option<Effect> {
@@ -255,6 +287,7 @@ impl State {
                         self.directory = Some(directory);
                         self.now_ms = now_ms;
                         self.error = None;
+                        self.rebuild_derived();
                     }
                     Err(error) => {
                         self.error = Some(error);
@@ -263,9 +296,17 @@ impl State {
                 None
             }
             Action::Refresh => Some(Effect::Fetch(self.force_fetch())),
-            Action::Filter(event) => self.filter.update(event, FILTER).map(Effect::Focus),
+            Action::Filter(event) => {
+                let before = self.filter.query().to_owned();
+                let focus = self.filter.update(event, FILTER).map(Effect::Focus);
+                if self.filter.query() != before {
+                    self.rebuild_derived();
+                }
+                focus
+            }
             Action::ToggleAttention => {
                 self.attention_only = !self.attention_only;
+                self.rebuild_derived();
                 None
             }
             Action::Provider(provider) => {
@@ -274,18 +315,26 @@ impl State {
                 } else {
                     provider
                 };
+                self.rebuild_derived();
                 None
             }
             Action::ClearFilters => {
                 self.attention_only = false;
                 self.provider = None;
                 let _ = self.filter.update(SearchEvent::Close, FILTER);
+                self.rebuild_derived();
                 None
             }
             Action::FocusSession(session) => Some(Effect::FocusSession(session)),
             Action::Layout(layout) => Some(Effect::Layout(layout)),
             Action::Tick(now_ms) => {
-                self.now_ms = now_ms;
+                if self.now_ms != now_ms {
+                    self.now_ms = now_ms;
+                    if let (Some(directory), Some(derived)) = (&self.directory, &mut self.derived) {
+                        let active = derived.filtered.as_ref().unwrap_or(directory);
+                        derived.rollup = build_rollup_at(active, self.now_ms);
+                    }
+                }
                 None
             }
         }
@@ -295,49 +344,89 @@ impl State {
         self.attention_only || self.provider.is_some() || !self.filter.query().trim().is_empty()
     }
 
-    fn available_providers(&self) -> Vec<Provider> {
+    fn rebuild_derived(&mut self) {
         let Some(directory) = &self.directory else {
-            return Vec::new();
+            self.derived = None;
+            return;
         };
-        let mut seen = BTreeSet::new();
+        let has_any_sessions = directory.caller.is_some() || !directory.sessions.is_empty();
+        let mut providers = BTreeSet::new();
+        let mut seen_attention = BTreeSet::new();
+        let mut total_attention_count = 0usize;
         for member in directory.caller.iter().chain(&directory.sessions) {
             if let Some(provider) = member.session.provider {
-                seen.insert(provider);
+                providers.insert(provider);
+            }
+            if seen_attention.insert(member.session.id) && member_needs_attention(member) {
+                total_attention_count += 1;
             }
         }
-        seen.into_iter().collect()
+        let filtered = if self.has_active_filters() {
+            let filter = SessionFilter {
+                provider: self.provider,
+                attention: self.attention_only,
+            };
+            let query = crate::sidebar::fold_query(self.filter.query());
+            let matches = |member: &Member| {
+                filter.matches(member) && (query.is_empty() || member_matches_query(member, &query))
+            };
+            Some(Sessions {
+                scope: directory.scope.clone(),
+                caller: directory
+                    .caller
+                    .as_ref()
+                    .filter(|member| matches(member))
+                    .cloned(),
+                sessions: directory
+                    .sessions
+                    .iter()
+                    .filter(|member| matches(member))
+                    .cloned()
+                    .collect(),
+            })
+        } else {
+            None
+        };
+        let active = filtered.as_ref().unwrap_or(directory);
+        let topology = build_topology(active);
+        #[cfg(test)]
+        {
+            self.topology_builds += 1;
+        }
+        let rollup = build_rollup_at(active, self.now_ms);
+        let costs = CostBreakdown::from_sessions(active, &self.session_usage);
+        self.derived = Some(DerivedView {
+            has_any_sessions,
+            available_providers: providers.into_iter().collect(),
+            total_attention_count,
+            filtered,
+            topology,
+            rollup,
+            costs,
+        });
     }
 
-    fn filtered_directory(&self) -> Option<Sessions> {
+    fn available_providers(&self) -> &[Provider] {
+        self.derived
+            .as_ref()
+            .map_or(&[], |derived| derived.available_providers.as_slice())
+    }
+
+    #[cfg(test)]
+    fn filtered_directory(&self) -> Option<&Sessions> {
         let directory = self.directory.as_ref()?;
-        let filter = SessionFilter {
-            provider: self.provider,
-            attention: self.attention_only,
-        };
-        let mut narrowed = filter.filter_sessions(directory.clone());
-        let query = crate::sidebar::fold_query(self.filter.query());
-        if !query.is_empty() {
-            narrowed.caller = narrowed
-                .caller
-                .filter(|member| member_matches_query(member, &query));
-            narrowed
-                .sessions
-                .retain(|member| member_matches_query(member, &query));
-        }
-        Some(narrowed)
+        Some(
+            self.derived
+                .as_ref()
+                .and_then(|derived| derived.filtered.as_ref())
+                .unwrap_or(directory),
+        )
     }
 
     fn total_attention_count(&self) -> usize {
-        let Some(directory) = &self.directory else {
-            return 0;
-        };
-        let mut seen = BTreeSet::new();
-        directory
-            .caller
-            .iter()
-            .chain(&directory.sessions)
-            .filter(|member| seen.insert(member.session.id) && member_needs_attention(member))
-            .count()
+        self.derived
+            .as_ref()
+            .map_or(0, |derived| derived.total_attention_count)
     }
 
     pub fn view<'a>(
@@ -403,7 +492,7 @@ impl State {
 
         let providers = self.available_providers();
         if providers.len() > 1 || self.provider.is_some() {
-            for provider in providers {
+            for &provider in providers {
                 let selected = self.provider == Some(provider);
                 controls.push(crate::interaction::tooltip(
                     widget::button::custom(
@@ -498,7 +587,7 @@ impl State {
             .into();
         }
 
-        let Some(directory) = &self.directory else {
+        let Some(derived) = &self.derived else {
             return placeholder("No active agents")
                 .icon(Icon::Agent.handle())
                 .detail(
@@ -507,8 +596,7 @@ impl State {
                 .into();
         };
 
-        let unfiltered = build_topology(directory);
-        if unfiltered.total_sessions == 0 {
+        if !derived.has_any_sessions {
             return placeholder("No active agents")
                 .icon(Icon::Agent.handle())
                 .detail(
@@ -517,10 +605,7 @@ impl State {
                 .into();
         }
 
-        let filtered = self
-            .filtered_directory()
-            .unwrap_or_else(|| directory.clone());
-        let topology = build_topology(&filtered);
+        let topology = &derived.topology;
         if topology.total_sessions == 0 {
             let mut empty = vec![
                 placeholder("No agents match")
@@ -547,8 +632,8 @@ impl State {
             .into();
         }
 
-        let rollup = build_rollup_at(&filtered, self.now_ms);
-        let costs = CostBreakdown::from_sessions(&filtered, &self.session_usage);
+        let rollup = &derived.rollup;
+        let costs = &derived.costs;
         let mut sections: Vec<Element<'a, Action>> = Vec::new();
 
         if let Some(error) = &self.error {
@@ -556,7 +641,7 @@ impl State {
         }
 
         sections.push(self.summary_strip(
-            &topology,
+            topology,
             &rollup.totals,
             &costs.fleet,
             rollup.channels.len(),
@@ -566,14 +651,14 @@ impl State {
             sections.push(self.approvals_section(&topology.approvals, modal_open));
         }
 
-        sections.push(self.lineage_section(&topology, modal_open));
+        sections.push(self.lineage_section(topology, modal_open));
 
         if !rollup.projects.is_empty() {
-            sections.push(self.rollups_section(&rollup.projects, &costs));
+            sections.push(self.rollups_section(&rollup.projects, costs));
         }
 
         if !rollup.channels.is_empty() {
-            sections.push(self.channels_section(&rollup.channels, &costs));
+            sections.push(self.channels_section(&rollup.channels, costs));
         }
 
         crate::interaction::overflow_fade_y(
@@ -1260,7 +1345,7 @@ impl State {
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct CostBreakdown {
     fleet: CostRollup,
     projects: BTreeMap<Option<PathBuf>, CostRollup>,
@@ -1753,5 +1838,69 @@ mod tests {
                 .as_deref(),
             Some("$0.25 + $0.12 est.")
         );
+    }
+
+    #[test]
+    fn view_reuses_cached_topology_without_rebuilding_or_cloning() {
+        let mut state = State::default();
+        let first = sample_member("Alpha", Provider::Claude, ActivityState::Working, None);
+        let second = sample_member("Beta", Provider::Codex, ActivityState::Idle, None);
+        let id = first.session.id;
+        state.set_directory(
+            Sessions {
+                scope: Scope::All,
+                caller: None,
+                sessions: vec![first, second],
+            },
+            1_000,
+        );
+        // Built exactly once on directory load, with no filtered clone needed.
+        assert_eq!(state.topology_builds, 1);
+        assert!(state.derived.as_ref().unwrap().filtered.is_none());
+
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let _ = state.view(false, &shortcuts);
+        let _ = state.view(false, &shortcuts);
+        assert_eq!(
+            state.topology_builds, 1,
+            "repeated view() calls must not rebuild topology"
+        );
+
+        // Periodic ticks and usage updates refresh only rollup/costs, never topology.
+        state.update(Action::Tick(2_000));
+        assert_eq!(state.topology_builds, 1);
+        state.set_session_usage(HashMap::from([(
+            id,
+            SessionUsage {
+                input_tokens: 1_000,
+                output_tokens: 200,
+                cost_microusd: Some(50_000),
+                cost_estimate: None,
+            },
+        )]));
+        assert_eq!(state.topology_builds, 1);
+        assert_eq!(
+            state
+                .derived
+                .as_ref()
+                .unwrap()
+                .costs
+                .fleet
+                .reported_microusd,
+            50_000
+        );
+
+        // Changing a filter rebuilds once and caches the filtered directory.
+        state.update(Action::Provider(Some(Provider::Claude)));
+        assert_eq!(state.topology_builds, 2);
+        assert_eq!(state.derived.as_ref().unwrap().topology.total_sessions, 1);
+        let _ = state.view(false, &shortcuts);
+        assert_eq!(state.topology_builds, 2);
+
+        // Clearing filters drops the filtered clone and restores the full topology.
+        state.update(Action::ClearFilters);
+        assert_eq!(state.topology_builds, 3);
+        assert!(state.derived.as_ref().unwrap().filtered.is_none());
+        assert_eq!(state.derived.as_ref().unwrap().topology.total_sessions, 2);
     }
 }
