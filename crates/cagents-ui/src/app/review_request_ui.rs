@@ -21,18 +21,41 @@ pub(super) struct RepositoryLoadState {
     pub(super) sequence: u64,
 }
 
-#[cfg(test)]
 impl RepositoryLoadState {
-    fn next_generation(&mut self, project: ProjectId) -> u64 {
+    /// Allocates the next globally ordered load generation for `project` and
+    /// records it as the active generation for stale-reply filtering.
+    pub(super) fn next_generation(&mut self, project: ProjectId) -> u64 {
         self.sequence = self.sequence.wrapping_add(1);
         self.generations.insert(project, self.sequence);
         self.sequence
     }
 
-    fn cancel_pr_load(&mut self, project: &ProjectId) {
+    /// Replaces any in-flight PR lookup cancellation token for `project`,
+    /// cancelling the superseded lookup.
+    pub(super) fn reset_pr_load(&mut self, project: ProjectId) {
+        if let Some(previous) = self
+            .pr_cancellations
+            .insert(project, CancellationToken::new())
+        {
+            previous.cancel();
+        }
+    }
+
+    /// Cancels and removes any in-flight PR lookup for `project`.
+    pub(super) fn cancel_pr_load(&mut self, project: &ProjectId) {
         if let Some(token) = self.pr_cancellations.remove(project) {
             token.cancel();
         }
+    }
+
+    /// Drops all per-project repository load, GitHub availability, review
+    /// binding/watch, and PR lookup cancellation state for a closing project.
+    pub(super) fn forget_project(&mut self, project: ProjectId) {
+        self.github_availability.remove(&project);
+        self.review_repositories.remove(&project);
+        self.review_watches.remove(&project);
+        self.generations.remove(&project);
+        self.cancel_pr_load(&project);
     }
 }
 
@@ -50,11 +73,17 @@ mod repository_load_state_tests {
         assert_eq!(state.generations.get(&first), Some(&1));
         assert_eq!(state.generations.get(&second), Some(&2));
 
-        let token = CancellationToken::new();
-        state.pr_cancellations.insert(first, token.clone());
-        state.cancel_pr_load(&first);
-        assert!(token.is_cancelled());
+        state.reset_pr_load(first);
+        let initial = state.pr_cancellations.get(&first).unwrap().clone();
+        state.reset_pr_load(first);
+        assert!(initial.is_cancelled());
+        let replacement = state.pr_cancellations.get(&first).unwrap().clone();
+        assert!(!replacement.is_cancelled());
+
+        state.forget_project(first);
+        assert!(replacement.is_cancelled());
         assert!(!state.pr_cancellations.contains_key(&first));
+        assert!(!state.generations.contains_key(&first));
     }
 }
 
