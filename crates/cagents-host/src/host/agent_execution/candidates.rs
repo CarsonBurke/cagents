@@ -73,11 +73,9 @@ pub(in crate::host) fn author_directory(
     if let Some(directory) = host.chat_presentation().working_directory(session) {
         return Ok(directory);
     }
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    state
-        .terminals
-        .get(&session)
-        .map(|record| record.current_directory().to_path_buf())
+    host.presentation()
+        .hosted_terminal(session)
+        .map(|(directory, ..)| directory)
         .ok_or_else(|| "The authoring session has ended".into())
 }
 
