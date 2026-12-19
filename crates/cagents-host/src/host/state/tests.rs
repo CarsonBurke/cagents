@@ -391,21 +391,29 @@ fn channel_title_admission_rejects_delayed_names_from_the_same_resident_actor() 
             draft_model: None,
         },
     };
-    state.chats.insert(
-        session.id,
+    state.chats.insert(session.id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = session.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         super::super::chat::Record {
-            execution_instance: uuid::Uuid::new_v4(),
-            session: session.clone(),
-            handle: handle.clone(),
+            execution_instance: __exec_instance,
+            session: __session,
+            handle: __handle,
             console_recipe: None,
             paired_terminal: None,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let id = ChannelId::new();
     let card = CardId::new();
     state
@@ -590,21 +598,29 @@ fn a_pane_that_has_not_recorded_its_conversation_takes_its_first_prompt_name() {
     let channel =
         |state: &mut HostState, handle: &chat::runtime::Handle, mut session: chat::Session| {
             session.id = TerminalId::new();
-            state.chats.insert(
-                session.id,
+            state.chats.insert(session.id, {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = session.clone();
+                let __handle = handle.clone();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    BTreeMap::new(),
+                    BTreeMap::new(),
+                );
                 super::super::chat::Record {
-                    execution_instance: uuid::Uuid::new_v4(),
-                    session: session.clone(),
-                    handle: handle.clone(),
+                    execution_instance: __exec_instance,
+                    session: __session,
+                    handle: __handle,
                     console_recipe: None,
                     paired_terminal: None,
                     source_process: None,
-                    subscribers: BTreeMap::new(),
-                    observations: BTreeMap::new(),
                     completion_observed: false,
                     returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
             let id = ChannelId::new();
             let card = CardId::new();
             state
@@ -4131,21 +4147,29 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             draft_model: None,
         },
     };
-    state.chats.insert(
-        session.id,
+    state.chats.insert(session.id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = session;
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         super::super::chat::Record {
-            execution_instance: uuid::Uuid::new_v4(),
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session,
-            handle: handle.clone(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let waiting = state.upgrade_impact(Policy::WhenIdle).unwrap();
     assert_eq!(
         waiting.sessions[0].disposition,

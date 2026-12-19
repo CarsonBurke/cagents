@@ -222,39 +222,47 @@ mod tests {
     use super::*;
 
     fn add_chat(host: &SharedHost, id: TerminalId, handle: Handle) {
-        host.lock().unwrap().chats.insert(
-            id,
+        host.lock().unwrap().chats.insert(id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = crate::chat::Session {
+                id,
+                proof: None,
+                terminal: None,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                launch: crate::chat::Launch {
+                    provider: Provider::Claude,
+                    recipe: crate::model::LaunchRecipe {
+                        program: "claude".into(),
+                        arguments: Vec::new(),
+                        working_directory: "/fixture".into(),
+                        environment: Default::default(),
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                },
+            };
+            let __handle = handle;
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             crate::host::chat::Record {
-                execution_instance: uuid::Uuid::new_v4(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: crate::chat::Session {
-                    id,
-                    proof: None,
-                    terminal: None,
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    launch: crate::chat::Launch {
-                        provider: Provider::Claude,
-                        recipe: crate::model::LaunchRecipe {
-                            program: "claude".into(),
-                            arguments: Vec::new(),
-                            working_directory: "/fixture".into(),
-                            environment: Default::default(),
-                            unset_environment: Default::default(),
-                        },
-                        session_id: None,
-                        draft_model: None,
-                    },
-                },
-                handle,
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
 
     #[test]

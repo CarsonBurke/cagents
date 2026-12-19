@@ -2574,6 +2574,9 @@ impl<'a> DeliberateClose<'a> {
                 state
                     .unconfirmed_deliberate_closes
                     .insert(self.id, (instance, generation));
+                state
+                    .chat_presentation
+                    .set_has_unconfirmed_deliberate_closes(true);
             }
         }
         self.recorded = false;
@@ -2587,6 +2590,9 @@ pub(in crate::host) fn forget_deliberate_close(host: &SharedHost, id: TerminalId
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         state.unconfirmed_deliberate_closes.remove(&id);
+        state
+            .chat_presentation
+            .set_has_unconfirmed_deliberate_closes(!state.unconfirmed_deliberate_closes.is_empty());
     }
     let withdrawn = deliberate_close_evidence(host)
         .and_then(|store| store.map_or(Ok(()), |store| store.forget_retired(id)));
@@ -2610,7 +2616,11 @@ pub(in crate::host) fn forget_deliberate_close_for_reopened(
         for target in &ids {
             state.unconfirmed_deliberate_closes.remove(target);
         }
-        !state.unconfirmed_deliberate_closes.is_empty()
+        let non_empty = !state.unconfirmed_deliberate_closes.is_empty();
+        state
+            .chat_presentation
+            .set_has_unconfirmed_deliberate_closes(non_empty);
+        non_empty
     };
     let store = match deliberate_close_evidence(host) {
         Ok(store) => store,
@@ -2635,6 +2645,9 @@ pub(in crate::host) fn forget_deliberate_close_for_reopened(
         for target in &ids {
             state.unconfirmed_deliberate_closes.remove(target);
         }
+        state
+            .chat_presentation
+            .set_has_unconfirmed_deliberate_closes(!state.unconfirmed_deliberate_closes.is_empty());
     }
     if let Some(store) = store {
         for target in ids {

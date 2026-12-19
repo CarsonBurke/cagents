@@ -45,7 +45,7 @@ pub(super) use retention::Retirement;
 mod setup_restore;
 mod subscriptions;
 mod transcript;
-mod watchers;
+pub(in crate::host) mod watchers;
 pub(super) use presentation::snapshot as client_snapshot;
 #[cfg(test)]
 use std::fs;
@@ -448,6 +448,7 @@ pub(crate) struct HostLock {
     held_followups: SharedHeldFollowups,
     watchers_state: watchers::SharedWatchers,
     presentation: presentation::SharedPresentation,
+    chat_presentation: super::chat::presentation::SharedChatPresentation,
     history_retirement: SharedHistoryRetirement,
     lifecycle: SharedLifecycle,
     device_id: SharedDeviceId,
@@ -482,6 +483,7 @@ impl HostLock {
         let held_followups = state.held_followups.clone();
         let watchers_state = state.watchers_state.clone();
         let presentation = state.presentation.clone();
+        let chat_presentation = state.chat_presentation.clone();
         let history_retirement = state.history_retirement.clone();
         let lifecycle = state.lifecycle.clone();
         let device_id = state.device_id.clone();
@@ -514,6 +516,7 @@ impl HostLock {
             held_followups,
             watchers_state,
             presentation,
+            chat_presentation,
             history_retirement,
             lifecycle,
             device_id,
@@ -680,6 +683,12 @@ impl HostLock {
 
     pub(in crate::host) fn presentation(&self) -> &presentation::SharedPresentation {
         &self.presentation
+    }
+
+    pub(in crate::host) fn chat_presentation(
+        &self,
+    ) -> &super::chat::presentation::SharedChatPresentation {
+        &self.chat_presentation
     }
 
     pub(in crate::host) fn history_retirement(&self) -> &SharedHistoryRetirement {
@@ -1198,7 +1207,8 @@ pub(crate) struct HostState {
     pub(super) native_chat_capacity: usize,
     /// Accounts chosen for launches whose conversations have yet to start.
     pub(super) account_reservations: super::agent_execution::account_selection::SharedReservations,
-    pub(super) chats: BTreeMap<TerminalId, super::chat::Record>,
+    pub(super) chat_presentation: super::chat::presentation::SharedChatPresentation,
+    pub(super) chats: super::chat::presentation::ChatRecords,
     /// Shared watcher for Claude settings files across attached Claude chats.
     pub(super) claude_settings: Arc<super::chat::settings_watch::Watcher>,
     /// The attached windows holding follow-ups the person wrote for each
@@ -1318,7 +1328,7 @@ impl HostState {
         if !self.shutting_down()
             && let Some(record) = self.chats.get(&id)
             && record.session.launch.provider == crate::agent::Provider::Claude
-            && !record.subscribers.is_empty()
+            && record.has_subscribers()
             && !record.handle.is_read_only_history()
             && record.handle.provider_running()
         {
@@ -1407,6 +1417,11 @@ impl HostState {
         let watchers_state = watchers::SharedWatchers::new(Arc::clone(&proof));
         let presentation =
             presentation::SharedPresentation::new(Arc::clone(&proof), watchers_state.clone());
+        let chat_presentation = super::chat::presentation::SharedChatPresentation::new(
+            Arc::clone(&proof),
+            watchers_state.clone(),
+        );
+        let chats = super::chat::presentation::ChatRecords::new(chat_presentation.clone());
         Self {
             recover_holders: false,
             recovery_socket: None,
@@ -1483,7 +1498,8 @@ impl HostState {
             shutdown_capabilities: VecDeque::new(),
             native_chat_capacity: crate::native_chat_capacity::DEFAULT_LIMIT as usize,
             account_reservations: Default::default(),
-            chats: BTreeMap::new(),
+            chat_presentation,
+            chats,
             claude_settings: super::chat::settings_watch::Watcher::new(),
             held_followups: SharedHeldFollowups::default(),
             chat_handoffs: BTreeMap::new(),
@@ -1724,7 +1740,7 @@ impl HostState {
     ) -> Result<(), ProtocolError> {
         if let MobileWatch::Conversation(chat) = topic
             && self.chats.get(&chat).is_none_or(|record| {
-                !record.subscribers.contains_key(&client)
+                !record.has_subscriber(client)
                     || (record.handle.is_completed()
                         && !record.handle.owns_work()
                         && !record.returning_terminal)
@@ -1778,6 +1794,8 @@ impl HostState {
         self.execution.remove_console_run_read(id);
         self.stopped_automation_chats.remove(&id);
         self.unconfirmed_deliberate_closes.remove(&id);
+        self.chat_presentation
+            .set_has_unconfirmed_deliberate_closes(!self.unconfirmed_deliberate_closes.is_empty());
         self.direct_chat_resumes.remove(&id);
         self.exited_queue_archive
             .get()
@@ -2126,7 +2144,7 @@ impl HostState {
         }
         for (&chat_id, record) in &mut self.chats {
             recheck_history |= record.detach(client_id);
-            if record.subscribers.is_empty()
+            if !record.has_subscribers()
                 && record.session.launch.provider == crate::agent::Provider::Claude
             {
                 self.claude_settings.unwatch(chat_id);
@@ -2192,10 +2210,6 @@ impl HostState {
     ) -> Result<(), ProtocolError> {
         self.presentation
             .acknowledge_output(client_id, terminal_id, epoch)
-    }
-
-    pub(super) fn attached_terminal_conversation(&self, client: ClientId, id: TerminalId) -> bool {
-        self.presentation.attached_terminal_exists(client, id)
     }
 
     pub(crate) fn list(&self, client_id: ClientId) -> Vec<TerminalDescriptor> {

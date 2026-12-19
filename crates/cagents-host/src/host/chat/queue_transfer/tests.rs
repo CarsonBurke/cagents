@@ -375,21 +375,29 @@ fn a_lost_close_reply_does_not_make_the_exact_receipt_unreadable() {
     );
     // A late completion wake can still name the old execution even when
     // the daemon has installed a different worker at the same pane ID.
-    host.lock().unwrap().chats.insert(
-        source.id,
+    host.lock().unwrap().chats.insert(source.id, {
+        let __exec_instance = Uuid::new_v4();
+        let __session = source.clone();
+        let __handle = crate::chat::runtime::Handle::fixture_failed_remote();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         super::super::Record {
-            execution_instance: Uuid::new_v4(),
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: source.clone(),
-            handle: crate::chat::runtime::Handle::fixture_failed_remote(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let prior = super::super::completed_queue_page(&host, 7, &source, Some(execution))
         .unwrap()
         .unwrap();

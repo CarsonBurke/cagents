@@ -207,21 +207,29 @@ done
     {
         let mut state = host.lock().unwrap();
         state.register_client(1);
-        state.chats.insert(
-            source.id,
+        state.chats.insert(source.id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = source.clone();
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, false)]),
+                BTreeMap::new(),
+            );
             Record {
-                execution_instance: uuid::Uuid::nil(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: source.clone(),
-                handle: handle.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: BTreeMap::from([(1, false)]),
-                observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
     let mut replacement = source.clone();
     replacement.id = TerminalId::new();

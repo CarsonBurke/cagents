@@ -1218,21 +1218,29 @@ fn publication_retries_transient_changes_and_blocks_a_lost_reservation() {
 
     let (owner, _replacement) = chat::runtime::Handle::fixture_remote_attachment_pair();
     assert!(owner.owns_work(), "the fixture owner must hold live work");
-    state.chats.insert(
-        source.id,
+    state.chats.insert(source.id, {
+        let __exec_instance = uuid::Uuid::new_v4();
+        let __session = source.clone();
+        let __handle = owner;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         Record {
-            execution_instance: uuid::Uuid::new_v4(),
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: source.clone(),
-            handle: owner,
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     assert!(retryable(refusal(&state, &proof), "a new live owner"));
     drop(state.chats.remove(&source.id));
 

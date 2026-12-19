@@ -863,6 +863,7 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
         .expect("real retained Claude helper");
     assert!(
         host.lock().unwrap().chats[&id]
+            .stream()
             .subscribers
             .iter()
             .all(|(client, visible)| *client == EXECUTION_CLIENT && !visible),

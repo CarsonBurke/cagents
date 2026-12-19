@@ -519,10 +519,10 @@ fn real_helper_resolution_adopts_an_unregistered_retained_owner_without_launchin
         let state = fixture.host.lock().unwrap();
         let record = &state.chats[&fixture.original.id];
         assert!(
-            record.subscribers.is_empty(),
+            !record.has_subscribers(),
             "Resolve authenticates but must not subscribe before Attach"
         );
-        assert!(record.observations.is_empty());
+        assert!(record.stream().observations.is_empty());
     }
     let response = fixture.attach(11, &resolved).unwrap();
     let ServerResponse::ChatAttached { session, snapshot } = response else {
@@ -631,8 +631,25 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
         {
             let mut state = fixture.host.lock().unwrap();
             let cleanup = state.chats.get_mut(&resolved.id).unwrap();
-            cleanup.subscribers = previous.subscribers;
-            cleanup.observations = previous.observations;
+            {
+                let prev = previous.stream();
+                let mut next = cleanup.stream();
+                next.subscribers = prev.subscribers.clone();
+                next.observations = prev
+                    .observations
+                    .iter()
+                    .map(|(&k, v)| {
+                        (
+                            k,
+                            Observation {
+                                epoch: v.epoch,
+                                after_generation: v.after_generation,
+                                notified: v.notified,
+                            },
+                        )
+                    })
+                    .collect();
+            }
         }
         assert!(fixture.handle().is_close_only());
         if preview {
@@ -651,7 +668,10 @@ fn real_failed_cleanup_attachment_recovers_the_same_provider_without_closing_it(
         assert!(matches!(attached, ServerResponse::ChatAttached { .. }));
         assert!(!fixture.handle().is_close_only());
         assert_eq!(
-            fixture.host.lock().unwrap().chats[&resolved.id].observations[&12].epoch,
+            fixture.host.lock().unwrap().chats[&resolved.id]
+                .stream()
+                .observations[&12]
+                .epoch,
             7
         );
     }
@@ -910,6 +930,7 @@ fn real_helper_resolution_grant_is_single_use_and_connection_scoped() {
     assert!(fixture.spent(11));
     assert!(
         fixture.host.lock().unwrap().chats[&resolved.id]
+            .stream()
             .subscribers
             .contains_key(&11),
         "failed grant must preserve a preexisting ordinary/successful subscription"
@@ -1012,6 +1033,7 @@ fn real_helper_epoch_rotation_between_resolve_and_attach_rejects_old_proxy() {
     assert!(fixture.attach(11, &resolved).is_err());
     assert!(
         !fixture.host.lock().unwrap().chats[&resolved.id]
+            .stream()
             .subscribers
             .contains_key(&11),
         "failed hydration must roll back its provisional subscription"
@@ -1222,6 +1244,7 @@ fn real_helper_epoch_rotation_after_snapshot_rejects_cached_hydration() {
     assert!(fixture.spent(11));
     assert!(
         !fixture.host.lock().unwrap().chats[&resolved.id]
+            .stream()
             .subscribers
             .contains_key(&11)
     );
@@ -1361,6 +1384,7 @@ fn real_helper_snapshot_publication_rechecks_exact_host_binding() {
             } else {
                 record.execution_instance = uuid::Uuid::new_v4();
             }
+            record.sync_stream_actor_for_test();
         });
         assert!(
             fixture.attach(11, &resolved).is_err(),
@@ -1445,7 +1469,7 @@ fn real_retirement_commit_failure_cannot_reinstall_a_completed_cleanup_owner() {
         assert!(record.handle.is_close_only());
         assert_eq!(record.session, cleanup_source);
         assert_eq!(record.execution_instance, fixture.identity.instance);
-        assert!(record.subscribers.is_empty());
+        assert!(!record.has_subscribers());
         assert!(state.chat_spawning.is_empty());
     }
     assert_eq!(

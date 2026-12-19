@@ -324,7 +324,11 @@ impl SharedPresentation {
         self.lock().subscriptions.clients(terminal_id)
     }
 
-    pub(super) fn attached_terminal_exists(&self, client: ClientId, id: TerminalId) -> bool {
+    pub(in crate::host) fn attached_terminal_exists(
+        &self,
+        client: ClientId,
+        id: TerminalId,
+    ) -> bool {
         self.lock().attached_worker(client, id).is_ok()
     }
 }

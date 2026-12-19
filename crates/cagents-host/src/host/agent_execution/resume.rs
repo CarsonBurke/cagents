@@ -2119,6 +2119,7 @@ fn window_holds(host: &SharedHost, id: TerminalId) -> bool {
         || state.chats.get(&id).is_some_and(|record| {
             !record.handle.is_read_only_history()
                 && record
+                    .stream()
                     .subscribers
                     .keys()
                     .any(|client| *client != EXECUTION_CLIENT)

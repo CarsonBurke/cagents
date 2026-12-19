@@ -3171,7 +3171,7 @@ fn unnamed_actor_adopts_without_forging_pane_writer_authority_before_first_provi
     {
         let state = successor.lock().unwrap();
         assert_eq!(state.chats[&id].session, replacement);
-        assert!(state.chats[&id].subscribers.is_empty());
+        assert!(!state.chats[&id].has_subscribers());
     }
     let inspection =
         Handle::inspect_remote(&identity.record, listed.proof.clone().unwrap()).unwrap();
@@ -6180,6 +6180,7 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
             .chats
             .get_mut(&id)
             .unwrap()
+            .stream()
             .subscribers
             .clear();
         handle
@@ -6190,6 +6191,7 @@ fn a_full_daemon_stops_a_finished_hidden_chat_to_make_room() {
             .chats
             .get_mut(&id)
             .unwrap()
+            .stream()
             .subscribers
             .insert(9, visible);
     };

@@ -63,21 +63,29 @@ mod tests {
             },
         };
         let (handle, _) = crate::chat::runtime::Handle::fixture_remote_attachment_pair();
-        state.chats.insert(
-            started.id,
+        state.chats.insert(started.id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = started.clone();
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             crate::host::chat::Record {
-                execution_instance: uuid::Uuid::nil(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: started.clone(),
-                handle: handle.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         let close = |session: &crate::chat::Session| ModelEdit::ChangeView {
             scope: Scope::Worktree {
                 repository: "/fixture".into(),

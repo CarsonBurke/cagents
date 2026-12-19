@@ -734,6 +734,23 @@ fn restore_authenticated(
         ..Observation::default()
     };
     let previous_sources = retained_upgrade_sources(sources, &session);
+    let subscribers = if client == 0 {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(client, false)])
+    };
+    let observations = if client == 0 {
+        BTreeMap::new()
+    } else {
+        BTreeMap::from([(client, observation)])
+    };
+    let stream = super::presentation::ChatStream::shared(
+        handle.clone(),
+        execution_instance,
+        &session,
+        subscribers,
+        observations,
+    );
     let record = Record {
         execution_instance,
         console_recipe: execution_console,
@@ -741,16 +758,7 @@ fn restore_authenticated(
         session,
         handle,
         source_process: None,
-        subscribers: if client == 0 {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(client, false)])
-        },
-        observations: if client == 0 {
-            BTreeMap::new()
-        } else {
-            BTreeMap::from([(client, observation)])
-        },
+        stream,
         completion_observed: false,
         returning_terminal: false,
     };
@@ -803,6 +811,7 @@ fn restore_authenticated(
         state
             .workspace_deferred_native
             .insert(id, execution_instance);
+        state.chat_presentation.set_has_deferred_native(true);
     }
     state.inventory_changed();
     drop(state);
@@ -999,6 +1008,9 @@ fn clear_deferred_owner(state: &mut HostState, id: TerminalId, instance: uuid::U
     if state.workspace_deferred_native.get(&id) == Some(&instance) {
         state.workspace_deferred_native.remove(&id);
         state.workspace_deferred_interaction.remove(&id);
+        state
+            .chat_presentation
+            .set_has_deferred_native(!state.workspace_deferred_native.is_empty());
     }
 }
 

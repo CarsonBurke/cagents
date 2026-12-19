@@ -64,6 +64,7 @@ pub(super) use owned_listener::{
 pub(super) mod inventory;
 mod paired_close;
 pub(in crate::host) mod pane_start;
+pub(in crate::host) mod presentation;
 pub(super) mod queue_transfer;
 pub(super) mod retained_actor;
 #[cfg(test)]
@@ -97,7 +98,7 @@ mod transcript_retention_tests;
 #[cfg(test)]
 mod unserved_resume_tests;
 pub(super) mod upgrade_resolution;
-use super::delivery::{Outbound, publish};
+use super::delivery::Outbound;
 use crate::{
     agent::Provider,
     agent_execution::{HostedSession, Origin},
@@ -132,8 +133,7 @@ pub(super) struct Record {
     pub handle: Handle,
     // Retain the exact CLI/account that authorized a shared Codex attachment.
     pub(super) source_process: Option<crate::model::agent_recovery::AgentProcess>,
-    pub subscribers: BTreeMap<ClientId, bool>,
-    pub(super) observations: BTreeMap<ClientId, Observation>,
+    pub(super) stream: Arc<std::sync::Mutex<presentation::ChatStream>>,
     pub completion_observed: bool,
     // A failed terminal spawn must keep the closed actor's execution context
     // retryable and must not disappear through recovery or daemon upgrade.
@@ -230,20 +230,11 @@ impl Record {
     }
 
     pub(super) fn unsubscribed_history(&self) -> bool {
-        self.handle.is_read_only_history() && self.subscribers.is_empty()
+        self.stream().unsubscribed_history()
     }
 
     fn subscribe(&mut self, client: ClientId) -> (Session, Handle, uuid::Uuid) {
-        if let std::collections::btree_map::Entry::Vacant(entry) = self.subscribers.entry(client) {
-            entry.insert(false);
-            self.observations.insert(
-                client,
-                Observation {
-                    after_generation: self.handle.observe_next_update(),
-                    ..Observation::default()
-                },
-            );
-        }
+        self.stream().subscribe(client);
         (
             self.session.clone(),
             self.handle.clone(),
@@ -253,12 +244,7 @@ impl Record {
 
     /// Only the last visible subscriber leaving changes the actor's visibility.
     pub(super) fn detach(&mut self, client: ClientId) -> bool {
-        self.observations.remove(&client);
-        let removed = self.subscribers.remove(&client);
-        if removed == Some(true) && !self.subscribers.values().any(|visible| *visible) {
-            self.handle.set_visible(false);
-        }
-        removed.is_some() && self.unsubscribed_history()
+        self.stream().detach(client)
     }
 
     /// The conversation as its actor now holds it: the source it started
@@ -585,7 +571,7 @@ fn candidates(
     Ok(ServerResponse::ChatCandidates { candidates })
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Observation {
     epoch: u64,
     after_generation: u64,
@@ -681,7 +667,7 @@ fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Reco
             "This exact retained actor is reserved for cleanup",
         ));
     }
-    if !record.subscribers.contains_key(&client) {
+    if !record.has_subscriber(client) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::PermissionDenied,
             "Client is not attached to this chat",
@@ -703,7 +689,7 @@ fn attached_mut(
             "This exact retained actor is reserved for cleanup",
         ));
     }
-    if !record.subscribers.contains_key(&client) {
+    if !record.has_subscriber(client) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::PermissionDenied,
             "Client is not attached to this chat",
@@ -807,180 +793,96 @@ fn changed_for_instance(
     } else {
         Default::default()
     };
-    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    // Validate the producer under the same lock that publishes its update.
-    // A retired callback must never target a replacement sharing this pane ID.
-    if instance.is_some_and(|instance| {
-        state
-            .chats
-            .get(&id)
-            .is_none_or(|record| record.execution_instance != instance)
-    }) {
-        return;
-    }
-    if matches!(update, Update::RecordChanged) {
-        if let Some(work) = state.services.work() {
-            work.input_changed(id);
+    if !matches!(update, Update::Observed { .. }) {
+        let Some(stream_arc) = host.chat_presentation().stream(id) else {
+            return;
+        };
+        let stream = stream_arc.lock().unwrap_or_else(|p| p.into_inner());
+        // Validate the producer under the same leaf stream lock that publishes
+        // its update. A retired callback must never target a replacement
+        // sharing this pane ID.
+        if instance.is_some_and(|instance| stream.execution_instance != instance) {
+            return;
         }
-        return;
-    }
-    if matches!(update, Update::TurnStarted { .. }) {
-        if state.chats.contains_key(&id)
-            && let Some(notifications) = state.services.notifications()
-        {
-            notifications.session_started_turn(id, predecessors);
+        if matches!(update, Update::RecordChanged) {
+            if let Some(work) = host.services().work() {
+                work.input_changed(id);
+            }
+            return;
         }
-        return;
-    }
-    if matches!(update, Update::Activity { .. }) {
-        state.tally_updates.notify_one();
-        if let Some(work) = state.services.work() {
-            work.activity_changed(id);
+        if matches!(update, Update::TurnStarted { .. }) {
+            if let Some(notifications) = host.services().notifications() {
+                notifications.session_started_turn(id, predecessors);
+            }
+            return;
         }
-    }
-    // A conversation that starts or settles may take the messages left for
-    // it, and may have hit a usage limit or left one behind. A failure, such
-    // as a usage limit, can arrive in a later frame than the settling.
-    if matches!(
-        &update,
-        Update::PromptAvailable | Update::Activity { .. } | Update::FailureChanged
-    ) && let Some(courier) = state.services.mailbox()
-    {
-        courier.wake();
-    }
-    // A conversation that starts, settles or can take a prompt again, as an
-    // agent back from exiting can, may run what came due, and a new actor is
-    // shown its schedule.
-    if matches!(&update, Update::PromptAvailable | Update::Activity { .. })
-        && let Some(schedules) = state.services.schedules()
-    {
-        schedules.wake();
-    }
-    // A live provider that starts working again or becomes idle has settled
-    // its request. Unknown may mean a lost attachment, so require a
-    // completed actor without retained work before clearing on exit.
-    if let Some(record) = state.chats.get(&id)
-        && let Some(notifications) = state.services.notifications()
-        && record.handle.actor_identity().is_none()
-        && (matches!(
+        if matches!(update, Update::Activity { .. }) {
+            host.tally_updates().notify_one();
+            if let Some(work) = host.services().work() {
+                work.activity_changed(id);
+            }
+        }
+        if matches!(
             &update,
-            Update::Activity {
-                state: crate::agent::ActivityState::Working | crate::agent::ActivityState::Idle,
-                ..
-            }
-        ) || (matches!(&update, Update::Observed { .. })
-            && record.handle.is_completed()
-            && !record.handle.owns_work()))
-    {
-        notifications.clear_session_waiting(id);
-    }
-    if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
-        if let Some(record) = state.chats.get(&id)
-            && let Some(notifications) = state.services.notifications()
+            Update::PromptAvailable | Update::Activity { .. } | Update::FailureChanged
+        ) && let Some(courier) = host.services().mailbox()
         {
-            let mut event = crate::notifications::Event::session(
-                id,
-                record.session.launch.provider,
-                record.session.launch.recipe.working_directory.clone(),
-                evidence.clone(),
-            );
-            if let Update::AttentionContext { content, .. } = &update {
-                event.content = content.clone();
-            }
-            notifications.record(event);
+            courier.wake();
         }
-        // A new request can replace the one a session waits on without a
-        // change of activity; a phone's list says what each one asks.
-        if evidence.kind == crate::notifications::Kind::Waiting {
-            state.mobile_sessions_changed();
+        if matches!(&update, Update::PromptAvailable | Update::Activity { .. })
+            && let Some(schedules) = host.services().schedules()
+        {
+            schedules.wake();
         }
-        return;
-    }
-    if matches!(
-        update,
-        Update::Activity { .. } | Update::ConversationNameChanged | Update::FailureChanged
-    ) {
-        state.mobile_sessions_changed();
-    }
-    if matches!(update, Update::ConversationNameChanged) {
-        if let Some(work) = state.services.work() {
-            work.conversation_identity_changed(id);
-        }
-        if let Some(titles) = state.services.channel_titles() {
-            titles.offer(super::workspace::titles::Target::Chat(id));
-        }
-        return;
-    }
-    if matches!(update, Update::Presentation)
-        && state
-            .chats
-            .get(&id)
-            .is_some_and(Record::unsubscribed_history)
-    {
-        state.recheck_history_readers();
-    }
-    let proof = state.proof_handle();
-    let HostState {
-        chats,
-        clients,
-        claude_settings,
-        ..
-    } = &mut *state;
-    let Some(record) = chats.get_mut(&id) else {
-        return;
-    };
-    // This is a request to reevaluate lifecycle state, not a cleanup receipt.
-    // Check the exact current producer under HostState; a failed/retained owner
-    // must not masquerade as released work. Remote proxies publish Resident
-    // metadata before this callback, so this reads no helper or transcript.
-    let completed = matches!(update, Update::Observed { .. }) && record.handle.is_completed();
-    if completed && !record.handle.provider_running() {
-        claude_settings.unwatch(id);
-    }
-    let released = completed && !record.handle.owns_work();
-    let mobile_ended = released && !record.returning_terminal;
-    let queue_ended =
-        (completed && !record.returning_terminal && !record.handle.is_read_only_history())
-            .then(|| record.current_session());
-    if let Update::Observed { generation } = &update {
-        // This update uses each hidden subscriber's own observation epoch.
-        for (&client, &visible) in &record.subscribers {
-            let delivery = clients.get(&client);
-            if let (Some(source), Some(delivery)) = (&queue_ended, delivery) {
-                let _ = delivery.push(Outbound::broadcast(
-                    &proof,
-                    ServerMessage::ChatQueueEnded {
-                        source: source.clone(),
-                        execution: record.execution_instance,
-                        current: true,
-                    },
-                ));
-            }
-            if !visible {
-                let observation = record.observations.entry(client).or_default();
-                if observation.accepts(*generation)
-                    && let Some(delivery) = delivery
-                    && delivery
-                        .push(Outbound::broadcast(
-                            &proof,
-                            ServerMessage::ChatObserved {
-                                chat_id: id,
-                                epoch: observation.epoch,
-                            },
-                        ))
-                        .is_ok()
-                {
-                    observation.notified = true;
+        if let Some(notifications) = host.services().notifications()
+            && stream.handle.actor_identity().is_none()
+            && matches!(
+                &update,
+                Update::Activity {
+                    state: crate::agent::ActivityState::Working | crate::agent::ActivityState::Idle,
+                    ..
                 }
-            }
+            )
+        {
+            notifications.clear_session_waiting(id);
         }
-    } else if !record.subscribers.is_empty() {
+        if let Update::Attention(evidence) | Update::AttentionContext { evidence, .. } = &update {
+            if let Some(notifications) = host.services().notifications() {
+                let mut event = crate::notifications::Event::session(
+                    id,
+                    stream.provider,
+                    stream.working_directory.clone(),
+                    evidence.clone(),
+                );
+                if let Update::AttentionContext { content, .. } = &update {
+                    event.content = content.clone();
+                }
+                notifications.record(event);
+            }
+            if evidence.kind == crate::notifications::Kind::Waiting {
+                host.watchers().mobile_sessions_changed();
+            }
+            return;
+        }
+        if matches!(
+            update,
+            Update::Activity { .. } | Update::ConversationNameChanged | Update::FailureChanged
+        ) {
+            host.watchers().mobile_sessions_changed();
+        }
+        if matches!(update, Update::ConversationNameChanged) {
+            if let Some(work) = host.services().work() {
+                work.conversation_identity_changed(id);
+            }
+            if let Some(titles) = host.services().channel_titles() {
+                titles.offer(super::workspace::titles::Target::Chat(id));
+            }
+            return;
+        }
+        if matches!(update, Update::Presentation) && stream.unsubscribed_history() {
+            host.recheck_history_readers();
+        }
         let presentation = matches!(update, Update::Presentation);
-        let deliveries = record
-            .subscribers
-            .iter()
-            .filter(|&(_, &visible)| visible || !presentation)
-            .filter_map(|(client, _)| clients.get(client).map(Arc::as_ref));
         let message = match &update {
             &Update::Activity { state, generation } => Some(ServerMessage::ChatActivity {
                 chat_id: id,
@@ -988,8 +890,6 @@ fn changed_for_instance(
                 generation,
             }),
             Update::Presentation => Some(ServerMessage::ChatChanged { chat_id: id }),
-            // Every surface keeps these values, whether or not it shows this
-            // conversation, since it learns of them only as they change.
             Update::AccountUsage {
                 report,
                 observed_at,
@@ -1007,8 +907,6 @@ fn changed_for_instance(
                 revision: *revision,
                 model: model.clone(),
             }),
-            // A window learns of it for every chat it holds, shown or not,
-            // so a row can say the chat will run again by itself.
             Update::Schedule {
                 generation,
                 schedule,
@@ -1017,8 +915,6 @@ fn changed_for_instance(
                 generation: *generation,
                 schedule: schedule.clone(),
             }),
-            // Only the window that asked knows the question's identifier;
-            // the rest set the answer aside.
             Update::SideAnswer(answer) => Some(ServerMessage::ChatSideAnswer {
                 chat_id: id,
                 answer: answer.clone(),
@@ -1026,22 +922,147 @@ fn changed_for_instance(
             _ => None,
         };
         if let Some(message) = message {
-            publish(&proof, deliveries, || message);
+            host.chat_presentation()
+                .broadcast_stream(&stream, presentation, message);
         }
+        drop(stream);
+        if let Update::Activity { generation, .. } = update
+            && host.chat_presentation().has_unconfirmed_deliberate_closes()
+        {
+            let withdraw = {
+                let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+                let withdraw = if let Some(&(recorded_instance, recorded_gen)) =
+                    state.unconfirmed_deliberate_closes.get(&id)
+                    && state
+                        .chats
+                        .get(&id)
+                        .is_some_and(|record| record.execution_instance == recorded_instance)
+                {
+                    let listed = state
+                        .chats
+                        .get(&id)
+                        .is_some_and(|record| lists_chat_record(&state, record));
+                    if !listed {
+                        state.unconfirmed_deliberate_closes.remove(&id);
+                        false
+                    } else if generation > recorded_gen {
+                        state.unconfirmed_deliberate_closes.remove(&id);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                state
+                    .chat_presentation
+                    .set_has_unconfirmed_deliberate_closes(
+                        !state.unconfirmed_deliberate_closes.is_empty(),
+                    );
+                withdraw
+            };
+            if withdraw {
+                super::state::forget_deliberate_close(&host, id);
+            }
+        }
+        return;
     }
-    // An old producer callback can consume the shared rearm after an ACK but
-    // arrive here with a pre-ACK generation. Keep waiting subscribers armed;
-    // only successful delivery in their own epoch coalesces future output.
-    if matches!(update, Update::Observed { .. })
-        && record.subscribers.iter().any(|(client, visible)| {
+    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+    // Validate the producer under the same lock that publishes its update.
+    // A retired callback must never target a replacement sharing this pane ID.
+    if instance.is_some_and(|instance| {
+        state
+            .chats
+            .get(&id)
+            .is_none_or(|record| record.execution_instance != instance)
+    }) {
+        return;
+    }
+    // A live provider that starts working again or becomes idle has settled
+    // its request. Unknown may mean a lost attachment, so require a
+    // completed actor without retained work before clearing on exit.
+    if let Some(record) = state.chats.get(&id)
+        && let Some(notifications) = state.services.notifications()
+        && record.handle.actor_identity().is_none()
+        && record.handle.is_completed()
+        && !record.handle.owns_work()
+    {
+        notifications.clear_session_waiting(id);
+    }
+    let proof = state.proof_handle();
+    let HostState {
+        chats,
+        clients,
+        claude_settings,
+        ..
+    } = &mut *state;
+    let Some(record) = chats.get_mut(&id) else {
+        return;
+    };
+    // This is a request to reevaluate lifecycle state, not a cleanup receipt.
+    // Check the exact current producer under HostState; a failed/retained owner
+    // must not masquerade as released work. Remote proxies publish Resident
+    // metadata before this callback, so this reads no helper or transcript.
+    let completed = record.handle.is_completed();
+    if completed && !record.handle.provider_running() {
+        claude_settings.unwatch(id);
+    }
+    let released = completed && !record.handle.owns_work();
+    let mobile_ended = released && !record.returning_terminal;
+    let queue_ended =
+        (completed && !record.returning_terminal && !record.handle.is_read_only_history())
+            .then(|| record.current_session());
+    if let Update::Observed { generation } = &update {
+        let mut stream = record.stream();
+        // This update uses each hidden subscriber's own observation epoch.
+        let subscribers: Vec<(ClientId, bool)> = stream
+            .subscribers
+            .iter()
+            .map(|(&client, &visible)| (client, visible))
+            .collect();
+        for (client, visible) in subscribers {
+            let delivery = clients.get(&client);
+            if let (Some(source), Some(delivery)) = (&queue_ended, delivery) {
+                let _ = delivery.push(Outbound::broadcast(
+                    &proof,
+                    ServerMessage::ChatQueueEnded {
+                        source: source.clone(),
+                        execution: record.execution_instance,
+                        current: true,
+                    },
+                ));
+            }
+            if !visible {
+                let observation = stream.observations.entry(client).or_default();
+                if observation.accepts(*generation)
+                    && let Some(delivery) = delivery
+                    && delivery
+                        .push(Outbound::broadcast(
+                            &proof,
+                            ServerMessage::ChatObserved {
+                                chat_id: id,
+                                epoch: observation.epoch,
+                            },
+                        ))
+                        .is_ok()
+                {
+                    observation.notified = true;
+                }
+            }
+        }
+        // An old producer callback can consume the shared rearm after an ACK
+        // but arrive here with a pre-ACK generation. Keep waiting subscribers
+        // armed; only successful delivery in their own epoch coalesces future
+        // output.
+        if stream.subscribers.iter().any(|(client, visible)| {
             !visible
-                && record
+                && stream
                     .observations
                     .get(client)
                     .is_none_or(|observation| !observation.notified)
-        })
-    {
-        record.handle.observe_next_update();
+        }) {
+            record.handle.observe_next_update();
+        }
     }
     // The completion flag is published after the final Activity event.
     // An overview read triggered only by Activity can still see the old row.
@@ -1064,10 +1085,7 @@ fn changed_for_instance(
         if !listed {
             state.unconfirmed_deliberate_closes.remove(&id);
             false
-        } else if matches!(update, Update::TurnStarted { .. })
-            || matches!(update, Update::Observed { generation } if generation > recorded_gen)
-            || matches!(update, Update::Activity { generation, .. } if generation > recorded_gen)
-        {
+        } else if matches!(update, Update::Observed { generation } if generation > recorded_gen) {
             state.unconfirmed_deliberate_closes.remove(&id);
             true
         } else {
@@ -1076,6 +1094,9 @@ fn changed_for_instance(
     } else {
         false
     };
+    state
+        .chat_presentation
+        .set_has_unconfirmed_deliberate_closes(!state.unconfirmed_deliberate_closes.is_empty());
     drop(state);
     if withdraw_deliberate_close {
         super::state::forget_deliberate_close(&host, id);
@@ -1109,11 +1130,10 @@ fn session_snapshot(session: &Session, handle: &Handle) -> Result<ServerResponse
 /// What a new subscriber is told of how the provider addresses a chat's
 /// subagents, when it knows any.
 pub(super) fn agent_addresses(host: &SharedHost, chat_id: TerminalId) -> Option<ServerMessage> {
-    let handle = host
+    let stream = host.chat_presentation().stream(chat_id)?;
+    let handle = stream
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&chat_id)?
         .handle
         .clone();
     // Read outside HostState: a retained actor answers from its last
@@ -1123,11 +1143,10 @@ pub(super) fn agent_addresses(host: &SharedHost, chat_id: TerminalId) -> Option<
 }
 
 pub(super) fn active_model(host: &SharedHost, chat_id: TerminalId) -> Option<ServerMessage> {
-    let handle = host
+    let stream = host.chat_presentation().stream(chat_id)?;
+    let handle = stream
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .chats
-        .get(&chat_id)?
         .handle
         .clone();
     let (revision, model) = handle.active_model();
@@ -1182,7 +1201,7 @@ fn announce_exited_queues_after_attach(
         record.execution_instance == resident
             && !record.returning_terminal
             && !record.handle.is_read_only_history()
-            && record.subscribers.contains_key(&client)
+            && record.has_subscriber(client)
     }) else {
         return;
     };
@@ -2269,7 +2288,7 @@ pub(super) fn reopen_codex_terminal(
                 "The exact resumed Codex provider is unavailable",
             ));
         }
-        record.subscribers.entry(client).or_insert(false);
+        record.stream().subscribers.entry(client).or_insert(false);
         let record = &state.chats[&started.id];
         let session = record.current_session();
         if !can_reopen_codex_terminal(&session) {
@@ -3064,6 +3083,9 @@ fn defer_interactive_claim(
     chat: TerminalId,
     command: &crate::chat::Command,
 ) -> bool {
+    if !host.chat_presentation().has_deferred_native() {
+        return false;
+    }
     let (instance, handle, provider) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if !input_has_deferred_authority(&state, client, chat) {
@@ -3091,22 +3113,15 @@ fn defer_interactive_claim(
     true
 }
 
+#[cfg(target_os = "linux")]
 fn input_has_deferred_authority(state: &HostState, client: ClientId, chat: TerminalId) -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        client != super::agent_execution::EXECUTION_CLIENT
-            && !state.client_standing.is_agent(client)
-            && state.chats.get(&chat).is_some_and(|record| {
-                state.workspace_deferred_native.get(&chat) == Some(&record.execution_instance)
-                    && record.subscribers.contains_key(&client)
-                    && record.session.proof.as_ref() == Some(state.proof())
-            })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (state, client, chat);
-        false
-    }
+    client != super::agent_execution::EXECUTION_CLIENT
+        && !state.client_standing.is_agent(client)
+        && state.chats.get(&chat).is_some_and(|record| {
+            state.workspace_deferred_native.get(&chat) == Some(&record.execution_instance)
+                && record.has_subscriber(client)
+                && record.session.proof.as_ref() == Some(state.proof())
+        })
 }
 
 pub(super) fn read_presentation(
@@ -3116,30 +3131,34 @@ pub(super) fn read_presentation(
     after_generation: Option<u64>,
     shared: Option<Shared<'_>>,
 ) -> Result<crate::terminal_ipc::PreparedResponse, ProtocolError> {
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(receipt) = state.chat_handoffs.get(&chat_id) {
-        receipt.require_attached(client)?;
-        if !receipt.subscribers.get(&client).copied().unwrap_or(false) {
-            return Err(error(
-                "Hidden chat has no presentation stream; make it visible before reading",
-            ));
+    let handle = match host.chat_presentation().read_handle(client, chat_id) {
+        Some(result) => result?,
+        None => {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(receipt) = state.chat_handoffs.get(&chat_id) {
+                receipt.require_attached(client)?;
+                if !receipt.subscribers.get(&client).copied().unwrap_or(false) {
+                    return Err(error(
+                        "Hidden chat has no presentation stream; make it visible before reading",
+                    ));
+                }
+                return Ok(ServerResponse::ChatSnapshot {
+                    chat_id,
+                    snapshot: after_generation
+                        .is_none_or(|generation| generation < receipt.generation)
+                        .then(|| receipt.snapshot()),
+                }
+                .into());
+            }
+            let record = attached(&state, client, chat_id)?;
+            if !record.stream().is_visible_to(client) {
+                return Err(error(
+                    "Hidden chat has no presentation stream; make it visible before reading",
+                ));
+            }
+            record.handle.clone()
         }
-        return Ok(ServerResponse::ChatSnapshot {
-            chat_id,
-            snapshot: after_generation
-                .is_none_or(|generation| generation < receipt.generation)
-                .then(|| receipt.snapshot()),
-        }
-        .into());
-    }
-    let record = attached(&state, client, chat_id)?;
-    if !record.subscribers.get(&client).copied().unwrap_or(false) {
-        return Err(error(
-            "Hidden chat has no presentation stream; make it visible before reading",
-        ));
-    }
-    let handle = record.handle.clone();
-    drop(state);
+    };
     // Presentation reads leave daemon custody unchanged. A slow retained
     // reply must let shutdown and upgrade take exclusive admission.
     drop(shared);
@@ -3280,9 +3299,13 @@ impl CloseTarget {
         record.session == self.source
             && record.execution_instance == self.instance
             && record.handle.same_attachment(&self.handle)
-            && self
-                .only_subscriber
-                .is_none_or(|client| record.subscribers.keys().all(|owner| *owner == client))
+            && self.only_subscriber.is_none_or(|client| {
+                record
+                    .stream()
+                    .subscribers
+                    .keys()
+                    .all(|owner| *owner == client)
+            })
     }
 
     fn require_current(&self, host: &SharedHost) -> Result<(), ProtocolError> {

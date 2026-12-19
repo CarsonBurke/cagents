@@ -1337,21 +1337,29 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
             state.install_model(
                 super::super::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
             );
-            state.chats.insert(
-                source.id,
+            state.chats.insert(source.id, {
+                let __exec_instance = uuid::Uuid::new_v4();
+                let __session = source.clone();
+                let __handle = actor.clone();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    std::collections::BTreeMap::from([(1, false)]),
+                    Default::default(),
+                );
                 super::super::chat::Record {
-                    execution_instance: uuid::Uuid::new_v4(),
+                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: source.clone(),
-                    handle: actor.clone(),
+                    session: __session,
+                    handle: __handle,
                     source_process: None,
-                    subscribers: std::collections::BTreeMap::from([(1, false)]),
-                    observations: Default::default(),
                     completion_observed: false,
                     returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
         }
         let (mut stream, server_stream) = UnixStream::pair().unwrap();
         stream
@@ -2152,33 +2160,41 @@ fn completed_close_preserves_a_replacement_worker_and_exact_native_pair() {
     {
         let mut state = host.lock().unwrap();
         let proof = state.proof_handle().as_ref().clone();
-        state.chats.insert(
-            id,
-            super::super::chat::Record {
-                execution_instance: uuid::Uuid::new_v4(),
-                session: crate::chat::Session {
-                    id,
-                    proof: Some(proof),
-                    terminal: Some(Box::new(current.clone())),
-                    launch: crate::chat::Launch {
-                        provider: crate::agent::Provider::Codex,
-                        recipe: current.launch.clone(),
-                        session_id: Some("pair-one".into()),
-                        draft_model: None,
-                    },
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
+        state.chats.insert(id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = crate::chat::Session {
+                id,
+                proof: Some(proof),
+                terminal: Some(Box::new(current.clone())),
+                launch: crate::chat::Launch {
+                    provider: crate::agent::Provider::Codex,
+                    recipe: current.launch.clone(),
+                    session_id: Some("pair-one".into()),
+                    draft_model: None,
                 },
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+            };
+            let __handle = actor.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
+            super::super::chat::Record {
+                execution_instance: __exec_instance,
+                session: __session,
                 console_recipe: None,
                 paired_terminal: Some(replacement.clone()),
-                handle: actor.clone(),
+                handle: __handle,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
     let captured = terminal_close_pair(&host, id, &replacement)
         .unwrap()
@@ -2200,6 +2216,7 @@ fn completed_close_preserves_a_replacement_worker_and_exact_native_pair() {
         let record = state.chats.get_mut(&id).unwrap();
         record.handle = next_actor.clone();
         record.execution_instance = uuid::Uuid::new_v4();
+        record.sync_stream_actor_for_test();
     }
     super::super::chat::close_terminal_actor(&host, id, &captured).unwrap();
     assert!(
@@ -3329,34 +3346,42 @@ fn assert_completed_native_confirmation_case(
         state
             .finish_spawn(1, session.clone(), terminal.clone(), false)
             .unwrap();
-        state.chats.insert(
-            session.id,
+        state.chats.insert(session.id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = chat::Session {
+                id: session.id,
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                proof: Some(proof),
+                terminal: Some(Box::new(session.clone())),
+                launch: chat::Launch {
+                    provider,
+                    recipe,
+                    session_id: Some("exact-thread".into()),
+                    draft_model: None,
+                },
+            };
+            let __handle = actor.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                Default::default(),
+                Default::default(),
+            );
             super::super::chat::Record {
-                execution_instance: uuid::Uuid::new_v4(),
+                execution_instance: __exec_instance,
                 console_recipe: (provider != crate::agent::Provider::Codex)
                     .then(|| session.launch.clone()),
                 paired_terminal: Some(terminal),
-                session: chat::Session {
-                    id: session.id,
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    proof: Some(proof),
-                    terminal: Some(Box::new(session.clone())),
-                    launch: chat::Launch {
-                        provider,
-                        recipe,
-                        session_id: Some("exact-thread".into()),
-                        draft_model: None,
-                    },
-                },
-                handle: actor.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: Default::default(),
-                observations: Default::default(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
     }
     let basis = host
         .lock()
@@ -3495,33 +3520,41 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
         let mut state = host.lock().unwrap();
         state.register_client(1);
         state.register_client(2);
-        state.chats.insert(
-            chat_id,
+        state.chats.insert(chat_id, {
+            let __exec_instance = uuid::Uuid::nil();
+            let __session = chat::Session {
+                native_continuity: Default::default(),
+                owned_codex_listener: None,
+                id: chat_id,
+                launch: chat::Launch {
+                    provider: Provider::Claude,
+                    recipe,
+                    session_id: None,
+                    draft_model: None,
+                },
+                proof: Some(proof),
+                terminal: None,
+            };
+            let __handle = handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::from([(1, false)]),
+                BTreeMap::new(),
+            );
             super::super::chat::Record {
-                execution_instance: uuid::Uuid::nil(),
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: chat::Session {
-                    native_continuity: Default::default(),
-                    owned_codex_listener: None,
-                    id: chat_id,
-                    launch: chat::Launch {
-                        provider: Provider::Claude,
-                        recipe,
-                        session_id: None,
-                        draft_model: None,
-                    },
-                    proof: Some(proof),
-                    terminal: None,
-                },
-                handle: handle.clone(),
+                session: __session,
+                handle: __handle,
                 source_process: None,
-                subscribers: BTreeMap::from([(1, false)]),
-                observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         state.shutdown_preflight(Instant::now()).unwrap().capability
     };
     // These bounds report a missing handshake. They never let the worker

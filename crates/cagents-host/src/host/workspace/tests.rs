@@ -207,21 +207,29 @@ fn install_title_chat(
     )
     .unwrap();
     let mut state = host.lock().unwrap();
-    state.chats.insert(
-        id,
+    state.chats.insert(id, {
+        let __exec_instance = instance;
+        let __session = session.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         crate::host::chat::Record {
-            execution_instance: instance,
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: session.clone(),
-            handle: handle.clone(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     state.chat_added(id);
     (session, handle)
 }

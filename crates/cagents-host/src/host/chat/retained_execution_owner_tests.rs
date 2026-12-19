@@ -357,21 +357,29 @@ fn answer_sync_fixture() -> (tempfile::TempDir, SharedHost, AnswerSync, Run, Han
     let (handle, replacement) = Handle::fixture_remote_attachment_pair();
     let mut state = HostState::new(fixture.source.proof.clone().unwrap());
     state.install_model(fixture.registry);
-    state.chats.insert(
-        fixture.source.id,
+    state.chats.insert(fixture.source.id, {
+        let __exec_instance = fixture.identity.instance;
+        let __session = fixture.source.clone();
+        let __handle = handle.clone();
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            Default::default(),
+            Default::default(),
+        );
         super::super::Record {
-            execution_instance: fixture.identity.instance,
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: fixture.source.clone(),
-            handle: handle.clone(),
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: Default::default(),
-            observations: Default::default(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     let host = Arc::new(HostLock::new(state));
     let registry = super::super::super::agent_execution::registry(&host).unwrap();
     let synchronization = AnswerSync {
@@ -747,21 +755,29 @@ impl ScriptedActors {
         let mut state = HostState::new(template.proof.clone().unwrap());
         state.install_model(registry);
         for actor in &actors {
-            state.chats.insert(
-                actor.source.id,
+            state.chats.insert(actor.source.id, {
+                let __exec_instance = actor.identity.instance;
+                let __session = actor.source.clone();
+                let __handle = actor.handle.clone();
+                let __stream = crate::host::chat::presentation::ChatStream::shared(
+                    __handle.clone(),
+                    __exec_instance,
+                    &__session,
+                    Default::default(),
+                    Default::default(),
+                );
                 super::super::Record {
-                    execution_instance: actor.identity.instance,
+                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: actor.source.clone(),
-                    handle: actor.handle.clone(),
+                    session: __session,
+                    handle: __handle,
                     source_process: None,
-                    subscribers: Default::default(),
-                    observations: Default::default(),
                     completion_observed: false,
                     returning_terminal: false,
-                },
-            );
+                    stream: __stream,
+                }
+            });
         }
         let host = Arc::new(HostLock::new(state));
         let registry = super::super::super::agent_execution::registry(&host).unwrap();

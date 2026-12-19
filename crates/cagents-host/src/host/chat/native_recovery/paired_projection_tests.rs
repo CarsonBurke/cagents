@@ -1413,21 +1413,29 @@ fn final_adoption_preserves_an_unflushed_inactive_attachment() {
         assert!(
             state
                 .chats
-                .insert(
-                    id,
+                .insert(id, {
+                    let __exec_instance = instance;
+                    let __session = source;
+                    let __handle = handle;
+                    let __stream = crate::host::chat::presentation::ChatStream::shared(
+                        __handle.clone(),
+                        __exec_instance,
+                        &__session,
+                        BTreeMap::new(),
+                        BTreeMap::new(),
+                    );
                     Record {
-                        execution_instance: instance,
+                        execution_instance: __exec_instance,
                         console_recipe: None,
                         paired_terminal: None,
-                        session: source,
-                        handle,
+                        session: __session,
+                        handle: __handle,
                         source_process: None,
-                        subscribers: BTreeMap::new(),
-                        observations: BTreeMap::new(),
                         completion_observed: false,
                         returning_terminal: false,
+                        stream: __stream,
                     }
-                )
+                })
                 .is_none()
         );
     });

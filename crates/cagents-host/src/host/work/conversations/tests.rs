@@ -2087,21 +2087,29 @@ fn host_chat(
         owned_codex_listener: None,
         native_continuity: Default::default(),
     };
-    state.chats.insert(
-        id,
+    state.chats.insert(id, {
+        let __exec_instance = execution_instance;
+        let __session = session;
+        let __handle = handle;
+        let __stream = crate::host::chat::presentation::ChatStream::shared(
+            __handle.clone(),
+            __exec_instance,
+            &__session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         crate::host::chat::Record {
-            execution_instance,
+            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session,
-            handle,
+            session: __session,
+            handle: __handle,
             source_process: None,
-            subscribers: BTreeMap::new(),
-            observations: BTreeMap::new(),
             completion_observed: false,
             returning_terminal: false,
-        },
-    );
+            stream: __stream,
+        }
+    });
     state.chat_added(id);
     id
 }

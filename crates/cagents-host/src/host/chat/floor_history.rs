@@ -280,17 +280,24 @@ fn install(
             });
         }
         state.upgrade_chats.insert(id, sources);
+        let execution_instance = uuid::Uuid::new_v4();
+        let stream = super::presentation::ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        );
         state.chats.insert(
             id,
             Record {
                 session,
                 handle,
-                execution_instance: uuid::Uuid::new_v4(),
+                execution_instance,
                 console_recipe: None,
                 paired_terminal: None,
                 source_process: None,
-                subscribers: BTreeMap::new(),
-                observations: BTreeMap::new(),
+                stream,
                 completion_observed: false,
                 returning_terminal: false,
             },
@@ -1196,21 +1203,29 @@ mod flow_tests {
         )
         .unwrap();
         assert!(live_handle.owns_work());
-        host.lock().unwrap().chats.insert(
-            live.id,
+        host.lock().unwrap().chats.insert(live.id, {
+            let __exec_instance = uuid::Uuid::new_v4();
+            let __session = live;
+            let __handle = live_handle.clone();
+            let __stream = crate::host::chat::presentation::ChatStream::shared(
+                __handle.clone(),
+                __exec_instance,
+                &__session,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
             Record {
-                session: live,
-                handle: live_handle.clone(),
-                execution_instance: uuid::Uuid::new_v4(),
+                session: __session,
+                handle: __handle,
+                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
                 source_process: None,
-                subscribers: BTreeMap::new(),
-                observations: BTreeMap::new(),
                 completion_observed: false,
                 returning_terminal: false,
-            },
-        );
+                stream: __stream,
+            }
+        });
         assert!(
             prepare_resume(&host, source, None)
                 .unwrap_err()

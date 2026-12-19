@@ -2443,7 +2443,7 @@ impl<'a> RestartAttachment<'a> {
                     })
                     && self
                         .client
-                        .is_none_or(|client| record.subscribers.contains_key(&client))
+                        .is_none_or(|client| record.has_subscriber(client))
                     && crate::agent_execution::same_chat_process(&record.session, &self.session)
             })
     }
