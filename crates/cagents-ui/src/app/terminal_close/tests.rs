@@ -2184,12 +2184,19 @@ fn panes_turned_away_together_are_reported_together() {
             .iter()
             .all(|card| !app.terminal_close_in_progress(*card))
     );
-    assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|notice| notice.message.starts_with("Some panes")),
-        "the rest would go without a word about them"
-    );
+    assert_kept_reported(&mut app, &moving);
+}
+
+/// Every pane turned away says why under its own key, so none goes without a
+/// word, and each report goes with its pane.
+fn assert_kept_reported(app: &mut Cagents, cards: &[CardId]) {
+    app.report_status_notice();
+    for card in cards {
+        assert!(
+            app.notice_stands(NoticeKey::CloseKept(*card)),
+            "the rest would go without a word about them"
+        );
+    }
 }
 
 #[test]
@@ -2207,11 +2214,7 @@ fn panes_turned_away_before_one_that_closes_are_still_reported() {
     app.queue_card_close(next, true);
     drop(app.next_queued_card_close());
     assert!(app.pane_close_owned(next));
-    assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|notice| notice.message.starts_with("Some panes"))
-    );
+    assert_kept_reported(&mut app, &moving);
 }
 
 /// Another pane settling behind a refusal mustn't use up the group: the

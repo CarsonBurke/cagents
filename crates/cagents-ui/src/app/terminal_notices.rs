@@ -133,8 +133,8 @@ pub(super) fn failure_notice(
         .with_key(NoticeKey::Terminal(card))
 }
 
-/// The program in the pane ended by failing or being stopped, unasked. Its
-/// output stays in the pane, which offers to run it again.
+/// The program in the pane ended by failing or being stopped, unasked. The
+/// pane keeps its output and offers to restart it.
 pub(super) fn exit_notice(
     card: CardId,
     pane: &str,
@@ -143,18 +143,18 @@ pub(super) fn exit_notice(
 ) -> TransientNotice {
     let notice = match signal {
         Some(signal) => TransientNotice::error(format!(
-            "The program in {pane} was stopped by a signal. Its output stays in the pane."
+            "The program in {pane} was stopped by a signal. Restart it from its pane."
         ))
         .with_details(format!("Signal: {signal}")),
         None => TransientNotice::error(format!(
-            "The program in {pane} exited with an error (status {exit_code}). Its output stays in the pane."
+            "The program in {pane} exited with an error (status {exit_code}). Restart it from its pane."
         )),
     };
     notice.with_key(NoticeKey::Terminal(card))
 }
 
 fn details(operation: &str, message: &str) -> String {
-    format!("Terminal couldn't {operation}: {message}")
+    format!("{operation}: {message}")
 }
 
 impl Cagents {
@@ -237,9 +237,7 @@ mod tests {
         assert!(!ended.message.contains("holder"));
         assert_eq!(
             ended.details.as_deref(),
-            Some(
-                "Terminal couldn't wait for child: the terminal's holder ended before it reported the exit status"
-            )
+            Some("wait for child: the terminal's holder ended before it reported the exit status")
         );
         assert_eq!(ended.severity, NoticeSeverity::Error);
         assert_eq!(ended.key, Some(NoticeKey::Terminal(card)));
@@ -293,12 +291,12 @@ mod tests {
         let card = card();
         assert_eq!(
             exit_notice(card, PANE, 7, None).message,
-            "The program in “zsh 1” exited with an error (status 7). Its output stays in the pane."
+            "The program in “zsh 1” exited with an error (status 7). Restart it from its pane."
         );
         let killed = exit_notice(card, PANE, 0, Some("Killed"));
         assert_eq!(
             killed.message,
-            "The program in “zsh 1” was stopped by a signal. Its output stays in the pane."
+            "The program in “zsh 1” was stopped by a signal. Restart it from its pane."
         );
         assert_eq!(killed.details.as_deref(), Some("Signal: Killed"));
         assert_eq!(killed.key, Some(NoticeKey::Terminal(card)));

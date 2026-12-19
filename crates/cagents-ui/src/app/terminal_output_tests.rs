@@ -1150,12 +1150,15 @@ fn deliver_control_failure(app: &mut Cagents, card: CardId, peer: &Peer, expecte
         generation: peer.handle.generation(),
     }));
     assert_eq!(counts(), (1, 1));
-    assert!(
-        app.notices
-            .entries
-            .iter()
-            .any(|notice| notice.notice.message == expected)
-    );
+    // The refusal itself is the details behind a plain headline.
+    assert!(app.notices.entries.iter().any(|notice| {
+        notice.notice.message == expected
+            || notice
+                .notice
+                .details
+                .as_deref()
+                .is_some_and(|details| details.contains(expected))
+    }));
     assert!(matches!(
         app.cards.get(&card),
         Some(CardRuntime::Terminal(_))
