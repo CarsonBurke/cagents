@@ -12,7 +12,6 @@ use super::super::image_references;
 use crate::chat::{Attachment, Item, ItemContent, Phase, Role};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
-use std::io::Read;
 
 pub(super) struct Prompt {
     pub blocks: Vec<Value>,
@@ -46,35 +45,24 @@ pub(super) fn build(
         let extension = path
             .extension()
             .and_then(|extension| extension.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let mime = match extension.as_str() {
-            "png" => Some("image/png"),
-            "jpg" | "jpeg" => Some("image/jpeg"),
-            "gif" => Some("image/gif"),
-            "webp" => Some("image/webp"),
-            _ => None,
-        };
-        let mut bytes = Vec::new();
-        let size = std::fs::metadata(&path)
-            .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?
-            .len();
+            .unwrap_or_default();
+        let mime = super::super::file_references::image_extension_mime(extension);
+        // Validate metadata up front so unreadable files fail consistently
+        // whether or not they are eligible for inline image transmission.
+        let _ = std::fs::metadata(&path)
+            .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?;
         // Past the images the list captions, the rest go as links.
         let images_accepted = images_accepted && listed.len() < image_references::MAX_IMAGE_LIST;
-        if mime.is_some() && images_accepted && size <= max_image_bytes {
-            std::fs::File::open(&path)
-                .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?
-                .take(max_image_bytes.saturating_add(1))
-                .read_to_end(&mut bytes)
-                .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?;
-        }
         // Only an image whose header reads goes inline; a damaged one
         // would fail the turn.
-        let inline = (mime.is_some() && images_accepted && bytes.len() as u64 <= max_image_bytes)
-            .then(|| super::super::file_references::image_type(&bytes, u32::MAX))
-            .flatten();
+        let inline = if mime.is_some() && images_accepted {
+            super::super::file_references::read_inline_image(&path, max_image_bytes, u32::MAX)
+                .map_err(|error| format!("Cannot attach {}: {error}", path.display()))?
+        } else {
+            None
+        };
         match inline {
-            Some(mime) => {
+            Some((mime, bytes)) => {
                 images.push(
                     json!({"type": "image", "mimeType": mime, "data": STANDARD.encode(&bytes)}),
                 );
