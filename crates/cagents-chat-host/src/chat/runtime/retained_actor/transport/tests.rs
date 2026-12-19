@@ -213,7 +213,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"%s"}
     let error = Server::start(startup(0), &control, reject, || {})
         .err()
         .unwrap();
-    assert!(error.contains("Incompatible retained Claude actor launch"));
+    assert!(error.contains("Incompatible retained actor launch"));
     let error = Server::start(startup(PROTOCOL), &control, reject, || {
         panic!("a required enrollment failure must prevent provider creation")
     })
