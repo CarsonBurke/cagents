@@ -3400,13 +3400,14 @@ fn assert_completed_native_confirmation_case(
         .chats
         .get_mut(&session.id)
         .unwrap()
-        .session()
-        .terminal
-        .as_mut()
-        .unwrap()
-        .launch
-        .arguments
-        .push("changed".into());
+        .with_session_mut(|chat| {
+            chat.terminal
+                .as_mut()
+                .unwrap()
+                .launch
+                .arguments
+                .push("changed".into());
+        });
     assert!(process_request(&host, 1, request(true)).is_err());
     assert!(!actor.is_completed());
     host.lock()
@@ -3414,8 +3415,7 @@ fn assert_completed_native_confirmation_case(
         .chats
         .get_mut(&session.id)
         .unwrap()
-        .session()
-        .terminal = Some(Box::new(session.clone()));
+        .set_terminal(Some(Box::new(session.clone())));
     assert!(matches!(
         retry_retirement_close(&host, || request(true)).0,
         ServerResponse::TerminalCloseChecked {

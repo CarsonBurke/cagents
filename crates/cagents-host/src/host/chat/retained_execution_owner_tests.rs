@@ -416,9 +416,9 @@ fn answer_watermark_never_accepts_revoked_source_account_or_attachment_authority
                     .chats
                     .get_mut(&id)
                     .unwrap()
-                    .session()
-                    .launch
-                    .session_id = Some(uuid::Uuid::new_v4().to_string())
+                    .with_session_mut(|session| {
+                        session.launch.session_id = Some(uuid::Uuid::new_v4().to_string());
+                    });
             }
             "account" => {
                 // Physical admission correctly refuses a fabricated inode.

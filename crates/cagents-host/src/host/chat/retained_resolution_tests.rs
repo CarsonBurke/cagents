@@ -705,8 +705,9 @@ fn real_retained_claude_update_preview_preserves_pre_id_and_active_turns() {
         .chats
         .get_mut(&fixture.original.id)
         .unwrap()
-        .session()
-        .native_continuity = chat::NativeContinuity::ReconnectOnly;
+        .with_session_mut(|session| {
+            session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        });
     let unnamed = inspect(&fixture.host);
     assert!(unnamed.ready(), "pre-ID retained owner: {unnamed:?}");
     assert!(

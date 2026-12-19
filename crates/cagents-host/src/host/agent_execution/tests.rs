@@ -580,12 +580,13 @@ fn owning_close_refuses_a_current_chat_outside_the_model_process_identity() {
         let record = state.chats.get_mut(&id).unwrap();
         record.stream().subscribers.clear();
         let original = record.session();
-        record
-            .session()
-            .launch
-            .recipe
-            .environment
-            .insert("CAGENTS_FIXTURE_CHANGED_OWNER".into(), "different".into());
+        record.with_session_mut(|session| {
+            session
+                .launch
+                .recipe
+                .environment
+                .insert("CAGENTS_FIXTURE_CHANGED_OWNER".into(), "different".into());
+        });
         (original, record.handle())
     };
     let error = process(
