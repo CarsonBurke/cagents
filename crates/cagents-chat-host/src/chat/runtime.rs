@@ -76,7 +76,10 @@ pub use retained_actor::journal::OutboxEntry;
 pub use retained_actor::transport::scripted_helper::{Script, ScriptedHelper};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]
 pub use retained_actor::transport::startup_observation;
-pub use retained_actor::transport::{ActorIdentity, RetirementInspection, VerifiedRetirement};
+pub use retained_actor::transport::{
+    ActorIdentity, RetirementInspection, VerifiedRetirement, retained_continuity,
+    supports_retained_json_lines,
+};
 mod retained_actor;
 /// Synthetic retained-actor receipts for the daemon's collection tests.
 #[cfg(any(test, feature = "test-support"))]

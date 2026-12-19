@@ -34,13 +34,19 @@ pub(in crate::host) use startup::{
 /// Unit-only HostState fixtures intentionally exercise local transports without
 /// a daemon lease. The retained-actor integration fixture opts into the genuine
 /// exec/socket/lease boundary. Production uses the matched public protocol.
+///
+/// The helper binary and daemon validation/recovery layer support all
+/// JSON-lines providers (`supports_retained_json_lines`); live launch rollout
+/// stays gated on providers whose `retained_continuity` proves durable
+/// ownership across upgrades.
 pub(super) fn enabled(provider: Provider, transport: &chat::protocol::TransportSpec) -> bool {
     #[cfg(test)]
     let enabled = std::env::var_os("CAGENTS_RETAINED_ACTOR_FIXTURE").is_some();
     #[cfg(not(test))]
     let enabled = true;
     enabled
-        && provider == Provider::Claude
+        && chat::runtime::supports_retained_json_lines(provider)
+        && chat::runtime::retained_continuity(provider).retains_provider()
         && matches!(transport, chat::protocol::TransportSpec::JsonLines)
 }
 
@@ -1641,7 +1647,9 @@ pub(super) fn publish_authenticated_source_for_start(
     let identity = handle
         .actor_identity()
         .ok_or("Retained publication lost its authenticated actor identity")?;
-    if source.id != identity.record.terminal || source.launch.provider != Provider::Claude {
+    if source.id != identity.record.terminal
+        || !chat::runtime::supports_retained_json_lines(source.launch.provider)
+    {
         return Err("Pending publication changed its exact authenticated actor".into());
     }
     let install = !matches!(publication, Publication::Close);
@@ -1704,13 +1712,13 @@ pub(super) fn publish_authenticated_source_for_start(
     }
     source.launch.session_id = handle.confirmed_session_id().or(source.launch.session_id);
     source.native_continuity = handle.native_continuity();
+    let expected_continuity = chat::runtime::retained_continuity(source.launch.provider);
     if install
-        && (!matches!(
-            source.native_continuity,
-            chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-        ) || !source.has_valid_native_continuity())
+        && (source.native_continuity != expected_continuity
+            || !source.native_continuity.retains_provider()
+            || !source.has_valid_native_continuity())
     {
-        return Err("Installed Claude actor did not prove retained ownership".into());
+        return Err("Installed retained actor did not prove retained ownership".into());
     }
     handle
         .update_native_source(source.clone(), console, pair)
@@ -1813,7 +1821,7 @@ fn finish_interrupted_exit_for_start(
     {
         return Err("The retained actor does not recognize this exact cleanup descriptor".into());
     }
-    if inspection.source.launch.provider != Provider::Claude
+    if !chat::runtime::supports_retained_json_lines(inspection.source.launch.provider)
         || inspection.state.owns_work
         || !inspection.state.close.exited
         || !matches!(
@@ -1851,7 +1859,7 @@ pub(in crate::host) fn finish_interrupted_exit_of_for_start(
 ) -> Result<bool, chat::protocol::SetupError> {
     use crate::daemon::holder_registry::{self as registry, Kind};
     use chat::protocol::SetupError;
-    if session.launch.provider != Provider::Claude {
+    if !chat::runtime::supports_retained_json_lines(session.launch.provider) {
         return Ok(false);
     }
     let attached = {
@@ -1903,7 +1911,7 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
         let Some(record) = state.chats.get(&source.id) else {
             return Ok(false);
         };
-        if source.launch.provider != Provider::Claude
+        if !chat::runtime::supports_retained_json_lines(source.launch.provider)
             || source.proof.as_ref() != Some(state.proof())
             || record.handle.actor_identity().is_none()
             || !record.handle.is_completed()
@@ -2113,7 +2121,7 @@ pub(super) fn recover_cleanup_attachment_for_start(
             .ok_or_else(|| SetupError::Unavailable("Cleanup owner disappeared".into()))?;
         if !recognizes_cleanup_source(&state, record, requested)
             || !record.handle.is_close_only()
-            || record.session.launch.provider != Provider::Claude
+            || !chat::runtime::supports_retained_json_lines(record.session.launch.provider)
         {
             return Err("This conversation is not a running recoverable cleanup attachment".into());
         }
@@ -2282,14 +2290,14 @@ fn restore_actor_inner(
     use chat::protocol::SetupError;
     let replacing = authority.attachment();
     if owner.terminal != requested.id
-        || requested.launch.provider != Provider::Claude
+        || !chat::runtime::supports_retained_json_lines(requested.launch.provider)
         || !Handle::is_remote_record(&owner)
     {
-        return Err("The retained Claude actor identity changed during inspection".into());
+        return Err("The retained actor identity changed during inspection".into());
     }
     if !authority.permits(&host.lock().unwrap_or_else(|p| p.into_inner())) {
         return Err(SetupError::Unavailable(
-            "Daemon ownership changed before retained Claude registration; the provider remains owned by its holder".into(),
+            "Daemon ownership changed before retained actor registration; the provider remains owned by its holder".into(),
         ));
     }
     // The private RPC still reports operational failures as opaque strings.
@@ -2299,10 +2307,11 @@ fn restore_actor_inner(
         Handle::inspect_remote(&owner, proof.clone()).map_err(SetupError::Unavailable)?;
     if inspection.identity.record != owner
         || inspection.source.id != requested.id
-        || inspection.source.launch.provider != Provider::Claude
+        || inspection.source.launch.provider != requested.launch.provider
+        || !chat::runtime::supports_retained_json_lines(inspection.source.launch.provider)
         || !authority.matches_actor(&inspection.identity)
     {
-        return Err("The retained Claude actor identity changed during inspection".into());
+        return Err("The retained actor identity changed during inspection".into());
     }
     if requested != &inspection.source && !inspection.previous_sources.contains(requested) {
         return Err("Retained actor source/account identity does not match this chat".into());
@@ -4104,4 +4113,34 @@ pub(super) fn publish_reopened_authority(
     // agent binding. Any disagreement preserves the old issuing authority.
     registry.register_native_actor_ownership(identity.instance, &identity.record, source, scope)?;
     registry.adopt_authenticated_agent_session(&retained, &HostedSession::Chat(source.clone()))
+}
+
+#[cfg(test)]
+mod provider_support_tests {
+    use super::*;
+
+    #[test]
+    fn json_lines_provider_support_and_rollout_gate_match_runtime_contract() {
+        for provider in [
+            Provider::Claude,
+            Provider::Omp,
+            Provider::Antigravity,
+            Provider::Muse,
+        ] {
+            assert!(chat::runtime::supports_retained_json_lines(provider));
+        }
+        assert!(!chat::runtime::supports_retained_json_lines(
+            Provider::Codex
+        ));
+        assert!(chat::runtime::retained_continuity(Provider::Claude).retains_provider());
+        assert!(!chat::runtime::retained_continuity(Provider::Codex).retains_provider());
+        assert!(!enabled(
+            Provider::Codex,
+            &chat::protocol::TransportSpec::JsonLines
+        ));
+        assert!(!enabled(
+            Provider::Claude,
+            &chat::protocol::TransportSpec::History
+        ));
+    }
 }

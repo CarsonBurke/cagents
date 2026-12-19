@@ -423,8 +423,8 @@ fn restore_reserved(
     if Handle::is_remote_record(&record) {
         return super::retained_actor::restore_for_start(host, client, source, proof, record);
     }
-    if source.launch.provider == Provider::Claude {
-        return Err("The retained Claude owner uses an unsupported private protocol; its owner and evidence were preserved".into());
+    if chat::runtime::supports_retained_json_lines(source.launch.provider) {
+        return Err("The retained actor owner uses an unsupported private protocol; its owner and evidence were preserved".into());
     }
     let execution_registry = if workspace_defers_adoption(host, client) {
         None
