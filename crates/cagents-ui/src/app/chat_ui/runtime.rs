@@ -1,7 +1,8 @@
 use super::*;
 
-static GLOBAL_CHAT_LABEL_REVISION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static CHAT_LABEL_REVISION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 mod lifecycle;
 mod snapshot_install;
@@ -2592,11 +2593,11 @@ impl Runtime {
     }
 
     pub(in crate::app) fn bump_global_label_revision() {
-        GLOBAL_CHAT_LABEL_REVISION.fetch_add(1, Ordering::Relaxed);
+        CHAT_LABEL_REVISION.with(|rev| rev.set(rev.get().wrapping_add(1)));
     }
 
     pub(in crate::app) fn global_label_revision() -> u64 {
-        GLOBAL_CHAT_LABEL_REVISION.load(Ordering::Relaxed)
+        CHAT_LABEL_REVISION.with(std::cell::Cell::get)
     }
 
     pub(in crate::app) fn set_session(&mut self, session: chat::Session) {
