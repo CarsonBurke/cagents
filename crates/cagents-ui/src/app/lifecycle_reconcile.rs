@@ -768,13 +768,13 @@ impl Cagents {
                     title_changed |= self.apply_reported_title(card, title);
                 }
                 TerminalEvent::WorkingDirectoryChanged(path) => {
-                    if self.terminal_working_directories.get(&card) != Some(&path) {
-                        self.terminal_working_directories.insert(card, path);
+                    if self.terminal_ui.working_directories.get(&card) != Some(&path) {
+                        self.terminal_ui.working_directories.insert(card, path);
                         metadata_changed = true;
                     }
                 }
                 TerminalEvent::ClipboardText { request, result } => {
-                    let pending = self.terminal_find.get_mut(&card).and_then(|find| {
+                    let pending = self.terminal_ui.find.get_mut(&card).and_then(|find| {
                         find.pending_copy.take_if(|pending| pending.request == request)
                     });
                     match result {

@@ -397,16 +397,7 @@ pub struct Cagents {
     workspace: Workspace,
     durable: Arc<WorkspaceState>,
     cards: HashMap<CardId, CardRuntime>,
-    terminal_working_directories: HashMap<CardId, PathBuf>,
-    terminal_find: HashMap<CardId, terminal_ui::Find>,
-    terminal_review_card: Option<CardId>,
-    terminal_review_revision: u64,
-    terminal_review_identity: Option<crate::model::TerminalId>,
-    terminal_review_input: cagents_ui_terminal::ReviewInputBarrier,
-    terminal_context: Option<terminal_ui::Context>,
-    terminal_paste: Option<(CardId, String)>,
-    terminal_paste_input: Option<cagents_terminal_client::PendingInput>,
-    terminal_transfers: HashMap<uuid::Uuid, terminal_transfer::Transfer>,
+    terminal_ui: terminal_ui::State,
     card_chrome: HashMap<CardId, CardChrome>,
     card_indices: card_index::CardIndex,
     /// Where each folder Projects lists sits, for the inspectors' activity
@@ -798,23 +789,22 @@ pub struct Cagents {
 
 impl Cagents {
     fn set_terminal_review_owner(&mut self, owner: Option<CardId>) {
-        self.terminal_review_card = owner;
-        self.terminal_review_identity = owner.and_then(|card| match self.cards.get(&card) {
+        let identity = owner.and_then(|card| match self.cards.get(&card) {
             Some(CardRuntime::Terminal(handle)) => Some(handle.terminal_id()),
             _ => None,
         });
-        self.terminal_review_revision = self.terminal_review_revision.wrapping_add(1);
+        self.terminal_ui.set_review_owner(owner, identity);
     }
 
     fn reconcile_terminal_review_owner(&mut self) {
-        if let Some(owner) = self.terminal_review_card {
+        if let Some(owner) = self.terminal_ui.review_card {
             let current_identity = match self.cards.get(&owner) {
                 Some(CardRuntime::Terminal(handle)) => Some(handle.terminal_id()),
                 _ => None,
             };
             if self.workspace.focused() != Some(owner)
                 || current_identity.is_none()
-                || current_identity != self.terminal_review_identity
+                || current_identity != self.terminal_ui.review_identity
             {
                 self.set_terminal_review_owner(None);
             }
@@ -826,13 +816,7 @@ impl Cagents {
     /// belongs to what the reader was doing when they opened it. Every focus
     /// move reaches [`Self::apply_viewport`], which calls this.
     fn reconcile_terminal_context(&mut self) {
-        if self
-            .terminal_context
-            .as_ref()
-            .is_some_and(|context| context.focus != self.workspace.focused())
-        {
-            self.terminal_context = None;
-        }
+        self.terminal_ui.reconcile_context(self.workspace.focused());
     }
 
     fn focus_workspace_card(&mut self, id: CardId) -> Task<Message> {
@@ -1660,16 +1644,7 @@ impl Application for Cagents {
             workspace,
             durable: Arc::new(durable),
             cards: HashMap::new(),
-            terminal_working_directories: HashMap::new(),
-            terminal_find: HashMap::new(),
-            terminal_review_card: None,
-            terminal_review_revision: 0,
-            terminal_review_identity: None,
-            terminal_review_input: cagents_ui_terminal::ReviewInputBarrier::default(),
-            terminal_context: None,
-            terminal_paste: None,
-            terminal_paste_input: None,
-            terminal_transfers: HashMap::new(),
+            terminal_ui: terminal_ui::State::default(),
             card_chrome: HashMap::new(),
             card_indices: card_index::CardIndex::default(),
             place_index: inspector_place::PlaceIndex::default(),

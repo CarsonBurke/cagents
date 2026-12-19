@@ -884,7 +884,7 @@ fn terminal_menu_copy_cannot_overwrite_a_newer_pane_copy() {
             clipboard_effects(reply_to_copy(&mut app, card, &mut peer, request))
         });
         assert!(apply_clipboard_effects(reply).is_empty());
-        assert!(app.terminal_find[&card].pending_copy.is_none());
+        assert!(app.terminal_ui.find[&card].pending_copy.is_none());
     }
 }
 
@@ -1069,14 +1069,14 @@ fn captured_terminal_copy_key_does_not_cancel_its_own_reply() {
     let task = reply_to_copy(&mut app, card, &mut peer, request);
     assert_eq!(counts(), (0, 0));
     assert_eq!(clipboard_writes(task), ["terminal output"]);
-    assert!(app.terminal_find[&card].pending_copy.is_none());
+    assert!(app.terminal_ui.find[&card].pending_copy.is_none());
 }
 
 #[tokio::test]
 async fn grid_output_still_schedules_live_find_refresh() {
     use cosmic::iced::futures::StreamExt;
     let (mut app, card, mut peer) = fixture();
-    app.terminal_find.entry(card).or_default().open = true;
+    app.terminal_ui.find.entry(card).or_default().open = true;
     drop(app.handle_terminal_find(terminal_ui::Action::Query(card, "needle".into())));
     reset();
     let generation = peer.publish(None);
@@ -1215,7 +1215,7 @@ fn terminal_copy_failure_clears_only_its_own_request() {
             reset();
             deliver_control_failure(&mut app, card, &peer, "fixture copy refused");
             assert_eq!(
-                app.terminal_find[&card]
+                app.terminal_ui.find[&card]
                     .pending_copy
                     .as_ref()
                     .map(|pending| pending.request),

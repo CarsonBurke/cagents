@@ -5253,7 +5253,8 @@ fn new_tab_editor_opens_where_a_new_terminal_would() {
         },
     ));
     // The terminal's shell moved into the nested worktree.
-    app.terminal_working_directories
+    app.terminal_ui
+        .working_directories
         .insert(opener, feature.join("src"));
     assert_eq!(
         app.editor_worktree().map(|key| key.canonical_path),
@@ -5430,7 +5431,8 @@ fn new_editor_falls_back_to_the_sidebar_worktree_or_the_only_project() {
     };
     assert!(!offered(&mut app), "nothing to open on, so not offered");
 
-    app.terminal_working_directories
+    app.terminal_ui
+        .working_directories
         .insert(opener, "/elsewhere".into());
     let (_, main, _) = editor_scope_project(&mut app);
     assert_eq!(
@@ -6679,34 +6681,34 @@ fn terminal_review_revision_acknowledges_same_card_cancellation_and_focus_switch
         CardRuntime::Terminal(handle) => handle.terminal_id(),
         _ => unreachable!(),
     };
-    let initial = app.terminal_review_revision;
+    let initial = app.terminal_ui.review_revision;
     drop(app.update(Message::TerminalReviewMode {
         card,
         terminal,
         active: true,
     }));
-    assert_eq!(app.terminal_review_card, Some(card));
-    assert_eq!(app.terminal_review_revision, initial + 1);
+    assert_eq!(app.terminal_ui.review_card, Some(card));
+    assert_eq!(app.terminal_ui.review_revision, initial + 1);
     // Entry and same-card activation can be coalesced before any widget view
     // observes the intermediate true owner. The final false revision differs.
     drop(app.update(Message::FocusCard(card)));
     assert_eq!(app.workspace.focused(), Some(card));
-    assert_eq!(app.terminal_review_card, None);
-    assert_eq!(app.terminal_review_revision, initial + 2);
+    assert_eq!(app.terminal_ui.review_card, None);
+    assert_eq!(app.terminal_ui.review_revision, initial + 2);
     drop(app.update(Message::TerminalReviewMode {
         card,
         terminal,
         active: true,
     }));
-    let acknowledged = app.terminal_review_revision;
+    let acknowledged = app.terminal_ui.review_revision;
     let other =
         WorkspaceCard::new(CardId::new(), "Owned other pane", CardWidth::Fraction(0.5)).unwrap();
     let other_id = other.id;
     app.workspace.add_card(other, 1, false).unwrap();
     let update = app.workspace.focus(other_id).unwrap();
     drop(app.apply_viewport(update, true, DurableChange::None));
-    assert_eq!(app.terminal_review_card, None);
-    assert_eq!(app.terminal_review_revision, acknowledged + 1);
+    assert_eq!(app.terminal_ui.review_card, None);
+    assert_eq!(app.terminal_ui.review_revision, acknowledged + 1);
 }
 
 #[test]
@@ -6721,17 +6723,17 @@ fn terminal_review_owner_is_revoked_when_its_runtime_identity_changes() {
         terminal,
         active: true,
     }));
-    let revision = app.terminal_review_revision;
-    let identity = app.terminal_review_identity;
+    let revision = app.terminal_ui.review_revision;
+    let identity = app.terminal_ui.review_identity;
     let (mut replacement, replacement_card, _replacement_directory) =
         live_agent_app("owned-replacement-fixture");
     app.cards
         .insert(card, replacement.cards.remove(&replacement_card).unwrap());
     app.reconcile_terminal_review_owner();
     assert!(identity.is_some());
-    assert_eq!(app.terminal_review_card, None);
-    assert_eq!(app.terminal_review_identity, None);
-    assert_eq!(app.terminal_review_revision, revision + 1);
+    assert_eq!(app.terminal_ui.review_card, None);
+    assert_eq!(app.terminal_ui.review_identity, None);
+    assert_eq!(app.terminal_ui.review_revision, revision + 1);
 }
 
 #[test]
@@ -6749,37 +6751,37 @@ fn queued_review_requests_cannot_claim_or_cancel_a_replacement_terminal() {
         _ => unreachable!(),
     };
     app.cards.insert(card, replacement_runtime);
-    let revision = app.terminal_review_revision;
+    let revision = app.terminal_ui.review_revision;
     drop(app.update(Message::TerminalReviewMode {
         card,
         terminal: old_terminal,
         active: true,
     }));
-    assert_eq!(app.terminal_review_card, None);
-    assert_eq!(app.terminal_review_revision, revision);
+    assert_eq!(app.terminal_ui.review_card, None);
+    assert_eq!(app.terminal_ui.review_revision, revision);
     drop(app.update(Message::TerminalReviewMode {
         card,
         terminal: new_terminal,
         active: true,
     }));
-    let accepted_revision = app.terminal_review_revision;
-    assert_eq!(app.terminal_review_card, Some(card));
-    assert_eq!(app.terminal_review_identity, Some(new_terminal));
+    let accepted_revision = app.terminal_ui.review_revision;
+    assert_eq!(app.terminal_ui.review_card, Some(card));
+    assert_eq!(app.terminal_ui.review_identity, Some(new_terminal));
     drop(app.update(Message::TerminalReviewMode {
         card,
         terminal: old_terminal,
         active: false,
     }));
-    assert_eq!(app.terminal_review_card, Some(card));
-    assert_eq!(app.terminal_review_identity, Some(new_terminal));
-    assert_eq!(app.terminal_review_revision, accepted_revision);
+    assert_eq!(app.terminal_ui.review_card, Some(card));
+    assert_eq!(app.terminal_ui.review_identity, Some(new_terminal));
+    assert_eq!(app.terminal_ui.review_revision, accepted_revision);
     drop(app.update(Message::TerminalReviewMode {
         card,
         terminal: new_terminal,
         active: false,
     }));
-    assert_eq!(app.terminal_review_card, None);
-    assert_eq!(app.terminal_review_revision, accepted_revision + 1);
+    assert_eq!(app.terminal_ui.review_card, None);
+    assert_eq!(app.terminal_ui.review_revision, accepted_revision + 1);
 }
 
 fn busy_chat_snapshot() -> crate::chat::Snapshot {
@@ -13907,12 +13909,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         startup_gate: startup_gate::State::default(),
         workspace,
         durable,
-        terminal_working_directories: HashMap::new(),
-        terminal_find: HashMap::new(),
-        terminal_context: None,
-        terminal_paste: None,
-        terminal_paste_input: None,
-        terminal_transfers: HashMap::new(),
+        terminal_ui: terminal_ui::State::default(),
         cards: card_id
             .map(|card_id| HashMap::from([(card_id, CardRuntime::Loading)]))
             .unwrap_or_default(),
@@ -14009,10 +14006,6 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         #[cfg(target_os = "linux")]
         chrome_tip: chrome_tip::State::default(),
         terminal_teardowns: Vec::new(),
-        terminal_review_card: None,
-        terminal_review_revision: 0,
-        terminal_review_identity: None,
-        terminal_review_input: cagents_ui_terminal::ReviewInputBarrier::default(),
         #[cfg(target_os = "linux")]
         browser_factory: None,
         #[cfg(target_os = "linux")]
@@ -14990,7 +14983,8 @@ fn a_pane_row_titles_a_shell_by_its_command_beside_its_place() {
     };
     assert_eq!(retitle(&mut app, "fish · feature"), "fish");
     // The shell moved: the directory it reports comes from where it is.
-    app.terminal_working_directories
+    app.terminal_ui
+        .working_directories
         .insert(terminal, PathBuf::from("/repo/feature/src"));
     assert_eq!(retitle(&mut app, "cargo · src"), "cargo");
     assert_eq!(retitle(&mut app, "cargo · feature"), "cargo · feature");
@@ -18887,11 +18881,15 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
         host_session_id: crate::model::HostSessionId::new("sess-1"),
         host_incarnation: crate::model::HostIncarnation::new("inc-1"),
     };
-    app.terminal_working_directories
+    app.terminal_ui
+        .working_directories
         .insert(card, PathBuf::from("/tmp/card"));
-    app.terminal_working_directories
+    app.terminal_ui
+        .working_directories
         .insert(other, PathBuf::from("/tmp/other"));
-    app.terminal_find.insert(card, terminal_ui::Find::default());
+    app.terminal_ui
+        .find
+        .insert(card, terminal_ui::Find::default());
     app.card_chrome.insert(
         card,
         CardChrome::new(card, "Terminal", "shell", "/tmp/card"),
@@ -18945,9 +18943,9 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.teardown_removed_card(card);
 
     assert!(!app.cards.contains_key(&card));
-    assert!(!app.terminal_working_directories.contains_key(&card));
-    assert!(app.terminal_working_directories.contains_key(&other));
-    assert!(!app.terminal_find.contains_key(&card));
+    assert!(!app.terminal_ui.working_directories.contains_key(&card));
+    assert!(app.terminal_ui.working_directories.contains_key(&other));
+    assert!(!app.terminal_ui.find.contains_key(&card));
     assert!(!app.card_chrome.contains_key(&card));
     assert!(!app.presence.contains_key(&card));
     assert!(!app.released_repository_navigation.contains_key(&card));
@@ -18962,7 +18960,7 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     assert!(app.pull_request_inspector.searches.contains_key(&other));
     assert_eq!(app.keyboard_owed, None);
     assert_eq!(app.latency_focus, None);
-    assert_eq!(app.terminal_review_card, None);
+    assert_eq!(app.terminal_ui.review_card, None);
     assert!(app.workspace_resize.is_none());
     assert!(!app.restored_agent_attaches.contains(&card));
     assert!(app.restored_agent_attaches.contains(&other));

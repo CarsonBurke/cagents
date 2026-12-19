@@ -181,7 +181,7 @@ impl Cagents {
             || self.automation_ui.draft_dialog_open()
             || self.device_ui.open
             || self.chat_ui.image_dialog.is_some()
-            || self.terminal_paste.is_some()
+            || self.terminal_ui.paste.is_some()
             || self.session_recovery.open()
     }
 

@@ -2125,7 +2125,8 @@ fn a_device_window_opens_new_terminals_where_its_panes_are() {
         Some(PathBuf::from("/device/repo/src"))
     );
     // The shell's reported directory leads, as on this computer.
-    app.terminal_working_directories
+    app.terminal_ui
+        .working_directories
         .insert(other.id, PathBuf::from("/device/other/build"));
     assert_eq!(
         app.terminal_directory(),

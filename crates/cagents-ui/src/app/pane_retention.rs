@@ -479,9 +479,9 @@ impl Cagents {
                 workspace_widget::GlobalShortcut::ToggleInspector,
                 &self.settings.keyboard_shortcuts,
             ),
-            review_input: ReviewBarrierProp(self.terminal_review_input.clone()),
-            any_terminal_in_review: self.terminal_review_card.is_some(),
-            terminal_review_revision: self.terminal_review_revision,
+            review_input: ReviewBarrierProp(self.terminal_ui.review_input.clone()),
+            any_terminal_in_review: self.terminal_ui.review_card.is_some(),
+            terminal_review_revision: self.terminal_ui.review_revision,
             is_remote: crate::device::is_remote(),
             terminal_font_size: FloatBits(self.settings.terminal_font_size),
             terminal_font_family: self.settings.terminal_font_family.clone(),
@@ -552,7 +552,7 @@ impl Cagents {
         chrome: Option<&CardChrome>,
         card_focused: bool,
     ) -> TerminalContentProps {
-        let find_entry = self.terminal_find.get(&id);
+        let find_entry = self.terminal_ui.find.get(&id);
         let ended = self.ended_terminal(id).is_some();
         let close_pending = self.terminal_close_pending(id);
         let focus_id = chrome.map_or_else(
@@ -560,7 +560,8 @@ impl Cagents {
             |chrome| chrome.focus_id.clone(),
         );
         let working_directory = self
-            .terminal_working_directories
+            .terminal_ui
+            .working_directories
             .get(&id)
             .cloned()
             .or_else(|| {
@@ -585,7 +586,7 @@ impl Cagents {
             focus_id,
             keyboard_focus_override,
             card_focused,
-            in_review: self.terminal_review_card == Some(id),
+            in_review: self.terminal_ui.review_card == Some(id),
             width_settled: self.workspace.width_is_settled(id),
             working_directory,
             read_only: ended

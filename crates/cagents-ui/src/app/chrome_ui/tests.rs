@@ -2117,7 +2117,7 @@ fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
             )),
         );
         drop(app.handle_terminal_find(terminal_ui::Action::Query(card, "needle".into())));
-        let find = app.terminal_find.entry(card).or_default();
+        let find = app.terminal_ui.find.entry(card).or_default();
         find.open = true;
         find.focused = remembered_focus;
         find.matches = (0..3)
@@ -2138,7 +2138,7 @@ fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
         };
         let _ = frame(&app, card, &mut renderer, &mut frames, &[], focus);
         assert_eq!(
-            app.terminal_find[&card].focused, remembered_focus,
+            app.terminal_ui.find[&card].focused, remembered_focus,
             "programmatic native focus does not update the remembered flag"
         );
         let find_menu = matches!(foreground, Foreground::FindMenu);
@@ -2198,7 +2198,7 @@ fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
                 "the find field beneath took no focus"
             );
             assert!(
-                !app.terminal_find[&card].focused,
+                !app.terminal_ui.find[&card].focused,
                 "the blocked find field keeps no focus"
             );
         }
@@ -2247,7 +2247,7 @@ fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
                 }
             }
             assert!(
-                app.terminal_find[&card].focused,
+                app.terminal_ui.find[&card].focused,
                 "ordinary click focused find"
             );
         }
@@ -2316,7 +2316,7 @@ fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
             captured: statuses == [Status::Captured],
         }));
         assert_eq!(
-            app.terminal_find[&card].selected,
+            app.terminal_ui.find[&card].selected,
             if menu_steps > 0 || !native_focus {
                 0
             } else if backwards {
@@ -2332,7 +2332,7 @@ fn terminal_find_native_enter_stays_with_the_focused_field_or_open_menu() {
             assert_eq!(statuses, [Status::Captured]);
             assert!(messages.is_empty(), "the text menu owns Enter");
             assert_eq!(frames.clipboard.0, ["needle"], "Copy runs exactly once");
-            assert!(app.terminal_find[&card].focused);
+            assert!(app.terminal_ui.find[&card].focused);
         } else if palette {
             assert!(
                 !messages
