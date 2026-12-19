@@ -52,9 +52,14 @@ pub(in crate::host) fn observe(
     let (terminal, launch) = host
         .presentation()
         .find_live_by_holder(&ancestry.host, root)?;
+    let last_index = ancestry.processes.len().saturating_sub(1);
     let mut agents = Vec::new();
-    for process in &ancestry.processes {
+    let mut root_is_agent = false;
+    for (index, process) in ancestry.processes.iter().enumerate() {
         if let ObservedProgram::Agent(launch) = observed_program(process.pid, process.start)? {
+            if index == last_index {
+                root_is_agent = true;
+            }
             agents.push(launch);
         }
     }
@@ -62,6 +67,7 @@ pub(in crate::host) fn observe(
     Some(Arc::new(Presenter {
         terminal,
         agents,
+        root_is_agent,
         person,
     }))
 }

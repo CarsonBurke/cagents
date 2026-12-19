@@ -143,6 +143,7 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
     let person = |terminal| Presenter {
         terminal,
         agents: vec![],
+        root_is_agent: false,
         person: true,
     };
     assert_eq!(tier(&presented(mine.id, person(mine.id))), None);
@@ -157,6 +158,7 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
     let under = |terminal, agents| Presenter {
         terminal,
         agents,
+        root_is_agent: false,
         person: false,
     };
     let plan = claude(vec!["--permission-mode", "plan"]);
@@ -373,6 +375,7 @@ fn what_the_person_sends_from_their_shell_is_their_own() {
         authority.presented_by(Arc::new(Presenter {
             terminal: mine,
             agents: vec![],
+            root_is_agent: false,
             person,
         }));
         authority
@@ -470,6 +473,7 @@ fn what_the_person_messages_from_their_shell_is_from_the_person() {
         authority.presented_by(Arc::new(Presenter {
             terminal: mine,
             agents: vec![],
+            root_is_agent: false,
             person,
         }));
         authority
@@ -660,6 +664,17 @@ fn terminal_permission_ceiling_keeps_the_stricter_of_launch_snapshot_and_live_se
         auth.presented_by(Arc::new(Presenter {
             terminal: session,
             agents: vec![launch],
+            root_is_agent: true,
+            person: false,
+        }));
+        auth
+    };
+    let presented_agents = |session: TerminalId, agents: Vec<LaunchRecipe>, root_is_agent: bool| {
+        let mut auth = authority(session);
+        auth.presented_by(Arc::new(Presenter {
+            terminal: session,
+            agents,
+            root_is_agent,
             person: false,
         }));
         auth
@@ -743,8 +758,68 @@ fn terminal_permission_ceiling_keeps_the_stricter_of_launch_snapshot_and_live_se
         "launch snapshot keeps dontAsk even after settings loosen"
     );
 
-    let full_claude = spawn(claude_recipe);
+    let full_claude = spawn(claude_recipe.clone());
     assert_eq!(ceiling(&authority(full_claude.id)).tier(), Tier::Full);
+    // A directly launched Claude terminal snapshotted at Full stays Full when
+    // presented by its own root process, while a nested child flagless Claude
+    // observed beneath it is still capped at Ask (#7870).
+    assert_eq!(
+        ceiling(&presented(full_claude.id, claude_recipe.clone())).tier(),
+        Tier::Full
+    );
+    assert_eq!(
+        ceiling(&presented_agents(
+            full_claude.id,
+            vec![claude_recipe.clone(), claude_recipe.clone()],
+            true,
+        ))
+        .tier(),
+        Tier::Ask
+    );
+
+    // 4. An observed flagless Claude running inside the person's shell cannot
+    //    reach Full via settings.json defaultMode, whether spawned as a child
+    //    or via `exec claude` replacing the shell (#7870).
+    let shell_recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: claude_recipe.working_directory.clone(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let person_shell = spawn(shell_recipe);
+    assert_eq!(
+        ceiling(&presented_agents(
+            person_shell.id,
+            vec![claude_recipe.clone()],
+            false,
+        ))
+        .tier(),
+        Tier::Ask
+    );
+    assert_eq!(
+        ceiling(&presented_agents(
+            person_shell.id,
+            vec![claude_recipe.clone()],
+            true,
+        ))
+        .tier(),
+        Tier::Ask
+    );
+    let mut explicit_bypass = claude_recipe.clone();
+    explicit_bypass
+        .arguments
+        .push("--dangerously-skip-permissions".into());
+    assert_eq!(
+        ceiling(&presented_agents(
+            person_shell.id,
+            vec![explicit_bypass],
+            false,
+        ))
+        .tier(),
+        Tier::Full
+    );
+
     std::fs::write(
         &claude_settings,
         r#"{"permissions":{"defaultMode":"plan"}}"#,
@@ -755,12 +830,23 @@ fn terminal_permission_ceiling_keeps_the_stricter_of_launch_snapshot_and_live_se
         Tier::ReadOnly,
         "tightening Claude defaultMode after launch still tightens the ceiling"
     );
+    assert_eq!(
+        ceiling(&presented_agents(
+            person_shell.id,
+            vec![claude_recipe],
+            false
+        ))
+        .tier(),
+        Tier::ReadOnly,
+        "observed flagless Claude still honors stricter settings-derived plan mode"
+    );
 
     for id in [
         capped_agy.id,
         unrestricted_agy.id,
         strict_claude.id,
         full_claude.id,
+        person_shell.id,
     ] {
         let _ = process_request(
             &host,

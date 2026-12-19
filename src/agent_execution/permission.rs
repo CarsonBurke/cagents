@@ -482,7 +482,7 @@ impl Ceiling {
     /// launch does not show.
     #[cfg(feature = "host")]
     pub fn launched(recipe: &crate::model::LaunchRecipe) -> Self {
-        Self::launched_reading(recipe, Settings::Current)
+        Self::launched_reading(recipe, Settings::Current, ClaudeSettings::Configured)
     }
 
     /// [`Self::launched`] for the running terminal `session`, which is never
@@ -490,7 +490,25 @@ impl Ceiling {
     /// mode lets it write them unasked doesn't raise its own ceiling.
     #[cfg(feature = "host")]
     pub fn terminal(recipe: &crate::model::LaunchRecipe, session: &str) -> Self {
-        Self::launched_reading(recipe, Settings::Session(session))
+        Self::launched_reading(
+            recipe,
+            Settings::Session(session),
+            ClaudeSettings::Configured,
+        )
+    }
+
+    /// [`Self::terminal`] for an agent CLI observed inside a shell or beneath
+    /// another process whose settings were not snapshotted when its terminal
+    /// launched (#7870): any settings-derived Claude `defaultMode` above
+    /// [`Tier::Ask`] is capped at asking, while explicit CLI flags and
+    /// `CLAUDE_CODE_PERMISSION_MODE` still apply.
+    #[cfg(feature = "host")]
+    pub fn observed_terminal(recipe: &crate::model::LaunchRecipe, session: &str) -> Self {
+        Self::launched_reading(
+            recipe,
+            Settings::Session(session),
+            ClaudeSettings::CappedAtAsk,
+        )
     }
 
     /// The settings-derived ceiling a terminal starts with, captured at launch
@@ -505,11 +523,19 @@ impl Ceiling {
         if provider == Provider::Omp {
             return None;
         }
-        Some(Self::launched_reading(recipe, Settings::Unread))
+        Some(Self::launched_reading(
+            recipe,
+            Settings::Unread,
+            ClaudeSettings::Configured,
+        ))
     }
 
     #[cfg(feature = "host")]
-    fn launched_reading(recipe: &crate::model::LaunchRecipe, settings: Settings<'_>) -> Self {
+    fn launched_reading(
+        recipe: &crate::model::LaunchRecipe,
+        settings: Settings<'_>,
+        claude_settings_policy: ClaudeSettings,
+    ) -> Self {
         let Some((provider, arguments)) = Provider::launched(recipe) else {
             return Self::unknown();
         };
@@ -521,6 +547,7 @@ impl Ceiling {
                 recipe,
                 arguments,
                 || crate::chat::claude_settings_default_mode(recipe),
+                claude_settings_policy,
                 settings,
             ),
             capped: None,
@@ -567,6 +594,7 @@ impl Ceiling {
                     recipe,
                     &recipe.arguments,
                     || crate::chat::claude_settings_default_mode(recipe),
+                    ClaudeSettings::Configured,
                     Settings::Unread,
                 ),
                 capped: None,
@@ -871,6 +899,7 @@ impl Ceiling {
             recipe,
             arguments,
             || crate::chat::claude_settings_default_mode(recipe),
+            ClaudeSettings::Configured,
             Settings::Current,
         );
         let mode = match provider {
@@ -913,6 +942,7 @@ impl Ceiling {
                 from_settings.set(true);
                 None
             },
+            ClaudeSettings::Configured,
             Settings::Unread,
         );
         if from_settings.get() {
@@ -1202,6 +1232,20 @@ enum Settings<'a> {
     Session(&'a str),
 }
 
+/// How a settings-derived Claude `defaultMode` is bounded when no explicit
+/// command-line flag or environment variable named the mode.
+#[cfg(feature = "host")]
+#[derive(Clone, Copy)]
+enum ClaudeSettings {
+    /// Trust the configured mode (for launch-time snapshots and terminals
+    /// already bounded by their launch snapshot).
+    Configured,
+    /// Cap any settings-derived mode above [`Tier::Ask`] at asking so an
+    /// observed agent CLI cannot raise its own ceiling by editing Claude's
+    /// settings files (#7870).
+    CappedAtAsk,
+}
+
 /// The mode a provider CLI's command line and environment start it in, when
 /// they name one cagents can rank, falling back to the mode Claude's settings
 /// choose, which `claude_settings` reads, or Oh My Pi's, as `omp_settings`
@@ -1212,6 +1256,7 @@ fn launched_mode(
     recipe: &crate::model::LaunchRecipe,
     arguments: &[String],
     claude_settings: impl FnOnce() -> Option<String>,
+    claude_settings_policy: ClaudeSettings,
     omp_settings: Settings<'_>,
 ) -> Option<Mode> {
     let environment = |name: &str| {
@@ -1239,11 +1284,21 @@ fn launched_mode(
                 .or_else(|| environment("CLAUDE_CODE_PERMISSION_MODE"));
             // Settings the command line names or leaves out decide the rest,
             // which the account's own settings then do not show.
-            if named.is_none() && switch(&["--settings", "--setting-sources"]) {
+            if named.is_none() && switch(&["--bare", "--settings", "--setting-sources"]) {
                 return None;
             }
-            let named = named.or_else(claude_settings)?;
-            Mode::parse(provider, &named)
+            let (named, from_settings) = match named {
+                Some(named) => (named, false),
+                None => (claude_settings()?, true),
+            };
+            let mode = Mode::parse(provider, &named)?;
+            if from_settings
+                && matches!(claude_settings_policy, ClaudeSettings::CappedAtAsk)
+                && mode.tier() > Tier::Ask
+            {
+                return None;
+            }
+            Some(mode)
         }
         Provider::Codex => {
             if switch(&["--yolo", "--dangerously-bypass-approvals-and-sandbox"]) {
