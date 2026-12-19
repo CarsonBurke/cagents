@@ -23,7 +23,10 @@ use crate::{
         mailbox::{MAX_MESSAGE_BYTES, MAX_PENDING, MAX_WAIT_MS},
     },
     control::{ControlClient, ControlError, Hangup},
-    device_trust::{RELAY_WATCH, Relay, RelayReply, RelayedMail, SECRET_BYTES, peer_lineage},
+    device_trust::{
+        DeviceRelayStatus, RELAY_WATCH, Relay, RelayReply, RelayState, RelayedMail, SECRET_BYTES,
+        peer_lineage,
+    },
     host::{SharedHost, agent_execution::SharedRegistry, device_trust as trust, state::HostLock},
     model::{MessageId, TerminalId},
     terminal_ipc::{ProtocolError, ProtocolErrorCode},
@@ -46,6 +49,76 @@ const LAST_RETRY: Duration = Duration::from_secs(5 * 60);
 const UNSUPPORTED_RETRY: Duration = Duration::from_secs(60 * 60);
 /// The most of a relayed sender's title kept.
 const TITLE_CHARS: usize = 256;
+/// The most of a relay failure reason kept for status reporting.
+const REASON_CHARS: usize = 256;
+
+/// Strips ANSI escapes and control characters from a relay failure reason,
+/// collapses runs of whitespace to single spaces, and caps length so an
+/// untrusted peer or multiline SSH banner cannot bloat IPC status frames.
+fn sanitize_reason(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(REASON_CHARS));
+    let mut chars = raw.chars().peekable();
+    let mut count = 0usize;
+    let mut pending_space = false;
+    let mut truncated = false;
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_control() || ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if count + 1 >= REASON_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+            pending_space = false;
+        }
+        if count >= REASON_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    if truncated {
+        while out.ends_with(' ') {
+            out.pop();
+        }
+        out.push('…');
+    }
+    out
+}
 
 /// A relay for each device this computer's sessions may use.
 #[derive(Default)]
@@ -73,7 +146,6 @@ struct Control {
     changed: Condvar,
 }
 
-#[derive(Default)]
 struct ControlState {
     stopped: bool,
     kicked: bool,
@@ -82,6 +154,20 @@ struct ControlState {
     /// Sessions whose mail was left on the device because their local mailbox
     /// was at [`MAX_PENDING`], so delivery freeing room kicks this watcher.
     full: BTreeSet<Lineage>,
+    /// Current relay link state reported to `cagents device list` and the UI.
+    relay_state: RelayState,
+}
+
+impl Default for ControlState {
+    fn default() -> Self {
+        Self {
+            stopped: false,
+            kicked: false,
+            hangup: None,
+            full: BTreeSet::new(),
+            relay_state: RelayState::Connecting,
+        }
+    }
 }
 
 impl Control {
@@ -105,10 +191,15 @@ impl Control {
         let mut state = self.state();
         state.kicked = true;
         state.full.clear();
+        state.relay_state = RelayState::Connecting;
         if let Some(hangup) = &state.hangup {
             hangup.hang_up();
         }
         self.changed.notify_all();
+    }
+
+    fn set_relay_state(&self, relay_state: RelayState) {
+        self.state().relay_state = relay_state;
     }
 
     fn set_full(&self, full: BTreeSet<Lineage>) {
@@ -134,6 +225,7 @@ impl Control {
         let mut state = self.state();
         if state.hangup.is_none() {
             state.kicked = true;
+            state.relay_state = RelayState::Connecting;
             self.changed.notify_all();
         }
     }
@@ -142,11 +234,21 @@ impl Control {
         self.state().stopped
     }
 
-    /// Waits `pause`, or until kicked; `false` once stopped.
-    fn pause(&self, pause: Duration) -> bool {
+    /// Records `next_state` unless stopped or already kicked, then waits
+    /// `pause` or until kicked; returns `false` once stopped.
+    fn pause_in_state(&self, pause: Duration, next_state: RelayState) -> bool {
+        let mut state = self.state();
+        if state.stopped {
+            return false;
+        }
+        if state.kicked {
+            state.kicked = false;
+            return true;
+        }
+        state.relay_state = next_state;
         let (mut state, _) = self
             .changed
-            .wait_timeout_while(self.state(), pause, |state| !state.stopped && !state.kicked)
+            .wait_timeout_while(state, pause, |state| !state.stopped && !state.kicked)
             .unwrap_or_else(|p| p.into_inner());
         state.kicked = false;
         !state.stopped
@@ -275,6 +377,25 @@ impl Relays {
         }
     }
 
+    /// Current relay link state for each active device watcher, sorted by name.
+    pub(super) fn statuses(&self) -> Vec<DeviceRelayStatus> {
+        let state = self.state();
+        state
+            .watchers
+            .iter()
+            .filter_map(|(device, watcher)| {
+                if watcher.thread.is_finished() {
+                    return None;
+                }
+                let control = watcher.control.state();
+                (!control.stopped).then(|| DeviceRelayStatus {
+                    device: device.clone(),
+                    state: control.relay_state.clone(),
+                })
+            })
+            .collect()
+    }
+
     /// Stops every relay. One still reaching its device, which nothing can
     /// interrupt, ends once it has; it takes no mail after this.
     pub(super) fn stop(&self) {
@@ -393,6 +514,7 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
             Ok(())
         });
         let ended = connected.and_then(|(mut client, link)| {
+            control.set_relay_state(RelayState::Connected);
             if said.take().is_some() {
                 tracing::info!(%device, "relaying mail from the device again");
             }
@@ -425,21 +547,27 @@ fn watch(device: &str, control: &Control, host: &Weak<HostLock>, registry: &Shar
         };
         // Ended to be made again at once, which is no failure.
         if kicked {
+            control.set_relay_state(RelayState::Connecting);
             continue;
         }
-        let reason = failure.to_string();
+        let reason = sanitize_reason(&failure.to_string());
         if said.as_ref() != Some(&reason) {
             tracing::warn!(%device, error = %reason, "cannot relay mail from the device");
-            said = Some(reason);
+            said = Some(reason.clone());
         }
-        let pause = match failure {
-            Failure::Unsupported => UNSUPPORTED_RETRY,
-            Failure::Failed(_) | Failure::Refused(_) => FIRST_RETRY
-                .saturating_mul(1 << failures.min(8))
-                .min(LAST_RETRY),
+        let (pause, next_state) = match failure {
+            Failure::Unsupported => (UNSUPPORTED_RETRY, RelayState::NeedsUpdate),
+            Failure::Failed(_) | Failure::Refused(_) => (
+                FIRST_RETRY
+                    .saturating_mul(1 << failures.min(8))
+                    .min(LAST_RETRY),
+                RelayState::BackingOff { reason },
+            ),
         };
         failures = failures.saturating_add(1);
-        if !control.pause(pause) {
+        // Natural retry wakeups keep `BackingOff` / `NeedsUpdate` until `prove`
+        // succeeds, preserving error context and avoiding hourly flicker.
+        if !control.pause_in_state(pause, next_state) {
             return;
         }
     }
@@ -784,6 +912,13 @@ fn built_delivery(
         recipient: None,
         taken: None,
     }
+}
+
+/// Current mail-relay state for each linked device whose agents are allowed.
+pub(in crate::host) fn relay_statuses(host: &SharedHost) -> Vec<DeviceRelayStatus> {
+    super::courier_handle(host)
+        .map(|courier| courier.0.devices.statuses())
+        .unwrap_or_default()
 }
 
 /// Relays mail from each device a person allows sessions here to use, as
@@ -1248,5 +1383,111 @@ mod tests {
         // Non-waiting replies do not require a local write.
         let non_waiting = make(None);
         assert!(!non_waiting.needs_record());
+    }
+
+    #[test]
+    fn relay_statuses_reports_active_watcher_states_and_skips_stopped() {
+        let relays = Relays::default();
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let rx = Arc::new(Mutex::new(rx));
+        let spawn_live = |rx: Arc<Mutex<std::sync::mpsc::Receiver<()>>>| {
+            std::thread::spawn(move || {
+                let _ = rx.lock().unwrap().recv();
+            })
+        };
+
+        let c_connected = Arc::new(Control::default());
+        c_connected.set_relay_state(RelayState::Connected);
+        let c_backoff = Arc::new(Control::default());
+        c_backoff.set_relay_state(RelayState::BackingOff {
+            reason: "timeout".into(),
+        });
+        let c_update = Arc::new(Control::default());
+        c_update.set_relay_state(RelayState::NeedsUpdate);
+        let c_stopped = Arc::new(Control::default());
+        c_stopped.stop();
+
+        {
+            let mut state = relays.state();
+            state.watchers.insert(
+                "buildbox".into(),
+                Watcher {
+                    control: c_connected.clone(),
+                    thread: spawn_live(rx.clone()),
+                },
+            );
+            state.watchers.insert(
+                "lab".into(),
+                Watcher {
+                    control: c_backoff.clone(),
+                    thread: spawn_live(rx.clone()),
+                },
+            );
+            state.watchers.insert(
+                "legacy".into(),
+                Watcher {
+                    control: c_update.clone(),
+                    thread: spawn_live(rx.clone()),
+                },
+            );
+            state.watchers.insert(
+                "removed".into(),
+                Watcher {
+                    control: c_stopped,
+                    thread: spawn_live(rx.clone()),
+                },
+            );
+        }
+
+        assert_eq!(
+            relays.statuses(),
+            vec![
+                DeviceRelayStatus {
+                    device: "buildbox".into(),
+                    state: RelayState::Connected,
+                },
+                DeviceRelayStatus {
+                    device: "lab".into(),
+                    state: RelayState::BackingOff {
+                        reason: "timeout".into(),
+                    },
+                },
+                DeviceRelayStatus {
+                    device: "legacy".into(),
+                    state: RelayState::NeedsUpdate,
+                },
+            ]
+        );
+
+        // Kicking a watcher transitions it back to Connecting.
+        c_backoff.kick();
+        assert_eq!(c_backoff.state().relay_state, RelayState::Connecting);
+
+        // If a kick races in before `pause_in_state`, it must not overwrite
+        // `Connecting` with the prior failure's state.
+        assert!(c_backoff.pause_in_state(
+            Duration::from_secs(60),
+            RelayState::BackingOff {
+                reason: "stale failure".into(),
+            },
+        ));
+        assert_eq!(c_backoff.state().relay_state, RelayState::Connecting);
+
+        drop(tx);
+        relays.stop();
+    }
+
+    #[test]
+    fn sanitize_reason_strips_escapes_collapses_lines_and_bounds_length() {
+        let noisy = "\x1b[31mssh: connect failed\x1b[0m\r\n\tBanner line\x1b]0;title\x07  two\n";
+        assert_eq!(
+            sanitize_reason(noisy),
+            "ssh: connect failed Banner line two"
+        );
+
+        let huge = "a".repeat(REASON_CHARS + 50);
+        let bounded = sanitize_reason(&huge);
+        assert!(bounded.ends_with('…'));
+        assert_eq!(bounded.chars().count(), REASON_CHARS + 1);
     }
 }

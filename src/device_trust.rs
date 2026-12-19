@@ -345,6 +345,29 @@ pub struct RelayedMail {
     pub waiting_ms: Option<u64>,
 }
 
+/// Requests this computer's current mail-relay state for each device whose
+/// agents are allowed (`device.relay_status.v1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStatuses;
+
+/// This computer's current mail-relay link state for one saved device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRelayStatus {
+    pub device: String,
+    pub state: RelayState,
+}
+
+/// Whether this computer's daemon is currently relaying mail from a linked
+/// device, reconnecting after a failure, or waiting for the device to update
+/// to a version with relay support.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RelayState {
+    Connecting,
+    Connected,
+    BackingOff { reason: String },
+    NeedsUpdate,
+}
+
 /// The lineage a peer's session has on the device. It is derived from both,
 /// so no peer can name a lineage of the device's own or of another peer.
 pub fn peer_lineage(peer: uuid::Uuid, lineage: Lineage) -> Lineage {

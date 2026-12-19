@@ -2,7 +2,7 @@
 //! whether sessions here may use them. See [`cagents::device_trust`].
 
 use super::*;
-use cagents::device_trust::{LinkKey, LinkStatus, Reply, Request};
+use cagents::device_trust::{DeviceRelayStatus, LinkKey, LinkStatus, RelayState, Reply, Request};
 
 use cagents::control::grammar::devices::*;
 
@@ -37,7 +37,15 @@ pub(super) fn execute(command: DeviceCommand) -> Result<CommandOutput, AppError>
     let mut local = control_daemon_client()?;
     let mut trust = |request| local.device_trust(request).map_err(protocol_error);
     match command {
-        DeviceCommand::List => list(&trust(Request::Links)?),
+        DeviceCommand::List => {
+            let links = trust(Request::Links)?;
+            let relay = local
+                .device_relay_statuses()
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            list(&links, &relay)
+        }
         DeviceCommand::Link { name, allow_agents } => {
             let device = saved(&name)?;
             let peer = link_peer(&links(trust(Request::Links)?), &name);
@@ -374,50 +382,102 @@ fn label() -> String {
         .map_or_else(|| "another computer".into(), str::to_owned)
 }
 
-fn list(reply: &Reply) -> Result<CommandOutput, AppError> {
+const CLI_REASON_CHARS: usize = 72;
+
+fn relay_label(state: &RelayState) -> std::borrow::Cow<'static, str> {
+    match state {
+        RelayState::Connecting => "connecting".into(),
+        RelayState::Connected => "connected".into(),
+        RelayState::BackingOff { reason } => {
+            let trimmed: String = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+            if trimmed.is_empty() {
+                "backing off".into()
+            } else if trimmed.chars().count() > CLI_REASON_CHARS {
+                let short: String = trimmed.chars().take(CLI_REASON_CHARS).collect();
+                format!("backing off ({}…)", short.trim_end()).into()
+            } else {
+                format!("backing off ({trimmed})").into()
+            }
+        }
+        RelayState::NeedsUpdate => "waiting for update".into(),
+    }
+}
+
+fn relay_json_state(state: &RelayState) -> &'static str {
+    match state {
+        RelayState::Connecting => "connecting",
+        RelayState::Connected => "connected",
+        RelayState::BackingOff { .. } => "backing_off",
+        RelayState::NeedsUpdate => "needs_update",
+    }
+}
+
+fn list(reply: &Reply, relay: &[DeviceRelayStatus]) -> Result<CommandOutput, AppError> {
     let Reply::Links(links) = reply else {
         return Err(AppError::new("device", "unexpected reply to listing links"));
     };
     let devices = cagents::device::list().map_err(|error| AppError::new("device", error))?;
+    Ok(format_device_list(&devices, links, relay))
+}
+
+fn format_device_list(
+    devices: &[cagents::device::Device],
+    links: &[LinkStatus],
+    relay: &[DeviceRelayStatus],
+) -> CommandOutput {
     let rows: Vec<Value> = devices
         .iter()
         .map(|device| {
             let link = links.iter().find(|link| link.device == device.name);
-            json!({
+            let relay_state = link
+                .filter(|link| link.agents_allowed)
+                .and_then(|_| relay.iter().find(|entry| entry.device == device.name))
+                .map(|entry| &entry.state);
+            let mut row = json!({
                 "name": device.name,
                 "host": device.host,
                 "linked": link.is_some(),
                 "agents_allowed": link.is_some_and(|link| link.agents_allowed),
-            })
+                "relay": relay_state.map(relay_json_state),
+            });
+            if let Some(RelayState::BackingOff { reason }) = relay_state {
+                row["relay_error"] = json!(reason);
+            }
+            row
         })
         .collect();
     let human = if devices.is_empty() {
         "No saved devices. Add one with Connect to a device… in the app.".to_owned()
     } else {
         let mut lines = vec![format!(
-            "{:<16}  {:<24}  {}",
-            "DEVICE", "SSH HOST", "AGENTS"
+            "{:<16}  {:<24}  {:<12}  {}",
+            "DEVICE", "SSH HOST", "AGENTS", "RELAY"
         )];
-        for device in &devices {
+        for device in devices {
             let link = links.iter().find(|link| link.device == device.name);
+            let relay_state = link
+                .filter(|link| link.agents_allowed)
+                .and_then(|_| relay.iter().find(|entry| entry.device == device.name))
+                .map(|entry| &entry.state);
             lines.push(format!(
-                "{:<16}  {:<24}  {}",
+                "{:<16}  {:<24}  {:<12}  {}",
                 device.name,
                 device.host,
                 match link {
                     None => "not linked",
                     Some(link) if link.agents_allowed => "allowed",
                     Some(_) => "not allowed",
-                }
+                },
+                relay_state.map_or_else(|| "-".into(), relay_label),
             ));
         }
         lines.join("\n")
     };
-    Ok(CommandOutput {
+    CommandOutput {
         command: "device.list",
         data: json!({ "devices": rows }),
         human,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -437,5 +497,72 @@ mod tests {
         let fresh = link_peer(&links, "devx");
         assert!(links.iter().all(|link| link.peer != fresh));
         assert_ne!(fresh, link_peer(&links, "devx"));
+    }
+
+    #[test]
+    fn device_list_formats_relay_states_in_human_and_json_output() {
+        let device = |name: &str, host: &str| cagents::device::Device {
+            name: name.into(),
+            host: host.into(),
+            executable: String::new(),
+        };
+        let link = |name: &str, agents_allowed: bool| LinkStatus {
+            device: name.into(),
+            peer: uuid::Uuid::new_v4(),
+            agents_allowed,
+            linked_at: 0,
+        };
+        let devices = vec![
+            device("buildbox", "build.example"),
+            device("lab", "lab.example"),
+            device("legacy", "legacy.example"),
+            device("denied", "denied.example"),
+            device("plain", "plain.example"),
+        ];
+        let links = vec![
+            link("buildbox", true),
+            link("lab", true),
+            link("legacy", true),
+            link("denied", false),
+        ];
+        let relay = vec![
+            DeviceRelayStatus {
+                device: "buildbox".into(),
+                state: RelayState::Connected,
+            },
+            DeviceRelayStatus {
+                device: "lab".into(),
+                state: RelayState::BackingOff {
+                    reason: "connection refused".into(),
+                },
+            },
+            DeviceRelayStatus {
+                device: "legacy".into(),
+                state: RelayState::NeedsUpdate,
+            },
+            DeviceRelayStatus {
+                device: "denied".into(),
+                state: RelayState::Connected,
+            },
+        ];
+
+        let out = format_device_list(&devices, &links, &relay);
+        assert!(out.human.contains("RELAY"), "{}", out.human);
+        assert!(out.human.contains("connected"), "{}", out.human);
+        assert!(
+            out.human.contains("backing off (connection refused)"),
+            "{}",
+            out.human
+        );
+        assert!(out.human.contains("waiting for update"), "{}", out.human);
+
+        let rows = out.data["devices"].as_array().unwrap();
+        assert_eq!(rows[0]["relay"], "connected");
+        assert!(rows[0].get("relay_error").is_none());
+        assert_eq!(rows[1]["relay"], "backing_off");
+        assert_eq!(rows[1]["relay_error"], "connection refused");
+        assert_eq!(rows[2]["relay"], "needs_update");
+        assert!(rows[3]["relay"].is_null());
+        assert!(rows[4]["relay"].is_null());
     }
 }

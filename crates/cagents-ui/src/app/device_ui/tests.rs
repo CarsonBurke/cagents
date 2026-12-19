@@ -5723,6 +5723,91 @@ fn dismissing_the_device_menu_returns_to_its_control() {
     assert_eq!(task_focuses(task, &control), (false, true), "outside");
 }
 
+#[test]
+fn relay_statuses_update_device_menu_without_closing_it() {
+    use crate::device_trust::RelayState;
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    app.device_ui.set_devices(vec![
+        crate::device::Device {
+            name: "buildbox".into(),
+            host: "build.example".into(),
+            executable: String::new(),
+        },
+        crate::device::Device {
+            name: "lab".into(),
+            host: "marvin@lab-gpu-01.internal.example".into(),
+            executable: String::new(),
+        },
+        crate::device::Device {
+            name: "legacy".into(),
+            host: "legacy.example".into(),
+            executable: String::new(),
+        },
+    ]);
+    drop(app.update_device(Action::Menu(true)));
+    assert!(app.device_menu_open());
+    let generation = app.device_ui.relay_status_generation;
+
+    let statuses = BTreeMap::from([
+        ("buildbox".into(), RelayState::Connected),
+        (
+            "lab".into(),
+            RelayState::BackingOff {
+                reason: "connection refused".into(),
+            },
+        ),
+        ("legacy".into(), RelayState::NeedsUpdate),
+    ]);
+    // Stale responses from an earlier menu open must be ignored.
+    drop(app.update_device(Action::RelayStatusesLoaded {
+        generation: generation.wrapping_sub(1),
+        statuses: BTreeMap::from([("buildbox".into(), RelayState::Connecting)]),
+    }));
+    assert!(app.device_ui.relay_statuses.is_empty());
+
+    drop(app.update_device(Action::RelayStatusesLoaded {
+        generation,
+        statuses: statuses.clone(),
+    }));
+    assert!(
+        app.device_menu_open(),
+        "loading relay statuses must not close the open device menu"
+    );
+    assert_eq!(app.device_ui.relay_statuses, statuses);
+    assert_eq!(
+        relay_state_caption(&RelayState::Connected),
+        "Relay connected"
+    );
+    assert_eq!(
+        relay_state_caption(&RelayState::Connecting),
+        "Relay connecting…"
+    );
+    assert_eq!(
+        relay_state_caption(&RelayState::BackingOff {
+            reason: "err".into()
+        }),
+        "Relay retrying"
+    );
+    assert_eq!(
+        relay_state_caption(&RelayState::NeedsUpdate),
+        "Device needs update"
+    );
+    assert_eq!(
+        relay_state_detail(&RelayState::BackingOff {
+            reason: "connection refused".into(),
+        })
+        .as_deref(),
+        Some("Relay failed: connection refused")
+    );
+    assert_eq!(
+        relay_state_detail(&RelayState::NeedsUpdate).as_deref(),
+        Some("Update cagents on this device to relay agent mail")
+    );
+    assert_eq!(relay_state_detail(&RelayState::Connected), None);
+    // Smoke-build the popover view tree with all states populated.
+    let _ = app.device_popover();
+}
+
 fn disconnected(detail: &str) -> ReadFailure {
     ReadFailure::Disconnected {
         device: "amd".into(),

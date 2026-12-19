@@ -3503,6 +3503,23 @@ impl ControlClient {
         self.request_named_until(request, deadline)
     }
 
+    /// Reads this daemon's current mail-relay state for each linked device
+    /// whose agents are allowed, or `None` when the daemon predates the query.
+    pub fn device_relay_statuses(
+        &mut self,
+    ) -> Result<Option<Vec<crate::device_trust::DeviceRelayStatus>>, ControlError> {
+        self.request_named(crate::device_trust::RelayStatuses)
+    }
+
+    /// Reads this daemon's current mail-relay state, failing if the daemon does
+    /// not answer before `deadline`.
+    pub fn device_relay_statuses_before(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Option<Vec<crate::device_trust::DeviceRelayStatus>>, ControlError> {
+        self.request_named_until(crate::device_trust::RelayStatuses, deadline)
+    }
+
     /// A person's request about this daemon's device links and peers.
     pub fn device_trust(
         &mut self,

@@ -331,6 +331,13 @@ impl Operation for crate::device_trust::Relay {
     type Reply = crate::device_trust::RelayReply;
 }
 
+/// Lists this computer's current mail-relay link states for linked devices:
+/// see [`crate::device_trust::RelayStatuses`].
+impl Operation for crate::device_trust::RelayStatuses {
+    const CAPABILITY: Capability = Capability::DeviceRelayStatus;
+    type Reply = Vec<crate::device_trust::DeviceRelayStatus>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateRevision;
 
@@ -1498,6 +1505,60 @@ mod tests {
             assert_eq!(encoded, vec![3, wire_index, 1]);
             assert_eq!(postcard::from_bytes::<RelayReply>(&encoded).unwrap(), reply);
         }
+    }
+
+    #[test]
+    fn device_relay_status_frames_match_the_recording() {
+        use crate::device_trust::{DeviceRelayStatus, RelayState, RelayStatuses};
+        use std::fmt::Write as _;
+
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/device.relay_status.v1.json"
+        ))
+        .unwrap();
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = RelayStatuses::CAPABILITY;
+        assert_eq!(fixture["feature"], feature.name());
+        let statuses = vec![
+            DeviceRelayStatus {
+                device: "buildbox".into(),
+                state: RelayState::Connected,
+            },
+            DeviceRelayStatus {
+                device: "lab".into(),
+                state: RelayState::BackingOff {
+                    reason: "connection refused".into(),
+                },
+            },
+            DeviceRelayStatus {
+                device: "legacy".into(),
+                state: RelayState::NeedsUpdate,
+            },
+            DeviceRelayStatus {
+                device: "starting".into(),
+                state: RelayState::Connecting,
+            },
+        ];
+        let sent = NamedEnvelope::new(311, 42, proof.clone(), feature, RelayStatuses).unwrap();
+        let answered =
+            NamedEnvelope::new(311, 42, proof.clone(), feature, statuses.clone()).unwrap();
+        for (name, envelope) in [("request", &sent), ("response", &answered)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            let mut hex = String::new();
+            for byte in bytes {
+                write!(hex, "{byte:02x}").unwrap();
+            }
+            assert_eq!(hex, fixture[name].as_str().unwrap(), "{name}");
+        }
+        assert_eq!(
+            answered.decode_payload::<Vec<DeviceRelayStatus>>().unwrap(),
+            statuses
+        );
     }
 
     #[test]

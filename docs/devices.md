@@ -346,7 +346,7 @@ there.
 
 | Command | What it does |
 | --- | --- |
-| `cagents device list` | Saved devices, whether each is linked, and whether agents here may use it. |
+| `cagents device list` | Saved devices, whether each is linked, whether agents here may use it, and each mail relay's link state (`connected`, `connecting`, `backing off (<reason>)`, or `waiting for update`). |
 | `cagents device link NAME [--allow-agents]` | Links a saved device. Linking again replaces its key; the agents sessions here started on the device stay theirs. |
 | `cagents device allow-agents NAME` | Lets sessions on this computer use a linked device. |
 | `cagents device deny-agents NAME` | Stops them. Agents they already started there keep running. |

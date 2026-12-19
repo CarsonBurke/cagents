@@ -152,6 +152,10 @@ pub(super) struct State {
     pub(super) notice: Option<String>,
     pub devices: Vec<String>,
     device_hosts: BTreeMap<String, String>,
+    /// Current mail-relay state for linked remote devices, refreshed from this
+    /// computer's daemon when the device menu opens.
+    relay_statuses: BTreeMap<String, crate::device_trust::RelayState>,
+    relay_status_generation: u64,
     /// The dialog is choosing a project folder rather than browsing.
     choosing: bool,
     /// A chosen project's key and folder, entered once its checkouts load.
@@ -549,6 +553,8 @@ impl Default for State {
                 .into_iter()
                 .map(|device| (device.name, device.host))
                 .collect(),
+            relay_statuses: BTreeMap::new(),
+            relay_status_generation: 0,
             choosing: false,
             entering: None,
             held_project_discovery: None,
@@ -1708,6 +1714,16 @@ impl Cagents {
         if matches!(action, Action::OpenProject) && self.refuse_workspace_write() {
             return Task::none();
         }
+        if let Action::RelayStatusesLoaded {
+            generation,
+            statuses,
+        } = action
+        {
+            if generation == self.device_ui.relay_status_generation {
+                self.device_ui.relay_statuses = statuses;
+            }
+            return Task::none();
+        }
         if let Action::Menu(open) = action {
             if !(open && self.settings.show_status_bar && !self.modal_is_open()) {
                 self.chrome_ui.close_popup(chrome_ui::Popup::Device);
@@ -1722,7 +1738,11 @@ impl Cagents {
                 }
                 Err(error) => self.status = Some(TransientNotice::warning(error.to_string())),
             }
-            return self.open_chrome_popup(chrome_ui::Popup::Device);
+            self.device_ui.relay_status_generation =
+                self.device_ui.relay_status_generation.wrapping_add(1);
+            let open_task = self.open_chrome_popup(chrome_ui::Popup::Device);
+            let relay_task = load_local_relay_statuses(self.device_ui.relay_status_generation);
+            return Task::batch([open_task, relay_task]);
         }
         self.chrome_ui.close_popup(chrome_ui::Popup::Device);
         if self.device_ui.busy
@@ -1803,7 +1823,9 @@ impl Cagents {
             self.device_ui.comparison = None;
         }
         let operation = match action {
-            Action::Menu(_) => unreachable!("device menu handled above"),
+            Action::Menu(_) | Action::RelayStatusesLoaded { .. } => {
+                unreachable!("device menu handled above")
+            }
             Action::FilesScrolled { .. } => unreachable!("file viewport handled above"),
             Action::FinishSwitch => return self.finish_device_switch(),
             Action::KeepBothWindows => {
@@ -3412,28 +3434,39 @@ impl Cagents {
             .map(|(index, name)| {
                 let label = device_label(name);
                 let current = name == selected;
-                let (icon, detail) = if name == "local" {
-                    (Icon::Display, "This computer")
+                let (icon, detail, relay_note, relay_tip) = if name == "local" {
+                    (Icon::Display, "This computer".to_owned(), None, None)
                 } else {
-                    (
-                        Icon::Server,
-                        self.device_ui
-                            .device_hosts
-                            .get(name)
-                            .map_or("SSH device", String::as_str),
-                    )
+                    let host = self
+                        .device_ui
+                        .device_hosts
+                        .get(name)
+                        .map_or("SSH device", String::as_str);
+                    let relay_state = self.device_ui.relay_statuses.get(name);
+                    let relay_note = relay_state.map(relay_state_caption);
+                    let relay_tip = relay_state.and_then(relay_state_detail);
+                    // Place relay state before the SSH host so long hostnames
+                    // fade on the right without clipping the live link state.
+                    let detail = match relay_note {
+                        Some(note) => format!("{note} · {host}"),
+                        None => host.to_owned(),
+                    };
+                    (Icon::Server, detail, relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.
+                let row_name = match (current, relay_note) {
+                    (true, Some(note)) => format!("{label}, open in this window, {note}"),
+                    (true, None) => format!("{label}, open in this window"),
+                    (false, Some(note)) => format!("Switch this window to {label}, {note}"),
+                    (false, None) => format!("Switch this window to {label}"),
+                };
                 let mut row = crate::ui_controls::list_row(Some(icon), label)
                     .caption(detail)
                     .menu()
                     .selected(current)
-                    .name(if current {
-                        format!("{label}, open in this window")
-                    } else {
-                        format!("Switch this window to {label}")
-                    })
+                    .name(row_name)
+                    .description_maybe(relay_tip.clone())
                     // Pressing the open device changes nothing, but the row
                     // stays live, so the device this window works on never
                     // looks unavailable.
@@ -3449,12 +3482,16 @@ impl Cagents {
                             }))),
                     );
                 }
+                let row_element: Element<'_, Message> = match relay_tip {
+                    Some(tip) => crate::interaction::tooltip(row, tip),
+                    None => row.into(),
+                };
                 let pop_out = crate::ui_controls::icon_button(
                     Icon::PopOut,
                     format!("Open {label} in a new window"),
                 )
                 .on_press_maybe(enabled.then(|| Message::Device(Action::OpenDeviceWindow(index))));
-                widget::row::with_children(vec![row.into(), pop_out.into()])
+                widget::row::with_children(vec![row_element, pop_out.into()])
                     .align_y(Alignment::Center)
                     .spacing(space::XXS)
                     .into()
@@ -4278,6 +4315,63 @@ const WORKTREE_BRANCH_ID: &str = "device.worktree.branch";
 /// The focus identity of the field naming the directory the dialog lists.
 pub(super) const DIRECTORY_ID: &str = "device.directory";
 const CHOOSER_FOLDER_ID: &str = "device.project-chooser.folder";
+
+fn relay_state_caption(state: &crate::device_trust::RelayState) -> &'static str {
+    use crate::device_trust::RelayState;
+    match state {
+        RelayState::Connecting => "Relay connecting…",
+        RelayState::Connected => "Relay connected",
+        RelayState::BackingOff { .. } => "Relay retrying",
+        RelayState::NeedsUpdate => "Device needs update",
+    }
+}
+
+fn relay_state_detail(state: &crate::device_trust::RelayState) -> Option<String> {
+    use crate::device_trust::RelayState;
+    match state {
+        RelayState::BackingOff { reason } if !reason.trim().is_empty() => {
+            Some(format!("Relay failed: {}", reason.trim()))
+        }
+        RelayState::NeedsUpdate => Some("Update cagents on this device to relay agent mail".into()),
+        _ => None,
+    }
+}
+
+/// Reads current mail-relay link states from this computer's local daemon
+/// (even when this window is viewing a remote device) off the UI thread.
+fn load_local_relay_statuses(generation: u64) -> Task<Message> {
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let Ok(socket) = crate::device::DeviceEndpoint::LOCAL.existing_socket_path() else {
+                    return BTreeMap::new();
+                };
+                let deadline = Instant::now() + Duration::from_secs(2);
+                let Ok(mut client) =
+                    crate::control::ControlClient::connect_before(&socket, deadline)
+                else {
+                    return BTreeMap::new();
+                };
+                client
+                    .device_relay_statuses_before(deadline)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|entry| (entry.device, entry.state))
+                    .collect::<BTreeMap<_, _>>()
+            })
+            .await
+            .unwrap_or_default()
+        },
+        move |statuses| {
+            cosmic::Action::App(Message::Device(Action::RelayStatusesLoaded {
+                generation,
+                statuses,
+            }))
+        },
+    )
+}
 
 #[cfg(test)]
 mod change_pane_integration;

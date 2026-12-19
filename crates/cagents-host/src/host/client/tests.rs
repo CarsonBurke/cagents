@@ -6913,3 +6913,83 @@ fn only_a_live_agent_session_shows_a_page() {
     serve(peer, 1, Arc::clone(&host));
     window.join().unwrap();
 }
+
+#[test]
+fn device_relay_statuses_requires_negotiation_and_person_standing() {
+    use crate::{
+        agent_execution::{Authority, Lineage},
+        control::{ControlClient, ControlError},
+        device_trust::RelayStatuses,
+        terminal_ipc::{capabilities::Capability, named::NamedEnvelope, read_frame, write_frame},
+    };
+
+    let (proof, host) = panic_test_host("named-device-relay-statuses");
+
+    // 1. An unnegotiated connection (older client) is refused.
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT)).unwrap();
+    let daemon = thread::spawn({
+        let host = Arc::clone(&host);
+        move || serve(peer, 1, host)
+    });
+    write_frame(
+        &mut stream,
+        &ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    let _: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    let named = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        2,
+        proof,
+        Capability::DeviceRelayStatus,
+        RelayStatuses,
+    )
+    .unwrap();
+    write_frame(&mut stream, &named.wire()).unwrap();
+    let refusal: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert_eq!(refusal.request_id, Some(2));
+    assert!(matches!(
+        refusal.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+    ));
+    drop(stream);
+    daemon.join().unwrap();
+
+    // 2. A negotiated person connection succeeds.
+    let (client, peer) = UnixStream::pair().unwrap();
+    let person = thread::spawn(move || {
+        let mut client = ControlClient::from_stream(client).unwrap();
+        let statuses = client.device_relay_statuses().unwrap();
+        assert_eq!(statuses, Some(Vec::new()));
+    });
+    serve(peer, 2, Arc::clone(&host));
+    person.join().unwrap();
+
+    // 3. An agent session's connection is refused with PermissionDenied.
+    host.client_standing()
+        .bind_agent(3, Lineage(TerminalId::new()), Authority::default())
+        .unwrap();
+    let (client, peer) = UnixStream::pair().unwrap();
+    let agent = thread::spawn(move || {
+        let mut client = ControlClient::from_stream(client).unwrap();
+        let error = client.device_relay_statuses().unwrap_err();
+        assert!(matches!(
+            error,
+            ControlError::Remote {
+                code: ProtocolErrorCode::PermissionDenied,
+                ..
+            }
+        ));
+    });
+    serve(peer, 3, Arc::clone(&host));
+    agent.join().unwrap();
+}
