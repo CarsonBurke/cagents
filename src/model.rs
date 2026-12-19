@@ -1429,7 +1429,7 @@ pub struct RepositoryView {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LineReveal {
     /// Counted from 1.
-    pub line: std::num::NonZeroU32,
+    pub line: u32,
     pub request: uuid::Uuid,
 }
 

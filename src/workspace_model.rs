@@ -343,7 +343,7 @@ pub struct FileOpen {
     /// worktree, as its real path, past any symbolic link, lies.
     pub path: PathBuf,
     /// The line to show, counted from 1.
-    pub line: Option<std::num::NonZeroU32>,
+    pub line: Option<u32>,
     /// The channel to open it in; `None` is the one showing the caller's
     /// own pane.
     pub channel: Option<ChannelId>,

@@ -282,7 +282,7 @@ fn open_file(
     target: cagents::control::grammar::FileTarget,
     channel: Option<ChannelId>,
 ) -> Result<CommandOutput, AppError> {
-    let line = target.line;
+    let line = target.line.map(std::num::NonZeroU32::get);
     let opened = client
         .open_file(cagents::workspace_model::FileOpen {
             path: here.join(&target.path),
@@ -579,8 +579,8 @@ mod tests {
     use cagents::{
         agent::Provider,
         agent_execution::{Agent, HostedSession, Origin, Spec, Surface, Target},
-        model::{AgentId, BootId, HostIncarnation, HostSessionId},
         control::grammar::FileTarget,
+        model::{AgentId, BootId, HostIncarnation, HostSessionId},
         terminal::ipc::ProtocolError,
     };
 
@@ -1521,7 +1521,11 @@ mod tests {
         let target = |arguments: &[&str]| match parse(arguments).unwrap().command {
             TopCommand::Pane {
                 command: PaneCommand::Open { target, channel },
-            } => (target.path, target.line.map(std::num::NonZeroU32::get), channel),
+            } => (
+                target.path,
+                target.line.map(std::num::NonZeroU32::get),
+                channel,
+            ),
             other => panic!("not a pane open: {other:?}"),
         };
         assert_eq!(
@@ -1566,7 +1570,7 @@ mod tests {
             move |request| match request {
                 ClientRequest::OpenFile(request) => {
                     assert_eq!(request.path, std::path::Path::new("/repo/src/lib.rs"));
-                    assert_eq!(request.line.map(std::num::NonZeroU32::get), Some(120));
+                    assert_eq!(request.line, Some(120));
                     assert_eq!(request.channel, None);
                     file_opened(&served, to, true)
                 }
@@ -1612,10 +1616,7 @@ mod tests {
         );
 
         let served = model.clone();
-        let (mut client, server) = serve(
-            move |_| file_opened(&served, to, true),
-            1,
-        );
+        let (mut client, server) = serve(move |_| file_opened(&served, to, true), 1);
         let target = FileTarget {
             path: "/repo/src/lib.rs".into(),
             line: None,

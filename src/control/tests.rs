@@ -3837,3 +3837,40 @@ fn an_untagged_daemon_error_fails_the_pending_request_with_its_reason() {
     ));
     server.join().unwrap();
 }
+
+#[test]
+fn an_older_daemon_is_sent_no_file_to_open() {
+    let protocol = terminal::ipc::FILE_OPENS - 1;
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let connect: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        assert!(matches!(connect.request, ClientRequest::Connect { .. }));
+        let pinned = proof("session", "boot", "incarnation");
+        let mut connected = connected_envelope(connect.request_id, pinned.clone(), pinned);
+        connected.version = protocol;
+        write_frame(&mut server_stream, &connected).unwrap();
+        assert!(
+            read_frame::<ClientEnvelope>(&mut server_stream)
+                .unwrap()
+                .is_none(),
+            "a daemon that can't read the request is sent none"
+        );
+    });
+    let mut client = ControlClient::from_stream_at_source_protocol(
+        client_stream,
+        Instant::now() + Duration::from_secs(5),
+        protocol,
+    )
+    .unwrap();
+    let refused = client.open_file(crate::workspace_model::FileOpen {
+        path: "/repo/src/lib.rs".into(),
+        line: Some(3),
+        channel: None,
+    });
+    assert!(matches!(
+        refused,
+        Err(ControlError::UnsupportedVersion { actual }) if actual == protocol
+    ));
+    drop(client);
+    server.join().unwrap();
+}

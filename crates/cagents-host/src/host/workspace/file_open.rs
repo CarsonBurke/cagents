@@ -53,6 +53,9 @@ pub(in crate::host) fn open_file(
     if !request.path.is_absolute() {
         return Err(refused("Name the file by its absolute path"));
     }
+    if request.line == Some(0) {
+        return Err(refused("Line 0 doesn't exist; lines count from 1"));
+    }
     let mut conflicts = 0;
     loop {
         match open_once(host, origin, &mover, &request) {

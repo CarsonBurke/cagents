@@ -3113,6 +3113,12 @@ impl RepositoryRuntime {
         matches!(&self.document, DocumentState::Editable(document) if document.source != document.path)
     }
 
+    /// The fragment, such as `L12`, the document still loading will show.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pending_fragment(&self) -> Option<&str> {
+        self.pending_fragment.as_deref()
+    }
+
     pub fn preview_fragment(&mut self, card: CardId, fragment: &str) -> Task<RepositoryAction> {
         if matches!(self.document, DocumentState::Loading { .. }) {
             self.pending_fragment = Some(fragment.to_owned());

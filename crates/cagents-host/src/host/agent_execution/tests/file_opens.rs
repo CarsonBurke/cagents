@@ -13,7 +13,7 @@ use crate::{
         views::{Pane, Scope},
     },
 };
-use std::{num::NonZeroU32, path::Path};
+use std::path::Path;
 
 fn pane(kind: CardKind) -> Pane {
     Pane {
@@ -122,7 +122,7 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
             client,
             ClientRequest::OpenFile(FileOpen {
                 path: path.to_owned(),
-                line: line.map(|line| NonZeroU32::new(line).unwrap()),
+                line,
                 channel,
             }),
         )
@@ -191,7 +191,7 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     assert_eq!(view.worktree, project);
     assert_eq!(view.selected_file.as_deref(), Some(Path::new("src/lib.rs")));
     let first = view.reveal.expect("the line it was asked to show");
-    assert_eq!(first.line.get(), 12);
+    assert_eq!(first.line, 12);
     assert_eq!(strip(home), [own.id, lib.pane.id, limiteds.id]);
 
     // The next one opens after it, so they read left to right, and a path
@@ -210,10 +210,10 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     assert!(!again.opened);
     assert_eq!(again.pane.id, lib.pane.id);
     let second = editor(&again.pane).reveal.unwrap();
-    assert_eq!(second.line.get(), 12);
+    assert_eq!(second.line, 12);
     assert_ne!(second.request, first.request);
     let moved = open_as(AGENT, &project.join("src/lib.rs"), Some(40), None).unwrap();
-    assert_eq!(editor(&moved.pane).reveal.unwrap().line.get(), 40);
+    assert_eq!(editor(&moved.pane).reveal.unwrap().line, 40);
     // Without a line nothing changes.
     let before = model().sequence;
     let unchanged = open_as(AGENT, &project.join("src/lib.rs"), None, None).unwrap();
@@ -225,8 +225,14 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     // Only files inside the channel's worktree, by their real path.
     for (path, expected) in [
         (root.join("secret.txt"), "outside this channel's worktree"),
-        (project.join("escape.txt"), "outside this channel's worktree"),
-        (project.join("src/../../secret.txt"), "outside this channel's worktree"),
+        (
+            project.join("escape.txt"),
+            "outside this channel's worktree",
+        ),
+        (
+            project.join("src/../../secret.txt"),
+            "outside this channel's worktree",
+        ),
         (project.join("src"), "is a folder"),
         (project.join("src/missing.rs"), "There is no file at"),
         ("src/lib.rs".into(), "absolute path"),
@@ -237,6 +243,11 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
         );
         assert!(message.contains(expected), "{path:?}: {message}");
     }
+    let message = refused(
+        open_as(AGENT, &project.join("src/lib.rs"), Some(0), None),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(message.contains("lines count from 1"), "{message}");
     assert_eq!(strip(home).len(), 4);
 
     // Limited approvals open files only in a channel showing a pane the
@@ -270,7 +281,12 @@ fn agents_open_files_of_their_channel_beside_their_own_pane() {
     assert!(opened.opened);
     assert_eq!(strip(other), [elsewhere.pane.id, opened.pane.id]);
     let message = refused(
-        open_as(USER, &project.join("src/main.rs"), None, Some(ChannelId::new())),
+        open_as(
+            USER,
+            &project.join("src/main.rs"),
+            None,
+            Some(ChannelId::new()),
+        ),
         ProtocolErrorCode::InvalidRequest,
     );
     assert!(message.contains("No open channel"), "{message}");

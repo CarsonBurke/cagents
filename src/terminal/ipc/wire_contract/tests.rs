@@ -57,6 +57,52 @@ fn terminal_scheduled_time_round_trips_only_when_the_peer_supports_it() {
 }
 
 #[test]
+fn an_editor_panes_line_reaches_only_a_peer_that_reads_it() {
+    use crate::{
+        model::{CardId, CardKind, LineReveal, ProjectId, RepositoryView},
+        workspace_model::views::Pane,
+    };
+
+    let reveal = LineReveal {
+        line: 12,
+        request: uuid::Uuid::new_v4(),
+    };
+    let pane = Pane {
+        id: CardId::new(),
+        title: "lib.rs".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        kind: CardKind::Repository(RepositoryView {
+            project: ProjectId::from_uuid(uuid::Uuid::nil()),
+            repository: "/repo/.git".into(),
+            worktree: "/repo".into(),
+            selected_file: Some("src/lib.rs".into()),
+            reveal: Some(reveal),
+        }),
+        scope: None,
+    };
+    for protocol in [FILE_OPENS - 1, FILE_OPENS] {
+        // A pane is followed by other fields inside a view, so a misplaced
+        // trailing field shows in the value after it.
+        let bytes = encoding_for(protocol, || postcard::to_stdvec(&(&pane, 7u32))).unwrap();
+        let (actual, following): (Pane, u32) =
+            decoding_from(protocol, || postcard::from_bytes(&bytes)).unwrap();
+        assert_eq!(following, 7);
+        let mut expected = pane.clone();
+        if protocol < FILE_OPENS {
+            // An older window still opens the file, at its top.
+            let CardKind::Repository(view) = &mut expected.kind else {
+                unreachable!()
+            };
+            view.reveal = None;
+        }
+        assert_eq!(actual, expected, "protocol {protocol}");
+    }
+}
+
+#[test]
 fn workspace_delta_requests_and_receipts_round_trip_as_framed_messages() {
     use crate::{
         model::{CardId, ChannelId, HostSessionProof},
