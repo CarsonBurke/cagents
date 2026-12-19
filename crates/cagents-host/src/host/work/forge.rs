@@ -732,8 +732,10 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
     for (head, answer) in ask.into_iter().zip(answers) {
         let found = match answer {
             // The board counts an open pull request's checks, so it is read
-            // again with them, as the listing reads the user's own.
-            crate::github::BranchPullRequest::Found(found) if found.state.0 == "OPEN" => {
+            // again with them when the batch answer omitted check details.
+            // A shared cross-process cache hit populated by `gh pr view` or
+            // a sibling listing already carries `status_check_rollup`.
+            crate::github::BranchPullRequest::Found(found) if needs_detailed_view(&found) => {
                 if detailed == OTHERS_DETAILED_PER_POLL {
                     // Shown as the batch read it until its turn comes.
                     snapshot.insert_other(&head.branch, *found, read);
@@ -766,6 +768,10 @@ fn look_up_others<E: crate::repository::ProcessExecutor>(
             snapshot.insert_other(&head.branch, found, read);
         }
     }
+}
+
+fn needs_detailed_view(found: &PullRequest) -> bool {
+    found.state.0 == "OPEN" && found.status_check_rollup.is_none()
 }
 
 /// The user's pull requests, read again only when GitHub says they may have
@@ -2182,5 +2188,15 @@ mod tests {
         legacy_value.as_object_mut().unwrap().remove("validator");
         let legacy: Snapshot = serde_json::from_value(legacy_value).unwrap();
         assert_eq!(legacy.validator, None);
+    }
+
+    #[test]
+    fn detailed_open_branch_head_skips_redundant_pr_view() {
+        let mut open = pull_request(7, "feature", "a", "OPEN", "2026-10-03T00:00:00Z");
+        assert!(needs_detailed_view(&open));
+        open.status_check_rollup = Some(Vec::new());
+        assert!(!needs_detailed_view(&open));
+        let merged = pull_request(8, "done", "b", "MERGED", "2026-10-03T00:00:00Z");
+        assert!(!needs_detailed_view(&merged));
     }
 }
