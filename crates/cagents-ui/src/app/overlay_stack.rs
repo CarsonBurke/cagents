@@ -529,7 +529,7 @@ impl Cagents {
                 .chat_close_dialog_visible()
                 .then(|| self.chat_close_dialog()),
             ModalLayer::TerminalClose => {
-                let intent = self.terminal_close.as_ref()?;
+                let intent = self.terminal_close_state.intent.as_ref()?;
                 if !self.terminal_close_dialog_visible() {
                     return None;
                 }

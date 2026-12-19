@@ -97,7 +97,7 @@ fn refresh_avatar_project(
     availability: GitHubAvailability,
     binding: Option<review_request_ui::RepositoryBinding>,
 ) {
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
     drop(app.update_git(git_ui::Action::Remote {
         project,
         generation: 1,
@@ -344,7 +344,7 @@ fn repository_loaded_preserves_the_owner_avatar_and_project_count_on_reload() {
         .unwrap();
         loaded.github = avatar_availability("octocat", "repo");
         let load = |app: &mut Cagents, generation| {
-            app.repository_generations.insert(project, generation);
+            app.repository_load.generations.insert(project, generation);
             drop(app.update(Message::RepositoryLoaded {
                 open_cards: false,
                 project_id: project,
@@ -1892,7 +1892,9 @@ fn automatic_retention_keeps_the_row_catalog_and_confirmation_boundary() {
         SidebarWorktree::from_durable(WorktreeId::new(), repository.clone(), Some("main".into()));
     let (mut app, _directory, project) = deletable_app(&repository, &linked, &primary);
     app.settings.auto_delete_merged_worktrees = true;
-    app.review_repositories.insert(project, source);
+    app.repository_load
+        .review_repositories
+        .insert(project, source);
     let mut record = WorktreeRecord {
         id: linked.id,
         path: linked.path.clone(),
@@ -3366,7 +3368,7 @@ fn a_picker_reopens_the_common_project_from_its_checkout_or_linked_subdirectory(
         let stale =
             super::super::load_repository(&checkout, None, CancellationToken::default()).unwrap();
         let stale_id = stale.project.id;
-        app.repository_generations.insert(stale_id, 0);
+        app.repository_load.generations.insert(stale_id, 0);
         drop(app.update(Message::RepositoryLoaded {
             open_cards: false,
             project_id: stale_id,
@@ -3420,7 +3422,7 @@ fn a_picker_cannot_lift_another_projects_tombstone_or_interrupt_a_close() {
     };
     let resolved = resolve(&mut app);
     drop(app.update(resolved));
-    assert!(app.repository_generations.is_empty());
+    assert!(app.repository_load.generations.is_empty());
     assert!(app.project_ui.reopening.is_empty());
     assert!(app.project_ui.closed.contains(&first));
     app.project_ui.closing.remove(&closing_project);
@@ -3436,7 +3438,7 @@ fn a_picker_cannot_lift_another_projects_tombstone_or_interrupt_a_close() {
         CancellationToken::default(),
     )
     .unwrap();
-    let generation = app.repository_generations[&project_id];
+    let generation = app.repository_load.generations[&project_id];
     drop(app.update(Message::RepositoryLoaded {
         open_cards: true,
         project_id,
@@ -3463,7 +3465,7 @@ fn a_later_close_wins_over_an_ordinary_picker_read() {
         let loaded =
             super::super::load_repository(&checkout, None, CancellationToken::default()).unwrap();
         let project = loaded.project.id;
-        app.repository_generations.insert(project, 0);
+        app.repository_load.generations.insert(project, 0);
         drop(app.update(Message::RepositoryLoaded {
             open_cards: false,
             project_id: project,
@@ -3602,7 +3604,7 @@ fn focus_regain_does_not_hide_a_new_worktree_opened_through_the_picker() {
     let first =
         super::super::load_repository(&checkout, None, CancellationToken::default()).unwrap();
     let project = first.project.id;
-    app.repository_generations.insert(project, 0);
+    app.repository_load.generations.insert(project, 0);
     drop(app.update(Message::RepositoryLoaded {
         open_cards: false,
         project_id: project,
@@ -3618,7 +3620,7 @@ fn focus_regain_does_not_hide_a_new_worktree_opened_through_the_picker() {
     let picked = ProjectId::new();
     let picker = app.repository_load_task(linked.clone(), Some(picked), true);
     drop(app.update(super::super::tests::task_app_message(picker)));
-    let generation = app.repository_generations[&picked];
+    let generation = app.repository_load.generations[&picked];
     let listing =
         super::super::load_repository(&linked, Some(picked), CancellationToken::default()).unwrap();
     app.core.set_main_window_id(Some(window::Id::RESERVED));
@@ -3627,7 +3629,7 @@ fn focus_regain_does_not_hide_a_new_worktree_opened_through_the_picker() {
         true,
     ))));
     assert_eq!(
-        app.repository_generations[&project], 0,
+        app.repository_load.generations[&project], 0,
         "focus must not start a newer canonical read"
     );
     drop(app.update(Message::RepositoryLoaded {
@@ -3677,7 +3679,7 @@ fn a_listing_older_than_a_deletion_cannot_bring_the_worktree_back() {
     };
     let load = || load_as(None);
     let loaded = |app: &mut Cagents, project_id, repository, open_cards| {
-        let generation = app.repository_generations[&project_id];
+        let generation = app.repository_load.generations[&project_id];
         drop(app.update(Message::RepositoryLoaded {
             open_cards,
             project_id,
@@ -3805,7 +3807,7 @@ fn a_listing_older_than_a_deletion_cannot_bring_the_worktree_back() {
         &["worktree", "remove", external.to_str().unwrap()],
     );
     let _ = app.repository_load_task(repository.clone(), Some(project), false);
-    let generation = app.repository_generations[&project];
+    let generation = app.repository_load.generations[&project];
     drop(app.update(Message::RepositoryLoaded {
         open_cards: false,
         project_id: project,
@@ -4558,13 +4560,13 @@ fn teardown_project_runtime_clears_per_project_caches_and_preserves_other_projec
         .projects
         .insert(survivor, survivor_refresh.clone());
     app.refresh_ui.schedule_remote_started(doomed);
-    app.github_availability.insert(
+    app.repository_load.github_availability.insert(
         doomed,
         GitHubAvailability::Failed {
             detail: "offline".into(),
         },
     );
-    app.github_availability.insert(
+    app.repository_load.github_availability.insert(
         survivor,
         GitHubAvailability::Failed {
             detail: "offline".into(),
@@ -4573,13 +4575,19 @@ fn teardown_project_runtime_clears_per_project_caches_and_preserves_other_projec
     app.device_ui.disconnected.insert(doomed);
     app.device_ui.probe.reading(doomed, Instant::now());
     app.device_ui.probe.lost(doomed, Instant::now());
-    app.review_repositories.insert(doomed, repo.clone());
-    app.review_repositories.insert(survivor, repo);
-    app.repository_generations.insert(doomed, 7);
-    app.repository_generations.insert(survivor, 9);
-    app.repository_pr_cancellations
+    app.repository_load
+        .review_repositories
+        .insert(doomed, repo.clone());
+    app.repository_load
+        .review_repositories
+        .insert(survivor, repo);
+    app.repository_load.generations.insert(doomed, 7);
+    app.repository_load.generations.insert(survivor, 9);
+    app.repository_load
+        .pr_cancellations
         .insert(doomed, doomed_pr.clone());
-    app.repository_pr_cancellations
+    app.repository_load
+        .pr_cancellations
         .insert(survivor, survivor_pr.clone());
     app.channel_ui
         .retired_worktree_projects
@@ -4596,16 +4604,32 @@ fn teardown_project_runtime_clears_per_project_caches_and_preserves_other_projec
     assert!(!survivor_pr.is_cancelled());
     assert!(!app.refresh_ui.projects.contains_key(&doomed));
     assert!(app.refresh_ui.projects.contains_key(&survivor));
-    assert!(!app.github_availability.contains_key(&doomed));
-    assert!(app.github_availability.contains_key(&survivor));
+    assert!(
+        !app.repository_load
+            .github_availability
+            .contains_key(&doomed)
+    );
+    assert!(
+        app.repository_load
+            .github_availability
+            .contains_key(&survivor)
+    );
     assert!(!app.device_ui.disconnected.contains(&doomed));
     assert!(app.device_ui.probe.due_at().is_none());
-    assert!(!app.review_repositories.contains_key(&doomed));
-    assert!(app.review_repositories.contains_key(&survivor));
-    assert!(!app.repository_generations.contains_key(&doomed));
-    assert_eq!(app.repository_generations.get(&survivor), Some(&9));
-    assert!(!app.repository_pr_cancellations.contains_key(&doomed));
-    assert!(app.repository_pr_cancellations.contains_key(&survivor));
+    assert!(
+        !app.repository_load
+            .review_repositories
+            .contains_key(&doomed)
+    );
+    assert!(
+        app.repository_load
+            .review_repositories
+            .contains_key(&survivor)
+    );
+    assert!(!app.repository_load.generations.contains_key(&doomed));
+    assert_eq!(app.repository_load.generations.get(&survivor), Some(&9));
+    assert!(!app.repository_load.pr_cancellations.contains_key(&doomed));
+    assert!(app.repository_load.pr_cancellations.contains_key(&survivor));
     assert!(
         !app.channel_ui
             .retired_worktree_projects

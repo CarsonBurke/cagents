@@ -44,11 +44,11 @@ fn a_rename_holds_the_close_queue_until_it_ends() {
     app.queue_card_close(card, false);
     app.chrome_ui.rename = Some((RenameTarget::Pane(card), String::new()));
     drop(app.next_queued_card_close());
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
 
     app.chrome_ui.rename = None;
     drop(app.next_queued_card_close());
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
 }
 
 /// The header `app` mounts in a window `width` wide: the bounds of its

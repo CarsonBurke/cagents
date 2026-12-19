@@ -985,7 +985,7 @@ impl Cagents {
         // back. Keep the closing card visually stable until the owner either
         // confirms removal or reports that it must stay open.
         let closing_terminal =
-            self.closed_terminal_cards.contains(&id) || self.terminal_close_pending(id);
+            self.terminal_close_state.closed_cards.contains(&id) || self.terminal_close_pending(id);
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&id) {
             // A device's page can't be loaded from this computer's disk.
             let html = !runtime.files_on_device()

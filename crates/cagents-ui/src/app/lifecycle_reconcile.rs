@@ -365,9 +365,9 @@ impl Cagents {
     /// only what the handler changed.
     pub(super) fn update_tail_may_close_or_commit(&self) -> bool {
         self.settings_blur_pending()
-            || !self.queued_card_closes.is_empty()
+            || !self.terminal_close_state.queued.is_empty()
             || self.workspace.pending_close().is_some()
-            || !self.kept_panes.is_empty()
+            || !self.terminal_close_state.kept_panes.is_empty()
     }
 
     /// What a lifecycle sweep's update projects: what the sweep changed,
@@ -778,7 +778,11 @@ impl Cagents {
         if let Some(proof) = proof
             && self.ended_terminal(card).is_none()
         {
-            metadata_changed |= self.uncertain_terminal_proofs.remove(&card).is_some();
+            metadata_changed |= self
+                .terminal_close_state
+                .uncertain_proofs
+                .remove(&card)
+                .is_some();
             let live = TerminalContinuity::Live {
                 host_session_id: proof.host_session_id,
                 boot_id: proof.boot_id,
@@ -939,7 +943,7 @@ impl Cagents {
                         && let Some(proof) = terminal_continuity(self.card_state(card))
                             .and_then(TerminalContinuity::live_proof)
                     {
-                        self.uncertain_terminal_proofs.insert(card, proof);
+                        self.terminal_close_state.uncertain_proofs.insert(card, proof);
                         self.forget_terminal_rejoin(card);
                         rejoin_look = self.look_for_terminal_lost_off_the_primary(card);
                     }

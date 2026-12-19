@@ -655,7 +655,8 @@ impl Cagents {
             .projects
             .iter()
             .find(|project| {
-                self.github_availability
+                self.repository_load
+                    .github_availability
                     .get(&project.id)
                     .and_then(GitHubAvailability::repository_key)
                     .is_some_and(|own| own.same_repository(repository))
@@ -669,50 +670,56 @@ impl Cagents {
     /// shows; `None` where no open project lists it, as for one merged.
     fn pull_request_files(&self, row: &crate::work::ConversationPullRequest) -> Option<u64> {
         let head = &row.pull_request.as_ref()?.head_oid;
-        self.github_availability.values().find_map(|availability| {
-            let GitHubAvailability::Ready {
-                repository_key,
-                pull_requests,
-                ..
-            } = availability
-            else {
-                return None;
-            };
-            if !repository_key.same_repository(&row.repository) {
-                return None;
-            }
-            pull_requests
-                .iter()
-                .map(|(pull_request, _)| pull_request)
-                .find(|pull_request| {
-                    pull_request.number == row.number && pull_request.head_ref_oid == *head
-                })?
-                .changed_files
-        })
+        self.repository_load
+            .github_availability
+            .values()
+            .find_map(|availability| {
+                let GitHubAvailability::Ready {
+                    repository_key,
+                    pull_requests,
+                    ..
+                } = availability
+                else {
+                    return None;
+                };
+                if !repository_key.same_repository(&row.repository) {
+                    return None;
+                }
+                pull_requests
+                    .iter()
+                    .map(|(pull_request, _)| pull_request)
+                    .find(|pull_request| {
+                        pull_request.number == row.number && pull_request.head_ref_oid == *head
+                    })?
+                    .changed_files
+            })
     }
 
     /// The head branch of `row` the project's own GitHub read names, for a
     /// pull request checked out nowhere here.
     fn pull_request_branch(&self, row: &crate::work::ConversationPullRequest) -> Option<&str> {
-        self.github_availability.values().find_map(|availability| {
-            let GitHubAvailability::Ready {
-                repository_key,
-                pull_requests,
-                ..
-            } = availability
-            else {
-                return None;
-            };
-            if !repository_key.same_repository(&row.repository) {
-                return None;
-            }
-            pull_requests
-                .iter()
-                .map(|(pull_request, _)| pull_request)
-                .find(|pull_request| pull_request.number == row.number)
-                .map(|pull_request| pull_request.head_ref_name.as_str())
-                .filter(|branch| !branch.is_empty())
-        })
+        self.repository_load
+            .github_availability
+            .values()
+            .find_map(|availability| {
+                let GitHubAvailability::Ready {
+                    repository_key,
+                    pull_requests,
+                    ..
+                } = availability
+                else {
+                    return None;
+                };
+                if !repository_key.same_repository(&row.repository) {
+                    return None;
+                }
+                pull_requests
+                    .iter()
+                    .map(|(pull_request, _)| pull_request)
+                    .find(|pull_request| pull_request.number == row.number)
+                    .map(|pull_request| pull_request.head_ref_name.as_str())
+                    .filter(|branch| !branch.is_empty())
+            })
     }
 
     /// What copying the pull requests `copying` names in `card`'s Work list
@@ -2678,7 +2685,7 @@ mod workload {
         // Changing GitHub availability bumps its revision and invalidates the cache.
         let repo_key =
             crate::github::GitHubRepoKey::new("github.com", None, "owner", "demo").unwrap();
-        app.github_availability.insert(
+        app.repository_load.github_availability.insert(
             project,
             crate::github::GitHubAvailability::Ready {
                 repository_key: repo_key,

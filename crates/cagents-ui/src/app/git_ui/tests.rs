@@ -761,7 +761,7 @@ fn stale_local_completion_cannot_resurrect_a_closed_project() {
         .git
         .entries
         .insert(project, Entry::new(snapshot.clone(), 2, None));
-    app.repository_generations.insert(project, 2);
+    app.repository_load.generations.insert(project, 2);
     app.refresh_ui.git.forget(project);
     drop(app.update_git(Action::Read {
         project,
@@ -838,7 +838,7 @@ fn failed_status_read_keeps_its_freshness_and_retries_without_spinning() {
 fn stale_remote_completion_preserves_the_current_poll_fence() {
     let mut app = super::super::tests::context_inspector_test_app(false);
     let project = ProjectId::new();
-    app.repository_generations.insert(project, 2);
+    app.repository_load.generations.insert(project, 2);
     app.refresh_ui
         .projects
         .insert(project, CancellationToken::new());
@@ -867,7 +867,7 @@ fn fallback_local_reads_are_bounded_and_do_not_schedule_remote_reads() {
             Vec::new(),
             Vec::new(),
         ));
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         app.refresh_ui.git.entries.insert(
             project,
             Entry {
@@ -996,7 +996,7 @@ fn fallback_rescans_the_worktree_list_while_watched_edits_keep_arriving() {
         Vec::new(),
         Vec::new(),
     ));
-    app.repository_generations.insert(project, 1);
+    app.repository_load.generations.insert(project, 1);
     app.refresh_ui.git.entries.insert(
         project,
         Entry {
@@ -1413,8 +1413,8 @@ fn local_edit_retains_archived_pr_authority_but_checkout_to_other_fork_drops_it(
     ));
     let mut app = super::super::tests::context_inspector_test_app(false);
     app.sidebar_model.projects.push(sidebar_project);
-    app.repository_generations.insert(project, 2);
-    app.github_availability.insert(
+    app.repository_load.generations.insert(project, 2);
+    app.repository_load.github_availability.insert(
         project,
         GitHubAvailability::Ready {
             repository_key: key,
@@ -1516,7 +1516,7 @@ fn install_git_project(app: &mut Cagents, snapshot: &Snapshot) -> ProjectState {
             .collect(),
         Vec::new(),
     ));
-    app.repository_generations.insert(project.id, 1);
+    app.repository_load.generations.insert(project.id, 1);
     app.refresh_ui
         .git
         .entries
@@ -2496,7 +2496,9 @@ fn periodic_merge_notice_survives_a_late_initial_archive_result() {
     .unwrap();
     app.session = Some(session);
     app.settings.auto_delete_merged_worktrees = true;
-    app.review_repositories.insert(project.id, key.clone());
+    app.repository_load
+        .review_repositories
+        .insert(project.id, key.clone());
 
     archived_remote(&mut app, project.id, &key, vec![archived.clone()]);
     let completion = project_ui::tests::pending_merged_notice(&app, archived.worktree).unwrap();
@@ -2617,7 +2619,9 @@ fn a_late_archive_preserves_other_merge_notices_and_respects_ambiguity() {
         .unwrap();
         app.session = Some(session);
         app.settings.auto_delete_merged_worktrees = true;
-        app.review_repositories.insert(project.id, key.clone());
+        app.repository_load
+            .review_repositories
+            .insert(project.id, key.clone());
 
         drop(
             app.update_git(Action::Remote {
@@ -3464,7 +3468,7 @@ fn reloading_with_unchanged_watches_restores_checkout_status() {
     // The UI forgets the old entry, but the monitor can coalesce its
     // removal with the next plan and keep the existing watches.
     app.refresh_ui.git.entries.remove(&project);
-    app.repository_generations.insert(project, 2);
+    app.repository_load.generations.insert(project, 2);
     let loaded = super::super::load_repository(&root, Some(project), cancellation).unwrap();
     let _ = app.repository_loaded(false, project, 2, Ok(Box::new(loaded)));
     let checkout = &app.sidebar_model.project(project).unwrap().worktrees[0];

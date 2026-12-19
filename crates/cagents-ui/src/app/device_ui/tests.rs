@@ -1112,7 +1112,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     app.sidebar_model.projects[0].worktrees.clear();
     app.status = None;
 
-    app.repository_generations.insert(project_id, 2);
+    app.repository_load.generations.insert(project_id, 2);
     drop(app.device_project_loaded(project_id, 1, Ok(navigation.clone())));
     assert!(
         app.sidebar_model
@@ -1128,7 +1128,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     assert_eq!(project.worktrees.len(), 1);
     assert!(!project.is_primary_worktree(&linked));
 
-    app.repository_generations.insert(project_id, 3);
+    app.repository_load.generations.insert(project_id, 3);
     drop(app.device_project_loaded(project_id, 3, Ok(navigation)));
     let project = app.sidebar_model.project(project_id).unwrap();
     assert_eq!(project.folder(), path);
@@ -1208,7 +1208,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     app.refresh_ui
         .projects
         .insert(closed, CancellationToken::new());
-    app.repository_generations.insert(closed, 2);
+    app.repository_load.generations.insert(closed, 2);
     drop(app.device_project_loaded(closed, 1, Err(ReadFailure::Failed("late reply".into()))));
     app.refresh_ui.focused = true;
     assert!(
@@ -1217,7 +1217,7 @@ fn remote_row_navigation_and_metadata_keep_daemon_paths() {
     );
     // Closing retires that generation. The scheduler ignores and prunes
     // its leftover marker before it chooses a surviving project.
-    app.repository_generations.remove(&closed);
+    app.repository_load.generations.remove(&closed);
     app.refresh_ui.schedule_remote_started(project_id);
     drop(app.update(Message::RefreshUi(refresh_ui::Action::Tick)));
     assert!(!app.refresh_ui.projects.contains_key(&closed));
@@ -1307,7 +1307,7 @@ fn separate_git_directory_device_project_uses_main_checkout_name() {
                 .into(),
         };
 
-        app.repository_generations.insert(id, 2);
+        app.repository_load.generations.insert(id, 2);
         drop(app.device_project_loaded(id, 1, Ok(navigation(main))));
         assert_eq!(app.sidebar_model.project(id).unwrap().name, "git-metadata");
         assert!(requests.try_recv().is_err());
@@ -1335,7 +1335,7 @@ fn separate_git_directory_device_project_uses_main_checkout_name() {
             }
         );
 
-        app.repository_generations.insert(id, 3);
+        app.repository_load.generations.insert(id, 3);
         drop(app.device_project_loaded(id, 3, Ok(navigation(main))));
         assert_eq!(app.sidebar_model.project(id).unwrap().name, "primary");
         assert!(requests.try_recv().is_err());
@@ -2629,7 +2629,9 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
         ..Default::default()
     };
     let load = |app: &mut Cagents, generation, worktrees| {
-        app.repository_generations.insert(project_id, generation);
+        app.repository_load
+            .generations
+            .insert(project_id, generation);
         drop(app.device_project_loaded(
             project_id,
             generation,
@@ -2792,7 +2794,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     // Recreate is offered again in between; an older read doesn't count.
     assert!(app.recreating_device_worktree(&linked));
     assert_eq!(controls(&app), waiting);
-    let reload = app.repository_generations[&project_id];
+    let reload = app.repository_load.generations[&project_id];
     drop(app.device_project_loaded(
         project_id,
         reload.wrapping_sub(1),
@@ -2813,7 +2815,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     load(&mut app, reload + 1, vec![row(&main, "main")]);
     recreate(&mut app);
     reply(&mut app, made());
-    let reload = app.repository_generations[&project_id];
+    let reload = app.repository_load.generations[&project_id];
     drop(app.device_project_loaded(
         project_id,
         reload,
@@ -2827,7 +2829,7 @@ fn device_recreate_and_open_folder_stay_on_the_device() {
     recreate(&mut app);
     reply(&mut app, made());
     assert!(app.recreating_device_worktree(&linked));
-    app.repository_generations.remove(&project_id);
+    app.repository_load.generations.remove(&project_id);
     assert!(!app.recreating_device_worktree(&linked));
     load(&mut app, reload + 2, vec![row(&main, "main")]);
 
@@ -3096,7 +3098,7 @@ fn remote_sidebar_commands_create_channels_and_open_the_matching_device_tool() {
         Vec::new(),
         Vec::new(),
     )];
-    app.repository_generations.insert(project_id, 1);
+    app.repository_load.generations.insert(project_id, 1);
     drop(app.device_project_loaded(
         project_id,
         1,
@@ -5333,7 +5335,7 @@ fn a_read_failing_while_held_drops_the_device_project_entry() {
     app.resume_ui.open = true;
     drop(app.enter_chosen_device_project());
     assert_eq!(queued_entries(&app), 1);
-    app.repository_generations.insert(project.id, 7);
+    app.repository_load.generations.insert(project.id, 7);
     drop(app.device_project_loaded(
         project.id,
         7,
@@ -5397,7 +5399,7 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     }));
 
     // Another project's listing settles first.
-    app.repository_generations.insert(other, 50);
+    app.repository_load.generations.insert(other, 50);
     drop(app.device_project_loaded(
         other,
         50,
@@ -5414,7 +5416,7 @@ fn a_created_device_worktree_waits_for_its_own_listing() {
     ));
 
     // The project's own listing names the new worktree: it opens.
-    let generation = app.repository_generations[&project.id];
+    let generation = app.repository_load.generations[&project.id];
     let row = |path: &Path, branch: &str| crate::device_service::NavigationWorktree {
         path: path.to_path_buf(),
         branch: Some(format!("refs/heads/{branch}")),
@@ -5573,7 +5575,7 @@ fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
         Vec::new(),
         Vec::new(),
     )];
-    app.repository_generations.insert(project_id, 1);
+    app.repository_load.generations.insert(project_id, 1);
     drop(app.update(Message::DeviceProjectLoaded {
         project_id,
         generation: 1,
@@ -5616,7 +5618,7 @@ fn choosing_a_project_on_a_device_closes_once_the_project_opens() {
     );
     // A later reload enters nothing again.
     let cards = app.durable.cards.len();
-    app.repository_generations.insert(project_id, 2);
+    app.repository_load.generations.insert(project_id, 2);
     drop(app.device_project_loaded(
         project_id,
         2,
@@ -5843,7 +5845,7 @@ fn a_lost_connection_reads_plainly_and_is_probed_until_it_returns() {
         Vec::new(),
         Vec::new(),
     )];
-    app.repository_generations.insert(project_id, 1);
+    app.repository_load.generations.insert(project_id, 1);
     let detail = "I/O error while transferring IPC frame: Connection reset by peer (os error 104)";
     drop(app.device_project_loaded(project_id, 1, Err(disconnected(detail))));
     let project = app.sidebar_model.project(project_id).unwrap();
@@ -5862,12 +5864,12 @@ fn a_lost_connection_reads_plainly_and_is_probed_until_it_returns() {
     // The probe failing again while the device is away doesn't
     // raise the notice again over whatever came since.
     app.status = Some(TransientNotice::warning("Something else"));
-    app.repository_generations.insert(project_id, 2);
+    app.repository_load.generations.insert(project_id, 2);
     drop(app.device_project_loaded(project_id, 2, Err(disconnected(detail))));
     assert_eq!(app.status.as_ref().unwrap().message, "Something else");
     // But one someone asked for with Try again says why it failed.
     app.sidebar_model.projects[0].reloading = true;
-    app.repository_generations.insert(project_id, 2);
+    app.repository_load.generations.insert(project_id, 2);
     drop(app.device_project_loaded(project_id, 2, Err(disconnected(detail))));
     assert_eq!(
         app.status.as_ref().unwrap().message,
@@ -5877,7 +5879,7 @@ fn a_lost_connection_reads_plainly_and_is_probed_until_it_returns() {
 
     // An answer from the device is a checkout that cannot be read, which
     // is retried from its row instead.
-    app.repository_generations.insert(project_id, 2);
+    app.repository_load.generations.insert(project_id, 2);
     drop(app.device_project_loaded(
         project_id,
         2,
@@ -5891,9 +5893,9 @@ fn a_lost_connection_reads_plainly_and_is_probed_until_it_returns() {
         "Project directory is unavailable"
     );
 
-    app.repository_generations.insert(project_id, 3);
+    app.repository_load.generations.insert(project_id, 3);
     drop(app.device_project_loaded(project_id, 3, Err(disconnected(detail))));
-    app.repository_generations.insert(project_id, 4);
+    app.repository_load.generations.insert(project_id, 4);
     drop(app.device_project_loaded(
         project_id,
         4,
@@ -6011,7 +6013,7 @@ fn device_projects(names: &[&str]) -> (Cagents, Vec<ProjectId>) {
         })
         .collect();
     // Generations from the loads below start above the test app's.
-    app.repository_load_sequence = 1;
+    app.repository_load.sequence = 1;
     (app, ids)
 }
 
@@ -6038,7 +6040,7 @@ fn answer(
 
 /// Completes the read out for `project`: answered, or failed.
 fn finish(app: &mut Cagents, project: ProjectId, result: Result<(), ReadFailure>) {
-    let generation = app.repository_generations[&project];
+    let generation = app.repository_load.generations[&project];
     let result = result.and_then(|()| answer(app, project));
     drop(app.device_project_loaded(project, generation, result));
 }
@@ -6055,7 +6057,7 @@ fn lost_projects_are_probed_in_turn_until_the_device_answers() {
     let now = Instant::now();
     assert_eq!(probed(&mut app, now), None, "nothing is lost");
     for project in [first, second] {
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         drop(app.device_project_loaded(project, 1, Err(disconnected("reset"))));
     }
     let now = Instant::now();
@@ -6099,9 +6101,9 @@ fn a_project_waiting_on_its_own_failures_is_read_at_its_turn() {
         unreachable!()
     };
     for _ in 0..2 {
-        app.repository_generations.insert(failing, 1);
+        app.repository_load.generations.insert(failing, 1);
         app.device_ui.probe.reading(failing, Instant::now());
-        app.repository_generations.insert(fine, 1);
+        app.repository_load.generations.insert(fine, 1);
         drop(app.device_project_loaded(fine, 1, answer(&app, fine)));
         drop(app.device_project_loaded(failing, 1, Err(disconnected("reset"))));
     }
@@ -6118,7 +6120,7 @@ fn a_project_waiting_on_its_own_failures_is_read_at_its_turn() {
 #[test]
 fn the_daemon_answering_again_probes_at_once() {
     let (mut app, ids) = device_projects(&["lost"]);
-    app.repository_generations.insert(ids[0], 1);
+    app.repository_load.generations.insert(ids[0], 1);
     drop(app.device_project_loaded(ids[0], 1, Err(disconnected("reset"))));
     let away = crate::daemon_health::State::Unreachable {
         since: std::time::SystemTime::now(),
@@ -6161,7 +6163,7 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     };
     let back = || Message::DaemonHealth(crate::daemon_health::State::Responsive);
     let lose = |app: &mut Cagents, id, generation| {
-        app.repository_generations.insert(id, generation);
+        app.repository_load.generations.insert(id, generation);
         app.device_ui.probe.reading(id, Instant::now());
         drop(app.device_project_loaded(id, generation, Err(disconnected("reset"))));
     };
@@ -6205,7 +6207,7 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
         .benched
         .insert(website, (3, Instant::now() + LOST_PROJECT_CAP));
     // A read is out on the connection the outage took.
-    app.repository_generations.insert(notes, 5);
+    app.repository_load.generations.insert(notes, 5);
     app.device_ui
         .probe
         .reading(notes, Instant::now() - Duration::from_millis(1));
@@ -6228,7 +6230,7 @@ fn a_lost_project_waits_on_the_outage_and_recovers_by_itself() {
     // project's own, with its reason and Try again.
     drop(app.device_project_loaded(
         second,
-        app.repository_generations[&second],
+        app.repository_load.generations[&second],
         Err(ReadFailure::Failed(
             "Project directory is unavailable".into(),
         )),
@@ -6248,10 +6250,10 @@ fn an_answer_from_the_device_probes_at_once_and_closed_projects_are_dropped() {
         unreachable!()
     };
     for project in [lost, closed, closing] {
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         drop(app.device_project_loaded(project, 1, Err(disconnected("reset"))));
     }
-    app.repository_generations.insert(fine, 1);
+    app.repository_load.generations.insert(fine, 1);
     drop(app.device_project_loaded(fine, 1, answer(&app, fine)));
     app.sidebar_model
         .projects

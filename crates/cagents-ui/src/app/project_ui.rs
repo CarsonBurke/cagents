@@ -617,7 +617,11 @@ impl Cagents {
         WorktreeRemovalCapture {
             lsp: self.lsp_ui.manager.capture_worktree_removal(&target.path),
             cards,
-            inventory: self.repository_generations.get(&target.project).copied(),
+            inventory: self
+                .repository_load
+                .generations
+                .get(&target.project)
+                .copied(),
             device: removal_device_key(),
         }
     }
@@ -651,7 +655,7 @@ impl Cagents {
                 && channels.get(&owner.state.id).map(Vec::as_slice).unwrap_or_default() == owner.channels.as_slice()
                 // A path-only empty repository descriptor is not a physical owner.
                 && (!matches!(owner.state.kind, CardKind::Repository(_))
-                    || self.repository_generations.get(&target.project).copied() == capture.inventory)
+                    || self.repository_load.generations.get(&target.project).copied() == capture.inventory)
         }).map(|owner| owner.state.id).collect()
     }
 
@@ -782,7 +786,12 @@ impl Cagents {
         if self.session.is_none() {
             return Task::none();
         }
-        let Some(repository) = self.review_repositories.get(&project_id).cloned() else {
+        let Some(repository) = self
+            .repository_load
+            .review_repositories
+            .get(&project_id)
+            .cloned()
+        else {
             return Task::none();
         };
         let inventory = self.refresh_ui.git.worktrees(project_id);
@@ -1019,7 +1028,7 @@ impl Cagents {
             self.project_ui
                 .close_started
                 .insert(project, Instant::now());
-            self.repository_generations.remove(&project);
+            self.repository_load.generations.remove(&project);
             self.project_ui.resolved_picks.remove(&project);
             if self.project_has_unsaved_editors(project) {
                 self.status = Some(self.closed_elsewhere_notice(project));
@@ -1510,15 +1519,15 @@ impl Cagents {
         if let Some(cancellation) = self.refresh_ui.projects.remove(&id) {
             cancellation.cancel();
         }
-        self.github_availability.remove(&id);
+        self.repository_load.github_availability.remove(&id);
         self.device_github.forget(id);
         self.device_ui.forget_project(id);
         self.project_devices.forget(id);
-        self.review_repositories.remove(&id);
-        self.review_watches.remove(&id);
+        self.repository_load.review_repositories.remove(&id);
+        self.repository_load.review_watches.remove(&id);
         self.project_ui.release_project_avatar(id);
-        self.repository_generations.remove(&id);
-        if let Some(cancellation) = self.repository_pr_cancellations.remove(&id) {
+        self.repository_load.generations.remove(&id);
+        if let Some(cancellation) = self.repository_load.pr_cancellations.remove(&id) {
             cancellation.cancel();
         }
         self.channel_ui
@@ -1921,6 +1930,7 @@ impl Cagents {
                     }
                     ProjectCommand::RepositoryUrl => {
                         let url = self
+                            .repository_load
                             .github_availability
                             .get(&project_id)
                             .and_then(GitHubAvailability::repository_key)

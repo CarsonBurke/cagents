@@ -1084,7 +1084,7 @@ impl Cagents {
                 generation,
                 result,
             } => {
-                if self.repository_generations.get(&project) != Some(&generation) {
+                if self.repository_load.generations.get(&project) != Some(&generation) {
                     return Task::none();
                 }
                 self.refresh_ui.projects.remove(&project);
@@ -1179,7 +1179,9 @@ impl Cagents {
                         ),
                     _ => Task::none(),
                 };
-                self.github_availability.insert(project, availability);
+                self.repository_load
+                    .github_availability
+                    .insert(project, availability);
                 return Task::batch([
                     cleanup,
                     avatar,
@@ -1210,7 +1212,7 @@ impl Cagents {
                     return Task::none();
                 };
                 entry.cancellation = None;
-                if self.repository_generations.get(&project) != Some(&generation) {
+                if self.repository_load.generations.get(&project) != Some(&generation) {
                     return self.start_git_reads();
                 }
                 if self.session.is_none() {
@@ -2007,7 +2009,8 @@ fn stream(source: &Source) -> Pin<Box<dyn iced::futures::Stream<Item = ()> + Sen
 
 impl Cagents {
     pub(super) fn github_project_polling_ready(&self, project: ProjectId) -> bool {
-        self.review_repositories
+        self.repository_load
+            .review_repositories
             .get(&project)
             .is_none_or(|repository| crate::github::polling::ready(&repository.authority(), false))
     }

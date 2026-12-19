@@ -1228,7 +1228,7 @@ fn closes_waiting_on_a_question_go_on_when_it_ends_elsewhere() {
 
     let waiting = CardId::new();
     drop(peer.app.begin_card_close(waiting));
-    assert!(peer.app.terminal_close.is_none());
+    assert!(peer.app.terminal_close_state.intent.is_none());
     assert!(peer.app.pane_close_owned(waiting));
 
     let replacement = draft_session(peer._directory.path());
@@ -1240,7 +1240,7 @@ fn closes_waiting_on_a_question_go_on_when_it_ends_elsewhere() {
     ));
     drop(peer.app.update(Message::CancelChatClose));
 
-    assert!(peer.app.queued_card_closes.is_empty());
+    assert!(peer.app.terminal_close_state.queued.is_empty());
     assert!(!peer.app.pane_close_owned(waiting));
 }
 
@@ -1256,7 +1256,7 @@ fn an_answer_to_a_question_that_ended_does_not_answer_the_next() {
     drop(app.update(Message::CloseCard(asked)));
     assert!(app.chat_close_asked(asked));
     drop(app.begin_card_close(next));
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
     let Some(CardKind::Chat(session)) = app.card_state(asked).map(|state| state.kind.clone())
     else {
         panic!("expected a chat");
@@ -1388,10 +1388,10 @@ fn a_working_chat_asks_only_after_the_close_ahead_of_it() {
     drop(app.update(Message::CloseCard(working)));
     assert!(!app.chat_close_dialog_visible());
     assert!(app.pane_close_owned(working));
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
 
     drop(app.update(Message::CloseCard(idle)));
-    assert_eq!(app.queued_card_closes.len(), 1);
+    assert_eq!(app.terminal_close_state.queued.len(), 1);
     assert!(!app.chat_close_asked(idle));
 
     app.chrome_ui.closing_group.clear();
@@ -1858,7 +1858,7 @@ fn a_working_chat_close_answers_enter_and_escape_and_can_stop_asking() {
         !app.card_state(skipped)
             .is_some_and(|state| state.existence.is_open())
             || app.chat_close_owned(skipped)
-            || !app.queued_card_closes.is_empty(),
+            || !app.terminal_close_state.queued.is_empty(),
         "the close goes ahead without asking"
     );
 

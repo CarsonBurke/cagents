@@ -54,7 +54,7 @@ impl Cagents {
         if crate::device::is_remote()
             || self.daemon_health_ui.health.unavailable()
             || self.chat_reattach_follows_any()
-            || !self.uncertain_terminal_proofs.is_empty()
+            || !self.terminal_close_state.uncertain_proofs.is_empty()
             || self.terminal_releases_owed()
         {
             Subscription::run(wakes).map(Message::ComputerWoke)

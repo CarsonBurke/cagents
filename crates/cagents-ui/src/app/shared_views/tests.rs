@@ -2116,7 +2116,7 @@ fn asynchronous_terminal_close_blocks_moves_until_its_actual_cancel() {
         "close cannot be overtaken by a transfer"
     );
     assert!(!app.pane_transfer_pending(pane.id));
-    let intent = app.terminal_close.as_ref().unwrap();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap();
     let (terminal, proof, generation) = (intent.terminal, intent.proof.clone(), intent.generation);
     drop(app.terminal_close_finished(pane.id, terminal, proof, generation, CloseOutcome::Active));
     assert!(app.modal_is_open());
@@ -2855,7 +2855,7 @@ fn repository_loads_project_only_their_affected_views() {
             vec![],
             vec![],
         ));
-        app.repository_generations.insert(id, 1);
+        app.repository_load.generations.insert(id, 1);
         app.workspace_model
             .projects
             .push(crate::workspace_model::ModelProject {
@@ -10141,7 +10141,7 @@ fn channel_move_waits_for_pending_terminal_cleanup_and_explicit_dismissal() {
     assert!(app.can_move_pane_to_channel(pane.id, destination));
     // Begin the actual production close, but hold its worker task unpolled.
     let close = app.begin_card_close(pane.id);
-    let intent = app.terminal_close.as_ref().unwrap().clone();
+    let intent = app.terminal_close_state.intent.as_ref().unwrap().clone();
     assert!(intent.pending);
     assert!(!app.modal_is_open());
     assert_lifecycle_refuses_moves(&mut app, &rx, source, destination, pane.id);
@@ -10188,7 +10188,10 @@ fn channel_move_stays_available_while_an_unrelated_terminal_is_closing() {
         change: Change::Transfer { id, .. }, ..
     } if id == pane.id));
     assert!(rx.try_recv().is_err());
-    assert_eq!(app.terminal_close.as_ref().unwrap().card, other.id);
+    assert_eq!(
+        app.terminal_close_state.intent.as_ref().unwrap().card,
+        other.id
+    );
     assert!(app.card_state(other.id).unwrap().existence.is_open());
     drop(close);
 }

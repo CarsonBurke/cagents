@@ -5731,7 +5731,10 @@ fn stale_managed_pane_is_fenced_alone_while_its_scope_seeds_and_projects() {
             // holds it, wherever this window showed it, and recently closed
             // can reopen it.
             drop(app.update(Message::CloseCard(managed)));
-            assert!(app.terminal_close.is_none(), "no terminal is stopped");
+            assert!(
+                app.terminal_close_state.intent.is_none(),
+                "no terminal is stopped"
+            );
             drop(app.update(Message::CommitClose(managed)));
             assert!(!app.card_state(managed).unwrap().existence.is_open());
             assert!(!app.workspace.order().any(|id| id == managed));
@@ -7172,7 +7175,7 @@ fn a_delayed_reopen_reply_cannot_settle_a_new_picker_load_before_it_publishes() 
     let old_reopen = Arc::clone(old.reopen.as_ref().unwrap());
 
     drop(app.project_load_task(repository.clone(), Some(project), false, None));
-    let generation = app.repository_generations[&project];
+    let generation = app.repository_load.generations[&project];
     drop(app.update(Message::RepositoryLoaded {
         open_cards: false,
         project_id: project,
@@ -7785,12 +7788,12 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     let attempt = app.update(Message::WorkspaceModelObserved(Box::new(connected(
         model.clone(),
     ))));
-    let sequence = app.repository_load_sequence;
+    let sequence = app.repository_load.sequence;
     drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::Read(model.clone()),
     ))));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "only one read owns the path"
     );
     let failed = first_message(attempt).expect("the worker checks the missing path");
@@ -7802,7 +7805,7 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     app.sidebar_model.data_state = SidebarDataState::Error("An earlier picker read failed".into());
     drop(app.update(failed));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "completion waits for refresh"
     );
     assert!(app.sidebar_model.projects.is_empty());
@@ -7830,7 +7833,7 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
         ModelUpdate::Read(model.clone()),
     ))));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "unchanged model reads respect backoff"
     );
     drop(app.update(Message::RefreshUi(refresh_ui::Action::Focused(main, false))));
@@ -7852,12 +7855,12 @@ fn a_shared_folder_is_adopted_on_focus_regain_after_its_path_appears() {
     assert_eq!(app.durable.channels[0].id, channel);
     assert_eq!(app.durable.channels[0].project_id, project.id);
     assert!(app.durable.cards.is_empty());
-    let sequence = app.repository_load_sequence;
+    let sequence = app.repository_load.sequence;
     drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::Read(model),
     ))));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "an installed project needs no second read"
     );
     assert_eq!(app.sidebar_model.projects.len(), 1);
@@ -7903,8 +7906,12 @@ fn a_shared_git_project_retries_on_a_refresh_tick_without_losing_focus() {
             checkout.path().canonicalize().unwrap().display()
         )
     );
-    assert!(!app.repository_generations.contains_key(&failed_id));
-    assert!(!app.github_availability.contains_key(&failed_id));
+    assert!(!app.repository_load.generations.contains_key(&failed_id));
+    assert!(
+        !app.repository_load
+            .github_availability
+            .contains_key(&failed_id)
+    );
     assert!(app.shared_project_recovery.retry_deadline().is_some());
 
     std::fs::rename(&saved_head, &head).unwrap();
@@ -7955,14 +7962,14 @@ fn a_model_project_change_resets_only_its_own_backoff() {
     drop(app.update(failed));
     assert_eq!(app.sidebar_model.unavailable_projects.len(), 2);
 
-    let sequence = app.repository_load_sequence;
+    let sequence = app.repository_load.sequence;
     model.sequence += 1;
     model.projects[0].ordinal = 3;
     drop(app.update(Message::WorkspaceModelObserved(Box::new(
         ModelUpdate::Read(model.clone()),
     ))));
     assert_eq!(
-        app.repository_load_sequence, sequence,
+        app.repository_load.sequence, sequence,
         "a reorder elsewhere keeps the backoff"
     );
 
@@ -7973,7 +7980,7 @@ fn a_model_project_change_resets_only_its_own_backoff() {
         ModelUpdate::Read(model.clone()),
     ))))
     .unwrap();
-    assert_eq!(app.repository_load_sequence, sequence + 1);
+    assert_eq!(app.repository_load.sequence, sequence + 1);
     drop(app.update(loaded));
     assert!(
         app.project_for_repository(&model.projects[1].repository)
@@ -8053,12 +8060,12 @@ fn an_unavailable_shared_projects_try_again_reads_it_now_and_keeps_its_place() {
     assert!(!app.sidebar_model.unavailable_projects[0].reloading);
 
     std::fs::create_dir(&docs).unwrap();
-    let sequence = app.repository_load_sequence;
+    let sequence = app.repository_load.sequence;
     let retry = app.update(Message::Sidebar(SidebarAction::RetryUnavailableProject(
         docs.clone(),
     )));
     assert_eq!(
-        app.repository_load_sequence,
+        app.repository_load.sequence,
         sequence + 1,
         "Try again does not wait for the backoff"
     );
@@ -8069,7 +8076,7 @@ fn an_unavailable_shared_projects_try_again_reads_it_now_and_keeps_its_place() {
         ))),
     );
     assert_eq!(
-        app.repository_load_sequence,
+        app.repository_load.sequence,
         sequence + 1,
         "a read in flight is not started twice"
     );
@@ -8118,7 +8125,7 @@ fn closing_and_reopening_a_shared_project_fences_its_in_flight_adoption() {
         ModelUpdate::Read(model),
     ))));
     assert!(app.project_ui.closed.contains(&repository));
-    assert!(!app.repository_generations.contains_key(&old_id));
+    assert!(!app.repository_load.generations.contains_key(&old_id));
     assert!(app.shared_project_recovery.retry_deadline().is_none());
 
     let reopen = observed_project(

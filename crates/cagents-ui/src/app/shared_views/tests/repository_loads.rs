@@ -149,7 +149,7 @@ impl RestoredWorkspace {
                 )],
                 vec![],
             ));
-            app.repository_generations.insert(project.id, 1);
+            app.repository_load.generations.insert(project.id, 1);
             app.workspace_model.projects.push(ModelProject {
                 repository: repository.clone(),
                 name: format!("project-{index}"),
@@ -197,7 +197,7 @@ impl RestoredWorkspace {
             vec![],
             vec![],
         ));
-        app.repository_generations.insert(unknown, 1);
+        app.repository_load.generations.insert(unknown, 1);
         let durable = Arc::make_mut(&mut app.durable);
         for (id, project_id, ordinal) in [
             (self.unshared, self.projects[0].id, 9),

@@ -653,7 +653,7 @@ impl Cagents {
                 project_id,
                 worktree,
             } => {
-                let Some(repository) = self.github_availability.get(&project_id).and_then(GitHubAvailability::repository_key).cloned()
+                let Some(repository) = self.repository_load.github_availability.get(&project_id).and_then(GitHubAvailability::repository_key).cloned()
                 else {
                     self.status = Some(TransientNotice::warning(
                         "This repository is not associated with an authenticated GitHub remote",

@@ -647,7 +647,7 @@ impl Cagents {
         let card_focused =
             focused && self.refresh_ui.focused && !self.pane_content_inputs_blocked(id);
         let closing_terminal =
-            self.closed_terminal_cards.contains(&id) || self.terminal_close_pending(id);
+            self.terminal_close_state.closed_cards.contains(&id) || self.terminal_close_pending(id);
         let pane_offers_actions = self.terminal_retry_pending(id);
 
         let content = self.terminal_content_props(id, handle, card, chrome, card_focused);

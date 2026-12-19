@@ -1195,7 +1195,7 @@ impl Cagents {
             repository_key,
             pull_requests,
             ..
-        } = self.github_availability.get(&project.id)?
+        } = self.repository_load.github_availability.get(&project.id)?
         else {
             return None;
         };

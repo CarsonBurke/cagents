@@ -664,7 +664,7 @@ fn pull_request_label_upkeep_timing() {
         };
         let key = crate::github_identity::GitHubRepoKey::new("github.com", None, "acme", name)
             .expect("a repository");
-        app.github_availability.insert(
+        app.repository_load.github_availability.insert(
             project.id,
             crate::github::GitHubAvailability::Loading {
                 confirmed: Some(key),

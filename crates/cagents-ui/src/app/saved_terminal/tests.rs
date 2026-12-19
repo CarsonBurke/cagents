@@ -1139,7 +1139,7 @@ fn a_saved_pane_waiting_its_turn_closes_from_its_own_close() {
         request,
         command: Command::Close,
     }));
-    assert!(app.queued_card_closes.is_empty());
+    assert!(app.terminal_close_state.queued.is_empty());
     assert_eq!(
         app.workspace
             .pending_close()

@@ -189,7 +189,7 @@ impl Cagents {
             self.hold_shared_removal_for_release(card);
         }
         self.terminal_releases.staged.insert(card, release);
-        self.closed_terminal_cards.insert(card);
+        self.terminal_close_state.closed_cards.insert(card);
         self.request_card_removal(card)
     }
 
@@ -198,7 +198,7 @@ impl Cagents {
     pub(super) fn close_pane_here(&mut self, card: CardId) -> Task<Message> {
         self.shared_views.removals.remove(&card);
         self.terminal_releases.here_only.insert(card);
-        self.closed_terminal_cards.insert(card);
+        self.terminal_close_state.closed_cards.insert(card);
         self.request_card_removal(card)
     }
 
@@ -886,7 +886,7 @@ mod tests {
         app.cards.insert(card, CardRuntime::Completed);
         let session = source(&app, card);
         drop(app.update(Message::CloseCard(card)));
-        assert_eq!(app.completed_release, Some(card));
+        assert_eq!(app.terminal_close_state.completed_release, Some(card));
         (app, card, session)
     }
 

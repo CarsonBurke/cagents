@@ -568,17 +568,9 @@ pub struct Cagents {
     pull_request_observations: Arc<crate::pull_request_observations::Observations>,
     workspace_view_generation: u64,
     workspace_scroll_id: widget::Id,
-    github_availability: window_state::GitHubAvailabilityMap,
-    /// Locally derived read identity; never grants GitHub mutation authority.
-    review_repositories: HashMap<ProjectId, GitHubRepoKey>,
-    review_watches: HashMap<ProjectId, review_request_ui::Watch>,
-    /// The generation of the latest load of each project. Every generation is
-    /// drawn from `repository_load_sequence`, so generations of different
-    /// projects are ordered too: a load that reaches another project's
-    /// repository can tell whether that project has been loaded since it began.
-    repository_generations: HashMap<ProjectId, u64>,
-    repository_pr_cancellations: HashMap<ProjectId, CancellationToken>,
-    repository_load_sequence: u64,
+    /// Per-project GitHub availability, review-request watches, and repository
+    /// load generations/cancellations.
+    repository_load: review_request_ui::RepositoryLoadState,
     worktree_dialog: Option<WorktreeDialog>,
     /// Routine questions whose open dialog has "Don't ask again" ticked. The
     /// tick is kept in settings only once the action goes ahead.
@@ -590,30 +582,11 @@ pub struct Cagents {
     chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     transient_work_close: Option<window::Id>,
     automation_close_generation: u64,
-    terminal_close: Option<terminal_close::CloseIntent>,
-    queued_card_closes: close_queue::State,
-    /// The ended pane whose terminal the daemon is being asked to release.
-    completed_release: Option<CardId>,
-    /// Terminal panes hidden from the strip while the daemon is asked to
-    /// close their terminals. Each comes back if its close doesn't complete.
-    /// The strip's own record is lost when it is rebuilt; this one is not.
-    hidden_closes: HashSet<CardId>,
-    /// The daemon's answer for a hidden pane's close that has something to
-    /// ask or report, held while another dialog is open so the two never
-    /// open together.
-    held_close_answer: Option<terminal_close::HeldCloseAnswer>,
-    /// The strip's change in bringing hidden panes back, applied at the end
-    /// of the update.
-    kept_panes: Vec<crate::workspace::ViewportUpdate>,
+    /// Active terminal-close dialog, close queue, hidden-pane staging, and
+    /// close-proof tracking.
+    terminal_close_state: terminal_close::State,
     /// Workspace-slots runtime state.
     slots_ui: slots::State,
-    terminal_close_attempts: HashSet<TerminalId>,
-    terminal_close_generation: u64,
-    closed_terminal_cards: HashSet<CardId>,
-    /// Closing panes whose terminal the daemon proved gone, which reopening
-    /// must not start again.
-    proven_gone_cards: HashSet<CardId>,
-    uncertain_terminal_proofs: HashMap<CardId, HostSessionProof>,
     /// Terminals waiting to rejoin what the daemon still hosts, and those
     /// rejoining now (see `terminal_rejoin`).
     rejoining_terminals: terminal_rejoin::Rejoins,
@@ -1111,11 +1084,14 @@ impl Cagents {
         open_cards: bool,
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
-        self.repository_load_sequence = self.repository_load_sequence.wrapping_add(1);
-        let generation = self.repository_load_sequence;
-        self.repository_generations.insert(project_id, generation);
+        self.repository_load.sequence = self.repository_load.sequence.wrapping_add(1);
+        let generation = self.repository_load.sequence;
+        self.repository_load
+            .generations
+            .insert(project_id, generation);
         if let Some(previous) = self
-            .repository_pr_cancellations
+            .repository_load
+            .pr_cancellations
             .insert(project_id, CancellationToken::new())
         {
             previous.cancel();
@@ -1126,6 +1102,7 @@ impl Cagents {
         // actions until a refresh actually completes and reports otherwise.
         let availability = GitHubAvailability::Loading {
             confirmed: self
+                .repository_load
                 .github_availability
                 .get(&project_id)
                 .and_then(GitHubAvailability::repository_key)
@@ -1140,7 +1117,9 @@ impl Cagents {
             project.github_status = availability.label().into();
             project.reloading = true;
         }
-        self.github_availability.insert(project_id, availability);
+        self.repository_load
+            .github_availability
+            .insert(project_id, availability);
         self.repository_read_task(path, project_id, generation, open_cards, kind)
     }
 
@@ -1668,12 +1647,7 @@ impl Application for Cagents {
             pull_request_observations: Default::default(),
             workspace_view_generation: 0,
             workspace_scroll_id: widget::Id::new("workspace-strip-0"),
-            github_availability: window_state::GitHubAvailabilityMap::default(),
-            review_repositories: HashMap::new(),
-            review_watches: HashMap::new(),
-            repository_generations: HashMap::new(),
-            repository_pr_cancellations: HashMap::new(),
-            repository_load_sequence: 0,
+            repository_load: review_request_ui::RepositoryLoadState::default(),
             worktree_dialog: None,
             dont_ask_again: BTreeSet::new(),
             pull_request_dialog: None,
@@ -1682,18 +1656,8 @@ impl Application for Cagents {
             chat_close_confirm: None,
             transient_work_close: None,
             automation_close_generation: 0,
-            terminal_close: None,
-            queued_card_closes: close_queue::State::default(),
-            terminal_close_attempts: HashSet::new(),
-            completed_release: None,
-            hidden_closes: HashSet::new(),
-            held_close_answer: None,
-            kept_panes: Vec::new(),
+            terminal_close_state: terminal_close::State::default(),
             slots_ui: slots::State::default(),
-            terminal_close_generation: 0,
-            closed_terminal_cards: HashSet::new(),
-            proven_gone_cards: HashSet::new(),
-            uncertain_terminal_proofs: HashMap::new(),
             rejoining_terminals: terminal_rejoin::Rejoins::default(),
             terminal_releases: terminal_release::Releases::default(),
             terminal_recovery_attempts: HashSet::new(),

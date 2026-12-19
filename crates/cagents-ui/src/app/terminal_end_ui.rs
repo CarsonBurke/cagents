@@ -506,7 +506,7 @@ impl Cagents {
         for card in cards {
             if !matches!(self.cards.get(&card), Some(CardRuntime::Completed))
                 || self.terminal_close_pending(card)
-                || self.closed_terminal_cards.contains(&card)
+                || self.terminal_close_state.closed_cards.contains(&card)
             {
                 continue;
             }
@@ -558,7 +558,7 @@ impl Cagents {
         // while the daemon answered; then this screen belongs to nobody.
         let current = matches!(self.cards.get(&card), Some(CardRuntime::Completed))
             && !self.terminal_close_pending(card)
-            && !self.closed_terminal_cards.contains(&card)
+            && !self.terminal_close_state.closed_cards.contains(&card)
             && self
                 .ended_terminal(card)
                 .is_some_and(|session| session.id == terminal);

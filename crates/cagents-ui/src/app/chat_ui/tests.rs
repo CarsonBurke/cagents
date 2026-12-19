@@ -16231,7 +16231,7 @@ impl PullRequestSurfaces {
             Vec::new(),
             Vec::new(),
         ));
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         Self {
             app,
             card,
@@ -21338,8 +21338,8 @@ fn retained_shared_chat_close_parked_continuation_cannot_close_a_replacement() {
     app.card_state_mut(card).unwrap().kind = replacement.kind;
     drop(app.handle_chat_ui(Action::CloseFinished(target, Ok(()))));
     assert!(app.card_state(card).unwrap().existence.is_open());
-    assert!(app.terminal_close.is_none());
-    assert!(app.completed_release.is_none());
+    assert!(app.terminal_close_state.intent.is_none());
+    assert!(app.terminal_close_state.completed_release.is_none());
 }
 
 #[test]
@@ -24219,7 +24219,8 @@ fn saved_terminal_pane(app: &mut Cagents) -> CardId {
 /// Answers the close `card` is waiting on: its terminal is proven gone.
 fn settle_proven_gone(app: &mut Cagents, card: CardId) {
     let intent = app
-        .terminal_close
+        .terminal_close_state
+        .intent
         .clone()
         .expect("this pane's close is running");
     assert_eq!(intent.card, card);
@@ -24314,7 +24315,10 @@ fn a_chat_closing_does_not_hold_up_another_panes_close() {
     assert!(app.pane_close_owned(chat));
     let _ = app.update(Message::CloseCard(pane));
     assert_eq!(
-        app.terminal_close.as_ref().map(|intent| intent.card),
+        app.terminal_close_state
+            .intent
+            .as_ref()
+            .map(|intent| intent.card),
         Some(pane)
     );
 }
@@ -24662,7 +24666,7 @@ fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
     )));
     // Drive every daemon request to success until nothing is left to do.
     for _ in 0..8 {
-        if let Some(intent) = app.terminal_close.clone() {
+        if let Some(intent) = app.terminal_close_state.intent.clone() {
             assert!(intent.detail.is_none(), "{:?}", intent.detail);
             let _ = app.update(Message::TerminalCloseFinished {
                 card: intent.card,
@@ -24696,7 +24700,7 @@ fn a_codex_chat_closed_during_its_daemon_return_closes_its_cli_too() {
     );
     assert!(app.kept_chat_entry(origin).is_some());
     assert_eq!(app.workspace.pending_close(), None);
-    assert!(app.terminal_close.is_none());
+    assert!(app.terminal_close_state.intent.is_none());
     assert!(!app.chat_has_parked_runtime(card));
     assert!(!app.chat_ui.transition_pending());
 }

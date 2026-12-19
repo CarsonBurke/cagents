@@ -999,7 +999,7 @@ mod tests {
         // otherwise, as a review opened before the project was assigned
         // leaves it.
 
-        app.review_repositories.insert(
+        app.repository_load.review_repositories.insert(
             project,
             crate::github::GitHubRepoKey {
                 host: "github.com".into(),

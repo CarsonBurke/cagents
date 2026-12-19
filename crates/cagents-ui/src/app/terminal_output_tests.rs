@@ -1235,11 +1235,16 @@ fn terminal_copy_failure_clears_only_its_own_request() {
 #[test]
 fn confirmed_host_proof_refreshes_uncertain_terminal_metadata() {
     let (mut app, card, mut peer) = fixture();
-    app.uncertain_terminal_proofs
+    app.terminal_close_state
+        .uncertain_proofs
         .insert(card, peer.handle.proof().unwrap());
     apply(&mut app, card, &mut peer, None);
     assert_eq!(counts(), (1, 1));
-    assert!(!app.uncertain_terminal_proofs.contains_key(&card));
+    assert!(
+        !app.terminal_close_state
+            .uncertain_proofs
+            .contains_key(&card)
+    );
     reset();
     apply(&mut app, card, &mut peer, None);
     assert_eq!(counts(), (0, 0));
@@ -1928,7 +1933,7 @@ fn rejected_paste_keeps_the_actual_app_surface_proof_output_and_next_control() {
     let proof = peer.handle.proof().unwrap();
     let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
     let recovery_attempts = app.terminal_recovery_attempts.clone();
-    let uncertain = app.uncertain_terminal_proofs.clone();
+    let uncertain = app.terminal_close_state.uncertain_proofs.clone();
     let mut requests = peer.observed.try_iter().collect::<Vec<_>>();
     peer.reject_next_paste.store(true, Ordering::Relaxed);
     app.settings.confirm_multiline_paste = false;
@@ -1954,7 +1959,7 @@ fn rejected_paste_keeps_the_actual_app_surface_proof_output_and_next_control() {
     assert!(Arc::ptr_eq(&durable, &app.durable));
     assert_eq!(terminal_continuity(app.card_state(card)), Some(&continuity));
     assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
-    assert_eq!(app.uncertain_terminal_proofs, uncertain);
+    assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
     assert!(
         matches!(app.cards.get(&card), Some(CardRuntime::Terminal(surface))
         if surface.terminal_id() == peer.handle.terminal_id() && surface.host_proof() == Some(proof.clone()))
@@ -2082,7 +2087,7 @@ fn input_notice_preserves_the_actual_live_app_original_and_next_input() {
     let proof = peer.handle.proof().unwrap();
     let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
     let recovery_attempts = app.terminal_recovery_attempts.clone();
-    let uncertain = app.uncertain_terminal_proofs.clone();
+    let uncertain = app.terminal_close_state.uncertain_proofs.clone();
     let mut requests = peer.observed.try_iter().collect::<Vec<_>>();
     peer.handle.input(b"accepted prefix".to_vec()).unwrap();
     loop {
@@ -2110,7 +2115,7 @@ fn input_notice_preserves_the_actual_live_app_original_and_next_input() {
     assert!(Arc::ptr_eq(&durable, &app.durable));
     assert_eq!(terminal_continuity(app.card_state(card)), Some(&continuity));
     assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
-    assert_eq!(app.uncertain_terminal_proofs, uncertain);
+    assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
     assert!(matches!(
         app.cards.get(&card),
         Some(CardRuntime::Terminal(surface))
@@ -2396,7 +2401,7 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
         let (mut app, card, mut peer) = fixture();
         let proof = peer.handle.proof().unwrap();
         let continuity = terminal_continuity(app.card_state(card)).unwrap().clone();
-        let uncertain = app.uncertain_terminal_proofs.clone();
+        let uncertain = app.terminal_close_state.uncertain_proofs.clone();
         let recovery_attempts = app.terminal_recovery_attempts.clone();
         let mut observed = peer.observed.try_iter().collect::<Vec<_>>();
         *peer.reject_next_key.lock().unwrap() = Some(refusal);
@@ -2440,7 +2445,7 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
             "a refusal is not an exit receipt"
         );
         assert_eq!(app.terminal_recovery_attempts, recovery_attempts);
-        assert_eq!(app.uncertain_terminal_proofs, uncertain);
+        assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
         assert!(
             app.notices
                 .entries
@@ -2543,7 +2548,7 @@ fn passive_folder_loads_rebind_cached_attention_without_navigation_or_losing_exp
         .unwrap();
         assert!(loaded.worktrees.is_empty());
         let project = loaded.project.id;
-        app.repository_generations.insert(project, 1);
+        app.repository_load.generations.insert(project, 1);
         drop(app.update(Message::RepositoryLoaded {
             open_cards: false,
             project_id: project,

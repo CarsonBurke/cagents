@@ -129,7 +129,7 @@ impl Cagents {
                 Some(CardRuntime::Failed(terminal_failure::Failure::Terminal(_)))
             )
             // The pane's connection, not its terminal, is what failed.
-            && self.uncertain_terminal_proofs.contains_key(&card)
+            && self.terminal_close_state.uncertain_proofs.contains_key(&card)
             && self.ended_terminal(card).is_none()
             && !self.terminal_start_in_flight(card)
             && !self.terminal_retry_pending(card)
@@ -261,28 +261,31 @@ impl Cagents {
     /// looking on its own schedule, whatever the primary's health says.
     fn terminals_lost_off_the_primary(&self) -> bool {
         let primary = crate::device::registry().primary();
-        self.uncertain_terminal_proofs.keys().any(|&card| {
-            if self.card_endpoint(card).ok() == Some(primary) {
-                return false;
-            }
-            // As the sweep would ask for it, or once the pane's own recovery,
-            // still out, gives up.
-            match self.terminal_rejoins(card) {
-                Some(session) => !self
-                    .rejoining_terminals
-                    .answered
-                    .get(&card)
-                    .is_some_and(|(terminal, _)| *terminal == session.id),
-                None => {
-                    self.terminal_start_in_flight(card)
-                        && !self.rejoining_terminals.in_flight.contains(&card)
-                        && self.ended_terminal(card).is_none()
-                        && self
-                            .card_state(card)
-                            .is_some_and(|state| state.existence.is_open())
+        self.terminal_close_state
+            .uncertain_proofs
+            .keys()
+            .any(|&card| {
+                if self.card_endpoint(card).ok() == Some(primary) {
+                    return false;
                 }
-            }
-        })
+                // As the sweep would ask for it, or once the pane's own recovery,
+                // still out, gives up.
+                match self.terminal_rejoins(card) {
+                    Some(session) => !self
+                        .rejoining_terminals
+                        .answered
+                        .get(&card)
+                        .is_some_and(|(terminal, _)| *terminal == session.id),
+                    None => {
+                        self.terminal_start_in_flight(card)
+                            && !self.rejoining_terminals.in_flight.contains(&card)
+                            && self.ended_terminal(card).is_none()
+                            && self
+                                .card_state(card)
+                                .is_some_and(|state| state.existence.is_open())
+                    }
+                }
+            })
     }
 
     /// What a pane that rejoins by itself says, in place of its failure.
@@ -631,7 +634,7 @@ impl Cagents {
         )
             // Still the lost connection this set out to repair, not a failure
             // of its own the pane came to meanwhile.
-            && self.uncertain_terminal_proofs.contains_key(&card)
+            && self.terminal_close_state.uncertain_proofs.contains_key(&card)
             && !self.terminal_retry_pending(card)
             && !self.terminal_close_pending(card)
             && !self.pane_close_owned(card);
@@ -712,7 +715,9 @@ mod tests {
     /// reports once it gives up, and the pane's own recovery failed too.
     fn lose(app: &mut Cagents, card: CardId, peer: &Peer) -> (TerminalSession, HostSessionProof) {
         let proof = peer.handle.proof().expect("an attached terminal");
-        app.uncertain_terminal_proofs.insert(card, proof.clone());
+        app.terminal_close_state
+            .uncertain_proofs
+            .insert(card, proof.clone());
         app.fail_runtime(
             card,
             "terminal connect to cagents daemon: daemon connection was lost".into(),
@@ -968,7 +973,11 @@ mod tests {
         app.forget_terminal_rejoin(card);
         assert!(app.terminals_lost_off_the_primary());
         app.retire_ended_terminal(card, 0, None, false);
-        assert!(app.uncertain_terminal_proofs.contains_key(&card));
+        assert!(
+            app.terminal_close_state
+                .uncertain_proofs
+                .contains_key(&card)
+        );
         assert!(!app.terminals_lost_off_the_primary());
     }
 
@@ -1490,13 +1499,15 @@ mod tests {
     fn only_a_lost_connection_that_nothing_else_is_answering_rejoins() {
         let (mut app, card, peer) = fixture();
         let (session, proof) = lose(&mut app, card, &peer);
-        app.uncertain_terminal_proofs.remove(&card);
+        app.terminal_close_state.uncertain_proofs.remove(&card);
         assert!(
             app.terminal_rejoins(card).is_none(),
             "it failed for its own reason"
         );
 
-        app.uncertain_terminal_proofs.insert(card, proof.clone());
+        app.terminal_close_state
+            .uncertain_proofs
+            .insert(card, proof.clone());
         app.begin_terminal_start(card);
         assert!(
             app.terminal_rejoins(card).is_none(),
@@ -1523,7 +1534,7 @@ mod tests {
     fn a_rejoin_answered_after_a_failure_of_its_own_is_set_aside() {
         let (mut app, card, peer) = fixture();
         let (session, proof) = lose(&mut app, card, &peer);
-        app.uncertain_terminal_proofs.remove(&card);
+        app.terminal_close_state.uncertain_proofs.remove(&card);
         let hosted = Peer::new(session.clone(), proof);
         let started = StartedTerminal {
             handle: hosted.handle.clone().into(),

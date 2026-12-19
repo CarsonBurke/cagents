@@ -1820,7 +1820,7 @@ impl Cagents {
             cancellation: cancellation.clone(),
         });
         let model = self.workspace_model.identity;
-        let repository_load_sequence = self.repository_load_sequence;
+        let repository_load_sequence = self.repository_load.sequence;
         let owners_revision = crate::revision::Revisioned::revision(&self.worktree_owners);
         cosmic::task::future(async move {
             let aliases = tokio::task::spawn_blocking(move || {
@@ -1858,7 +1858,10 @@ impl Cagents {
         {
             return None;
         }
-        self.repository_generations.get(&scope.project).copied()
+        self.repository_load
+            .generations
+            .get(&scope.project)
+            .copied()
     }
 
     pub(super) fn apply_passive_owners(&mut self, read: PassiveWorktreeOwners) -> Task<Message> {
@@ -1916,7 +1919,7 @@ impl Cagents {
         };
         if selection.is_none()
             && (read.model != self.workspace_model.identity
-                || read.repository_load_sequence != self.repository_load_sequence)
+                || read.repository_load_sequence != self.repository_load.sequence)
         {
             return if read.background_roots || self.channel_ui.queued_background_worktree_owners {
                 self.start_background_owner_read()
