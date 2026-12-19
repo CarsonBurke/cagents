@@ -125,12 +125,11 @@ fn close_retained_inner(
             .map_err(|error| error.message)?;
     }
     super::super::agent_execution::preflight_retirement(host, source)?;
-    if source.launch.provider == Provider::Claude {
+    if chat::runtime::supports_retained_json_lines(source.launch.provider) {
         if matches!(source.native_continuity, chat::NativeContinuity::RetainedClaudeActor { protocol } if protocol != 2)
         {
             return Err(
-                "This retained Claude actor protocol is unsupported; its owner was preserved"
-                    .into(),
+                "This retained actor protocol is unsupported; its owner was preserved".into(),
             );
         }
         let socket = registry::socket(&registry::directory(Kind::Native)?, source.id);
@@ -142,10 +141,7 @@ fn close_retained_inner(
             .get(&source.id)
             .is_some_and(|record| record.handle.actor_identity().is_some());
         if hosted
-            || matches!(
-                source.native_continuity,
-                chat::NativeContinuity::RetainedClaudeActor { protocol: 2 }
-            )
+            || source.native_continuity.retains_provider()
             || owner.as_ref().is_some_and(|record| {
                 Handle::is_remote_record(record)
                     || record.build.as_ref().is_some_and(|build| {

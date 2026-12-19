@@ -1197,7 +1197,7 @@ pub(super) fn start_publishing(
         };
         let startup_source = session.clone();
         // Validate typed bootstrap admission before reserving a retained startup.
-        let prepared_identity = if remote {
+        let prepared_identity = if remote && session.launch.provider == Provider::Claude {
             Some(
                 adapter
                     .provider_metadata()

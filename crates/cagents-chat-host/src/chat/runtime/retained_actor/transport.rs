@@ -58,7 +58,7 @@ pub(super) const PROTOCOL: u32 = 2;
 
 /// Whether a provider's native protocol speaks line-delimited JSON and can run
 /// inside the out-of-process retained actor helper.
-pub(super) fn supports_retained_json_lines(provider: crate::agent::Provider) -> bool {
+pub fn supports_retained_json_lines(provider: crate::agent::Provider) -> bool {
     matches!(
         provider,
         crate::agent::Provider::Claude
@@ -70,7 +70,7 @@ pub(super) fn supports_retained_json_lines(provider: crate::agent::Provider) -> 
 
 /// The installed native-continuity capability reported for a retained helper
 /// hosting `provider`.
-pub(super) fn retained_continuity(provider: crate::agent::Provider) -> chat::NativeContinuity {
+pub fn retained_continuity(provider: crate::agent::Provider) -> chat::NativeContinuity {
     match provider {
         crate::agent::Provider::Claude => {
             chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL }
