@@ -1806,15 +1806,7 @@ impl Handle {
     /// subscriber of one whose judgement changed, and each new subscriber,
     /// what it now is. Returns the limits, by conversation.
     fn publish_limits(&self, host: &SharedHost, now: u64) -> BTreeMap<TerminalId, UsageLimit> {
-        let chats: Vec<(TerminalId, crate::agent::Provider, chat::runtime::Handle)> = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state
-                .chats
-                .iter()
-                .filter(|(_, record)| !record.handle.is_completed())
-                .map(|(id, record)| (*id, record.session.launch.provider, record.handle.clone()))
-                .collect()
-        };
+        let chats = host.chat_presentation().active_handles();
         // Accounts are read once a scan, and only if a provider reported a
         // limit; the judgement reads no transcript.
         let mut accounts = None;

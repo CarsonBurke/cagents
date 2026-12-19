@@ -75,18 +75,14 @@ pub(super) fn manage(
                 .and_then(|agent| agent.name)
                 .or_else(|| {
                     let session = session?;
-                    let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    state
-                        .chats
-                        .get(&session)
-                        .and_then(|chat| chat.handle.title())
-                        .or_else(|| {
-                            state
-                                .terminals
-                                .get(&session)
-                                .and_then(|terminal| terminal.conversation_title())
-                                .map(str::to_owned)
-                        })
+                    host.chat_presentation().title(session).or_else(|| {
+                        let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        state
+                            .terminals
+                            .get(&session)
+                            .and_then(|terminal| terminal.conversation_title())
+                            .map(str::to_owned)
+                    })
                 })
                 .and_then(|name| crate::names::normalize_card_name(&name))
                 .unwrap_or_else(|| "Agent conversation".into())

@@ -600,6 +600,12 @@ impl HostLock {
         Arc::clone(&self.proof)
     }
 
+    pub(in crate::host) fn session_working_directory(&self, id: TerminalId) -> Option<PathBuf> {
+        self.presentation
+            .working_directory(id)
+            .or_else(|| self.chat_presentation.working_directory(id))
+    }
+
     pub(in crate::host) fn execution(&self) -> &execution::ExecutionCoordination {
         &self.execution
     }
@@ -2306,17 +2312,6 @@ impl HostState {
     /// Erring towards inclusion only keeps a file one pass longer.
     /// The working directory session `id` was launched in, while the
     /// daemon hosts it.
-    pub(super) fn session_working_directory(&self, id: TerminalId) -> Option<PathBuf> {
-        self.terminals
-            .get(&id)
-            .map(|record| record.session.launch.working_directory.clone())
-            .or_else(|| {
-                self.chats
-                    .get(&id)
-                    .map(|record| record.session.launch.recipe.working_directory.clone())
-            })
-    }
-
     pub(crate) fn resident_terminals(&self) -> (Vec<TerminalId>, Vec<PathBuf>) {
         let mut resident: BTreeSet<TerminalId> = self.terminals.keys().copied().collect();
         resident.extend(self.spawning.iter().copied());
@@ -2952,8 +2947,11 @@ impl HostState {
         self.inventory_changed();
         self.notification_closed.remove(&terminal_id);
         self.terminal_completions.watch(terminal_id, &handle);
-        self.presentation
-            .register_worker(terminal_id, handle.clone());
+        self.presentation.register_worker(
+            terminal_id,
+            handle.clone(),
+            session.launch.working_directory.clone(),
+        );
         self.terminals.insert(
             terminal_id,
             TerminalRecord {

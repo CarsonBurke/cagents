@@ -143,14 +143,7 @@ impl Load {
         reservations: &mut Reservations,
         now: u64,
     ) -> Self {
-        let chats: Vec<_> = host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .chats
-            .iter()
-            .filter(|(_, record)| record.provider_running())
-            .map(|(id, record)| (*id, record.session.launch.provider, record.handle.clone()))
-            .collect();
+        let chats = host.chat_presentation().running_provider_handles();
         // An agent's conversation works through its prompts without anyone
         // replying in between; any other is someone's interactive chat.
         let autonomous: BTreeSet<_> = super::registry(host)

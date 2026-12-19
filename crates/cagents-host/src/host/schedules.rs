@@ -709,14 +709,7 @@ impl Handle {
             return Fired::Waits;
         }
         let control = host.control_gate().clone();
-        let provider = {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
-            state
-                .chats
-                .get(&chat.id)
-                .map(|record| record.session.launch.provider)
-        };
-        let Some(provider) = provider else {
+        let Some(provider) = host.chat_presentation().provider(chat.id) else {
             return Fired::Waits;
         };
         if agent_execution::usage_limited(provider, &chat.handle, now) {

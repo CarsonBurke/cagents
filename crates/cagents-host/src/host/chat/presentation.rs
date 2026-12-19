@@ -42,6 +42,8 @@ pub(in crate::host) struct ChatStream {
     pub(in crate::host) handle: Handle,
     pub(super) execution_instance: uuid::Uuid,
     pub(super) provider: Provider,
+    pub(super) recipe: crate::model::LaunchRecipe,
+    pub(super) initial_session_id: Option<String>,
     pub(super) working_directory: PathBuf,
     pub(in crate::host) subscribers: BTreeMap<ClientId, bool>,
     pub(in crate::host) observations: BTreeMap<ClientId, Observation>,
@@ -52,14 +54,18 @@ impl ChatStream {
         handle: Handle,
         execution_instance: uuid::Uuid,
         provider: Provider,
-        working_directory: PathBuf,
+        recipe: crate::model::LaunchRecipe,
+        initial_session_id: Option<String>,
         subscribers: BTreeMap<ClientId, bool>,
         observations: BTreeMap<ClientId, Observation>,
     ) -> Self {
+        let working_directory = recipe.working_directory.clone();
         Self {
             handle,
             execution_instance,
             provider,
+            recipe,
+            initial_session_id,
             working_directory,
             subscribers,
             observations,
@@ -77,7 +83,8 @@ impl ChatStream {
             handle,
             execution_instance,
             session.launch.provider,
-            session.launch.recipe.working_directory.clone(),
+            session.launch.recipe.clone(),
+            session.launch.session_id.clone(),
             subscribers,
             observations,
         )))
@@ -247,6 +254,85 @@ impl SharedChatPresentation {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&id)
+    }
+
+    fn snapshot_streams(&self) -> Vec<(TerminalId, Arc<Mutex<ChatStream>>)> {
+        self.streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(id, stream)| (*id, Arc::clone(stream)))
+            .collect()
+    }
+
+    pub(in crate::host) fn working_directory(&self, id: TerminalId) -> Option<PathBuf> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some(guard.working_directory.clone())
+    }
+
+    pub(in crate::host) fn provider(&self, id: TerminalId) -> Option<Provider> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some(guard.provider)
+    }
+
+    pub(in crate::host) fn title(&self, id: TerminalId) -> Option<String> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        guard.handle.title()
+    }
+
+    pub(in crate::host) fn locate_info(
+        &self,
+        id: TerminalId,
+    ) -> Option<(Provider, crate::model::LaunchRecipe, Option<String>)> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some((
+            guard.provider,
+            guard.recipe.clone(),
+            guard
+                .handle
+                .session_id()
+                .or_else(|| guard.initial_session_id.clone()),
+        ))
+    }
+
+    pub(in crate::host) fn ids_matching_provider(
+        &self,
+        predicate: impl Fn(Provider) -> bool,
+    ) -> std::collections::BTreeSet<TerminalId> {
+        self.snapshot_streams()
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let provider = stream.lock().unwrap_or_else(|p| p.into_inner()).provider;
+                predicate(provider).then_some(id)
+            })
+            .collect()
+    }
+
+    pub(in crate::host) fn active_handles(&self) -> Vec<(TerminalId, Provider, Handle)> {
+        self.snapshot_streams()
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                (!guard.handle.is_completed()).then(|| (id, guard.provider, guard.handle.clone()))
+            })
+            .collect()
+    }
+
+    pub(in crate::host) fn running_provider_handles(&self) -> Vec<(TerminalId, Provider, Handle)> {
+        self.snapshot_streams()
+            .into_iter()
+            .filter_map(|(id, stream)| {
+                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .handle
+                    .provider_running()
+                    .then(|| (id, guard.provider, guard.handle.clone()))
+            })
+            .collect()
     }
 
     pub(super) fn command_target(
@@ -451,6 +537,11 @@ impl Record {
 
     pub(in crate::host) fn any_visible(&self) -> bool {
         self.stream().any_visible()
+    }
+
+    pub(in crate::host) fn set_launch_session_id(&mut self, session_id: Option<String>) {
+        self.session.launch.session_id.clone_from(&session_id);
+        self.stream().initial_session_id = session_id;
     }
 
     #[cfg(test)]

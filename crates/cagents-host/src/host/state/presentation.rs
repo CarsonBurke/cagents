@@ -56,6 +56,7 @@ fn allocate_viewport_epoch(last: &mut u64) -> u64 {
 /// [`SharedPresentation`].
 pub(super) struct PresentationWorker {
     pub(super) handle: TerminalHandle,
+    pub(super) working_directory: PathBuf,
     /// Finite presentation revisions outlive disconnected viewports. Hidden
     /// reconnects suppress replay instead of sending their retained revision.
     pub(super) watermark: u64,
@@ -110,14 +111,27 @@ impl SharedPresentation {
         &self.watchers
     }
 
-    pub(super) fn register_worker(&self, id: TerminalId, handle: TerminalHandle) {
+    pub(super) fn register_worker(
+        &self,
+        id: TerminalId,
+        handle: TerminalHandle,
+        working_directory: PathBuf,
+    ) {
         self.lock().workers.insert(
             id,
             PresentationWorker {
                 handle,
+                working_directory,
                 watermark: 0,
             },
         );
+    }
+
+    pub(in crate::host) fn working_directory(&self, id: TerminalId) -> Option<PathBuf> {
+        self.lock()
+            .workers
+            .get(&id)
+            .map(|worker| worker.working_directory.clone())
     }
 
     pub(super) fn remove_worker(&self, id: TerminalId) {
