@@ -53,6 +53,7 @@ pub mod routing;
 pub mod schedule;
 #[cfg(feature = "host")]
 pub mod scope;
+pub mod workload;
 
 /// A used fraction past which an account is reported as approaching its
 /// limit. It is the same point past which the shell draws a budget in its

@@ -347,6 +347,7 @@ pub(in crate::host) struct AccountSelection {
     cache: Option<Cache>,
     now: u64,
     readings: OnceCell<BTreeMap<String, RoutingEntry>>,
+    evidence: OnceCell<BTreeMap<String, capacity::learning::AccountEvidence>>,
     load: Load,
     proposal: Proposal,
 }
@@ -381,6 +382,7 @@ impl AccountSelection {
             cache,
             now,
             readings: OnceCell::new(),
+            evidence: OnceCell::new(),
             load: Load::default(),
             // Launches the daemon routes run agents and commands, which
             // work without someone replying between turns.
@@ -419,6 +421,19 @@ impl AccountSelection {
                 .map(|cache| cache.load_for_routing(self.now))
                 .unwrap_or_default()
         })
+    }
+
+    /// What each account's history says about how fast its work draws on
+    /// its windows, read only once routing compares accounts.
+    fn evidence(&self, key: &str) -> Option<&capacity::learning::AccountEvidence> {
+        self.evidence
+            .get_or_init(|| {
+                self.cache
+                    .as_ref()
+                    .map(|cache| cache.consumption(self.now))
+                    .unwrap_or_default()
+            })
+            .get(key)
     }
 
     pub(in crate::host) fn select(&self, spec: &Spec) -> Result<Account, String> {
@@ -481,6 +496,7 @@ impl AccountSelection {
                     preferred,
                     self.readings(),
                     &|account| self.load.sessions(account),
+                    &|key| self.evidence(key),
                     self.proposal,
                     self.now,
                     spec.model.as_deref(),
@@ -521,6 +537,7 @@ impl AccountSelection {
             preferred,
             self.readings(),
             &|account| self.load.sessions(account),
+            &|key| self.evidence(key),
             self.proposal,
             self.now,
             request.model.as_deref(),

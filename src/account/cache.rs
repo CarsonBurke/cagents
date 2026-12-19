@@ -31,8 +31,8 @@ use super::observations::reasoning_stamp;
 pub use super::observations::{Catalog, CatalogObservation, Entry};
 
 use super::{
-    Account, AccountId, Identity, codex, history, login_history, resets::may_act_for,
-    schedule::CLOCK_SLACK,
+    Account, AccountId, Identity, capacity, codex, history, login_history, resets::may_act_for,
+    schedule::CLOCK_SLACK, workload,
 };
 use crate::agent::Provider;
 
@@ -1011,6 +1011,46 @@ impl Cache {
         history
     }
 
+    /// What the usage history and the workload measured beside it say about
+    /// how fast each account's work draws on its windows, by cache key, as
+    /// of `now`, Unix milliseconds. Reads both files without the lock; call
+    /// it off the UI thread.
+    pub fn consumption(&self, now: u64) -> BTreeMap<String, capacity::learning::AccountEvidence> {
+        let history = self.history(now);
+        if history.accounts.is_empty() {
+            return BTreeMap::new();
+        }
+        let mut workload = workload::read(&workload::path(&self.directory));
+        workload.hide_future(now);
+        capacity::learning::evidence(
+            &history,
+            &workload,
+            capacity::Behavior::default().subagent_load,
+            now,
+        )
+    }
+
+    /// Adds what the daemon measured to the workload, under the usage
+    /// cache's lock so that a second daemon briefly serving beside it during
+    /// an update adds to the same count rather than replacing it.
+    #[cfg(feature = "host")]
+    pub fn record_workload(
+        &self,
+        record: impl FnOnce(&mut workload::Workload, u64) -> bool,
+    ) -> io::Result<()> {
+        crate::secure_file::prepare_private_directory(&self.directory)?;
+        let _lock = self.lock(libc::LOCK_EX)?;
+        let now = crate::chat::now_ms()
+            .ok_or_else(|| io::Error::other("The system clock is before the Unix epoch"))?;
+        let mut workload = workload::read(&workload::path(&self.directory));
+        let mut changed = record(&mut workload, now);
+        changed |= workload.prune(None, now);
+        if changed {
+            workload::write(&self.directory, &mut workload)?;
+        }
+        Ok(())
+    }
+
     /// Path of the usage history file, whose modification time says when
     /// [`Cache::history`] has something new.
     pub fn history_path(&self) -> PathBuf {
@@ -1187,6 +1227,12 @@ impl Cache {
             && let Err(error) = history::write(&self.directory, &mut history)
         {
             tracing::debug!(%error, "account usage history could not be pruned");
+        }
+        let mut workload = workload::read(&workload::path(&self.directory));
+        if workload.prune(Some(&keep), now)
+            && let Err(error) = workload::write(&self.directory, &mut workload)
+        {
+            tracing::debug!(%error, "account workload could not be pruned");
         }
         Ok(())
     }

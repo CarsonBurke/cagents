@@ -204,6 +204,7 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
             usage: input.snapshot.as_ref(),
             antigravity_models: None,
             sessions: &[],
+            evidence: None,
         })
         .collect();
     if accounts.len() < 2 {
