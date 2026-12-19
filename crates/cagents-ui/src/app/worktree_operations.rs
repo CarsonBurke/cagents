@@ -230,24 +230,14 @@ impl Cagents {
         self.sync_worktree_operation_rows();
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || {
-                let service = RepositoryService::system("git");
-                match origin {
-                    Some(origin) => service.create_worktree_journaled_for_pr(
-                        store.as_ref(),
-                        &request,
-                        &origin.consent,
-                        generation,
-                        &token,
-                        &sender,
-                    ),
-                    None => service.create_worktree_journaled(
-                        store.as_ref(),
-                        &request,
-                        generation,
-                        &token,
-                        &sender,
-                    ),
-                }
+                pull_request_review::checkout::create_with_progress(
+                    store.as_ref(),
+                    &request,
+                    origin.as_ref().map(|origin| &origin.consent),
+                    generation,
+                    &token,
+                    &sender,
+                )
             })
             .await
             .map_err(|error| {

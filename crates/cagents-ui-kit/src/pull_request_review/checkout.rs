@@ -2,8 +2,9 @@
 //! UI state owns cancellation; dropping a review never erases an accepted job.
 
 use crate::repository::{
-    CancellationToken, CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryService,
-    WorktreeOperationReport, WorktreeOperationStore,
+    CancellationToken, CreateWorktreeRequest, PrWorktreeCreationConsent, RepositoryError,
+    RepositoryService, WorktreeInput, WorktreeOperationReport, WorktreeOperationStore,
+    WorktreeProgressEvent,
 };
 
 /// Executes an already confirmed immutable request. The journal records every
@@ -15,17 +16,46 @@ pub fn create(
     cancellation: &CancellationToken,
 ) -> WorktreeOperationReport {
     let (progress, _receiver) = async_channel::bounded(8);
+    create_with_progress(store, request, consent, 1, cancellation, &progress)
+}
+
+/// Executes an already confirmed immutable worktree request while streaming
+/// progress updates to `progress` (shared between `cagents-ui` and `ceditor`).
+pub fn create_with_progress(
+    store: &impl WorktreeOperationStore,
+    request: &CreateWorktreeRequest,
+    consent: Option<&PrWorktreeCreationConsent>,
+    generation: u64,
+    cancellation: &CancellationToken,
+    progress: &async_channel::Sender<WorktreeProgressEvent>,
+) -> WorktreeOperationReport {
     let service = RepositoryService::system("git");
     match consent {
         Some(consent) => service.create_worktree_journaled_for_pr(
             store,
             request,
             consent,
-            1,
+            generation,
             cancellation,
-            &progress,
+            progress,
         ),
-        None => service.create_worktree_journaled(store, request, 1, cancellation, &progress),
+        None => {
+            service.create_worktree_journaled(store, request, generation, cancellation, progress)
+        }
+    }
+}
+
+/// Resolves a worktree creation draft through the PR-consent path when
+/// `consent` is present, or the ordinary worktree resolution path otherwise.
+pub fn resolve_request(
+    input: &WorktreeInput,
+    consent: Option<&PrWorktreeCreationConsent>,
+    cancellation: &CancellationToken,
+) -> Result<CreateWorktreeRequest, RepositoryError> {
+    let service = RepositoryService::system("git");
+    match consent {
+        Some(consent) => service.resolve_worktree_request_for_pr(input, consent, cancellation),
+        None => service.resolve_worktree_request(input, cancellation),
     }
 }
 
@@ -51,6 +81,62 @@ pub struct PreparedCheckout {
     pub creation_consent: Option<PrWorktreeCreationConsent>,
     existing_request: Option<ExistingPrCheckoutRequest>,
     pub notice: String,
+}
+
+/// Validated next step produced by [`PreparedCheckout::into_plan`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreparedPlan {
+    ReconcileExisting {
+        reconciliation: Box<ExistingPrCheckoutPlan>,
+        notice: String,
+    },
+    CreateNew {
+        repository: PathBuf,
+        branch_input: String,
+        base: String,
+        creation_consent: Option<Box<PrWorktreeCreationConsent>>,
+        notice: String,
+    },
+}
+
+impl PreparedCheckout {
+    /// Enforces that an existing worktree carries a verified reconciliation
+    /// plan and (when `require_pr_consent` is set) a new PR checkout carries
+    /// reviewed creation consent.
+    pub fn validate(&self, require_pr_consent: bool) -> Result<(), String> {
+        if self.reconciliation.is_some() {
+            return Ok(());
+        }
+        if self.existing_worktree.is_some() {
+            return Err(
+                "Existing checkout has no verified reconciliation plan; prepare it again.".into(),
+            );
+        }
+        if require_pr_consent && self.creation_consent.is_none() {
+            return Err(
+                "New PR checkout has no reviewed creation consent. Prepare it again.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Consumes this prepared checkout into its validated [`PreparedPlan`].
+    pub fn into_plan(self, require_pr_consent: bool) -> Result<PreparedPlan, String> {
+        self.validate(require_pr_consent)?;
+        if let Some(reconciliation) = self.reconciliation {
+            return Ok(PreparedPlan::ReconcileExisting {
+                reconciliation: Box::new(reconciliation),
+                notice: self.notice,
+            });
+        }
+        Ok(PreparedPlan::CreateNew {
+            repository: self.repository,
+            branch_input: self.branch_input,
+            base: self.base,
+            creation_consent: self.creation_consent.map(Box::new),
+            notice: self.notice,
+        })
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -628,5 +714,39 @@ mod tests {
         assert_eq!(request.tracking, PrCheckoutTracking::ReadOnly);
         assert_eq!(request.expected_head, target.head);
         assert!(planned.reconciliation.is_none());
+    }
+
+    #[test]
+    fn prepared_plan_enforces_reconciliation_and_consent_invariants() {
+        let base = PreparedCheckout {
+            repository: PathBuf::from("/repo"),
+            branch_input: "origin/feat".into(),
+            base: "origin/feat".into(),
+            existing_worktree: Some(PathBuf::from("/existing")),
+            reconciliation: None,
+            creation_consent: None,
+            existing_request: None,
+            notice: "notice".into(),
+        };
+        assert_eq!(
+            base.clone().into_plan(true).unwrap_err(),
+            "Existing checkout has no verified reconciliation plan; prepare it again."
+        );
+
+        let no_consent = PreparedCheckout {
+            existing_worktree: None,
+            ..base.clone()
+        };
+        assert_eq!(
+            no_consent.clone().into_plan(true).unwrap_err(),
+            "New PR checkout has no reviewed creation consent. Prepare it again."
+        );
+        assert!(matches!(
+            no_consent.into_plan(false),
+            Ok(PreparedPlan::CreateNew {
+                creation_consent: None,
+                ..
+            })
+        ));
     }
 }
