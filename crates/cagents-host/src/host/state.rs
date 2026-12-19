@@ -567,6 +567,67 @@ impl SharedHistoryRetirement {
     }
 }
 
+/// Leaf-locked map of pending Codex shared-server binding previews shared
+/// between [`HostLock`] and [`HostState`] so conversation preview/selection
+/// RPCs never serialize on `HostMutex<HostState>`.
+///
+/// Lock order: `HostMutex<HostState>` -> `SharedChatBindings`. Never acquire
+/// `HostMutex<HostState>` while holding this lock.
+#[derive(Clone, Default)]
+pub(in crate::host) struct SharedChatBindings(
+    Arc<Mutex<BTreeMap<TerminalId, super::chat::PendingBinding>>>,
+);
+
+impl SharedChatBindings {
+    pub(in crate::host) fn insert_bounded(
+        &self,
+        id: TerminalId,
+        binding: super::chat::PendingBinding,
+        now: Instant,
+        limit: usize,
+    ) -> bool {
+        let mut bindings = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        bindings.retain(|_, existing| existing.is_live(now));
+        if bindings.len() >= limit && !bindings.contains_key(&id) {
+            return false;
+        }
+        bindings.insert(id, binding);
+        true
+    }
+
+    pub(in crate::host) fn take_matching(
+        &self,
+        id: TerminalId,
+        token: &str,
+    ) -> Option<super::chat::PendingBinding> {
+        let mut bindings = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = bindings
+            .get(&id)
+            .is_some_and(|binding| binding.matches_token(token));
+        matched.then(|| bindings.remove(&id)).flatten()
+    }
+
+    pub(in crate::host) fn contains_key(&self, id: &TerminalId) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains_key(id)
+    }
+
+    pub(in crate::host) fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).is_empty()
+    }
+
+    pub(in crate::host) fn working_directories(&self) -> Vec<PathBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .map(|binding| binding.working_directory().to_owned())
+            .collect()
+    }
+}
+
 pub(in crate::host) type ExecutionStartup = (
     crate::agent_execution::HostedSession,
     Arc<crate::chat::protocol::ExecutionContext>,
@@ -792,6 +853,7 @@ pub(crate) struct HostLock {
     chat_presentation: super::chat::presentation::SharedChatPresentation,
     terminal_hooks: SharedTerminalHooks,
     execution_startups: SharedExecutionStartups,
+    chat_bindings: SharedChatBindings,
     history_retirement: SharedHistoryRetirement,
     claude_settings: Arc<super::chat::settings_watch::Watcher>,
     lifecycle: SharedLifecycle,
@@ -830,6 +892,7 @@ impl HostLock {
         let chat_presentation = state.chat_presentation.clone();
         let terminal_hooks = state.terminal_hooks.clone();
         let execution_startups = state.execution_startups.clone();
+        let chat_bindings = state.chat_bindings.clone();
         let history_retirement = state.history_retirement.clone();
         let claude_settings = Arc::clone(&state.claude_settings);
         let lifecycle = state.lifecycle.clone();
@@ -866,6 +929,7 @@ impl HostLock {
             chat_presentation,
             terminal_hooks,
             execution_startups,
+            chat_bindings,
             history_retirement,
             claude_settings,
             lifecycle,
@@ -1111,6 +1175,10 @@ impl HostLock {
 
     pub(in crate::host) fn execution_startups(&self) -> &SharedExecutionStartups {
         &self.execution_startups
+    }
+
+    pub(in crate::host) fn chat_bindings(&self) -> &SharedChatBindings {
+        &self.chat_bindings
     }
 
     pub(in crate::host) fn history_retirement(&self) -> &SharedHistoryRetirement {
@@ -1636,7 +1704,7 @@ pub(crate) struct HostState {
     pub(super) pane_chat_starts: BTreeMap<CardId, super::chat::pane_start::Claim>,
     /// Private inventory exclusions for exact historical cleanup reservations.
     pub(super) historical_chat_retirements: BTreeMap<TerminalId, crate::chat::Session>,
-    pub(super) chat_bindings: BTreeMap<TerminalId, super::chat::PendingBinding>,
+    pub(super) chat_bindings: SharedChatBindings,
     pub(super) native_closing: BTreeMap<TerminalId, super::chat::NativeClose>,
     pub(super) native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     pub(super) native_execution_observations: super::agent_execution::observations::Pending,
@@ -1918,7 +1986,7 @@ impl HostState {
             chat_close_reservations: BTreeMap::new(),
             pane_chat_starts: BTreeMap::new(),
             historical_chat_retirements: BTreeMap::new(),
-            chat_bindings: BTreeMap::new(),
+            chat_bindings: SharedChatBindings::default(),
             native_closing: BTreeMap::new(),
             native_actor_outcomes: Default::default(),
             native_execution_observations: Default::default(),
