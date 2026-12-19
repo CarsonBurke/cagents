@@ -759,3 +759,58 @@ fn file_editor_is_named_and_says_how_to_leave_it() {
         assert!(!editor.is_read_only());
     }
 }
+
+/// An editor mounted again, as after a diff or another tab was shown in
+/// its place, tells its document where focus is on its first event, so a
+/// document told it held the keyboard before does not keep saying how to
+/// leave an editor that no longer has it.
+#[test]
+fn a_remounted_editor_reports_where_focus_is() {
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+    use cosmic::iced::{Rectangle, Size, mouse};
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", NESTED);
+    drop(runtime.update(RepositoryAction::EditorFocus {
+        card,
+        change: text_editor::FocusChange::Keyboard,
+    }));
+    let published = {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("the fixture opens an editable buffer");
+        };
+        let mut element = editable_document_view(card, &runtime, document, TabFocus::default());
+        let mut tree = Tree::new(&element);
+        let bounds = Rectangle::with_size(Size::new(600.0, 400.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut published = Vec::new();
+        let mut shell = Shell::new(&mut published);
+        element.as_widget_mut().update(
+            &mut tree,
+            &cosmic::iced::Event::Mouse(mouse::Event::CursorLeft),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        drop(shell);
+        published
+    };
+    assert!(matches!(
+        published.as_slice(),
+        [RepositoryAction::EditorFocus {
+            change: text_editor::FocusChange::Lost,
+            ..
+        }]
+    ));
+    for action in published {
+        drop(runtime.update(action));
+    }
+    assert!(!runtime.keyboard_focus);
+}

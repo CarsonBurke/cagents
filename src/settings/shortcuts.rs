@@ -270,7 +270,9 @@ impl KeyboardShortcuts {
                 open_candidates: chords(&["Cmd+Shift+K"]),
                 new_editor: Vec::new(),
                 // `Cmd+M` minimizes and `Cmd+Shift+M` picks the chat's
-                // model; VS Code's `Ctrl+Shift+M` would leave Command out.
+                // model. VS Code's `Ctrl+Shift+M` would be the only chord
+                // here without Command, which Control alone gives a
+                // terminal.
                 toggle_tab_focus: chords(&["Cmd+Ctrl+M"]),
             },
         }

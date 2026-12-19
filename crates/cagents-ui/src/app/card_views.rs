@@ -613,8 +613,9 @@ impl Cagents {
                 } else {
                     0.0
                 };
-                widget::container(repository_widget::view_with_review(id, runtime, None, self.tab_focus())
-                    .map(Message::Repository))
+                let body = repository_widget::view_with_review(id, runtime, None, self.tab_focus())
+                    .map(Message::Repository);
+                widget::container(body)
                     .padding(Padding::ZERO.top(top))
                     .width(Length::Fill)
                     .height(Length::Fill)

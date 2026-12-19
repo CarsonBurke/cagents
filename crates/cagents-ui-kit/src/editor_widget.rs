@@ -681,6 +681,8 @@ where
     on_hover: Option<Box<dyn Fn(Option<Position>) -> Message + 'a>>,
     on_definition: Option<Box<dyn Fn(Position) -> Message + 'a>>,
     on_focus: Option<Box<dyn Fn(FocusChange) -> Message + 'a>>,
+    /// Whether the owner takes the editor to hold focus.
+    assumed_focus: bool,
     /// What assistive technology calls the editor, such as its file's name.
     name: Option<String>,
     /// What assistive technology says about the editor after its name, such
@@ -725,6 +727,7 @@ where
             on_hover: None,
             on_definition: None,
             on_focus: None,
+            assumed_focus: false,
             name: None,
             description: None,
             find_matches: None,
@@ -819,6 +822,14 @@ where
         self
     }
 
+    /// Whether the owner takes the editor to hold focus, as its last
+    /// [`on_focus`](Self::on_focus) report left it. A newly mounted editor,
+    /// or one handed another document, reports only where this is wrong.
+    pub fn assumed_focus(mut self, assumed_focus: bool) -> Self {
+        self.assumed_focus = assumed_focus;
+        self
+    }
+
     /// Names the editor to assistive technology, which announces it as a
     /// multi-line text field. It needs an [`id`](Self::id) to be published.
     pub fn name(mut self, name: impl Into<String>) -> Self {
@@ -887,6 +898,7 @@ where
             on_hover: self.on_hover,
             on_definition: self.on_definition,
             on_focus: self.on_focus,
+            assumed_focus: self.assumed_focus,
             name: self.name,
             description: self.description,
             find_matches: self.find_matches,
@@ -2337,8 +2349,10 @@ pub struct State<Highlighter: text::Highlighter, Theme = cosmic::Theme> {
     /// Where the pointer keeps the popup open: the popup and the gap between
     /// it and its anchor's line, in the editor's layout space.
     popup_bounds: Option<Rectangle>,
-    /// Whether [`TextEditor::on_focus`] last said the editor holds focus.
-    reported_focus: bool,
+    /// Whether [`TextEditor::on_focus`] last said the editor holds focus;
+    /// `None` for a newly mounted editor, or one handed another document,
+    /// which takes [`TextEditor::assumed_focus`] as said.
+    reported_focus: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -2428,7 +2442,7 @@ where
             hover: None,
             shown_hover: None,
             popup_bounds: None,
-            reported_focus: false,
+            reported_focus: None,
         })
     }
 
@@ -2448,6 +2462,11 @@ where
         let identity = self.content.0.borrow().identity;
         // The named editor keeps its widget tree when a different file loads.
         if state.content_identity != identity || self.on_edit.is_none() {
+            // A different document hears where focus is, as the one before
+            // it may have been told it held it.
+            if state.content_identity != identity {
+                state.reported_focus = None;
+            }
             state.content_identity = identity;
             state.pending_paste.clear();
         }
@@ -2625,10 +2644,10 @@ where
         let geometry = self.scroll_geometry(layout.bounds());
         let state = tree.state.downcast_mut::<State<Highlighter, Theme>>();
         if let Some(on_focus) = &self.on_focus
-            && state.focus.is_some() != state.reported_focus
+            && *state.reported_focus.get_or_insert(self.assumed_focus) != state.focus.is_some()
         {
-            state.reported_focus = state.focus.is_some();
-            shell.publish(on_focus(if !state.reported_focus {
+            state.reported_focus = Some(state.focus.is_some());
+            shell.publish(on_focus(if state.focus.is_none() {
                 FocusChange::Lost
             } else if crate::interaction::pointer_pressed_last() {
                 FocusChange::Pointer

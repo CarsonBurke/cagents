@@ -2052,6 +2052,7 @@ pub(super) fn editable_document_view<'a>(
             )
             .description(tab.description())
             .on_focus(move |change| RepositoryAction::EditorFocus { card, change })
+            .assumed_focus(runtime.keyboard_focus)
             .highlight_with::<crate::editor_highlight::Highlighter>(
                 crate::editor_highlight::Settings {
                     code: document.highlighter(runtime.syntax_theme, cosmic::theme::is_dark()),
