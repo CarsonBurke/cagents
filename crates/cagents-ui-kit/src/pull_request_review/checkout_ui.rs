@@ -3,6 +3,14 @@
 use super::*;
 use crate::repository::{ExistingPrCheckoutPlan, PrCheckoutDisposition, VerifiedPrCheckout};
 
+const STALE_EXISTING_CHECKOUT_NOTICE: &str =
+    "The PR branch, source or head changed. Prepare checkout again.";
+const STALE_EXISTING_CHECKOUT_CANCEL_NOTICE: &str =
+    "Cancellation requested because the PR changed; waiting for the checkout outcome.";
+const STALE_EXISTING_CHECKOUT_SETTLED_NOTICE: &str = "The pull request changed while it was being checked out. The checkout was kept; prepare checkout again once the review updates.";
+const STALE_EXISTING_CHECKOUT_OPEN_NOTICE: &str =
+    "The checkout no longer matches this review. Prepare checkout again.";
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Confirm,
@@ -51,6 +59,49 @@ impl State {
         self.existing_checkout.accepted = true;
         self.existing_checkout.cancellation = Some(CancellationToken::new());
         self.existing_checkout.ticket
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn existing_checkout_offered(&self) -> bool {
+        self.existing_checkout.plan.is_some()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn existing_checkout_cancellation(&self) -> Option<CancellationToken> {
+        self.existing_checkout.cancellation.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn existing_checkout_completed(&self) -> Option<&VerifiedPrCheckout> {
+        self.existing_checkout.completed.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn existing_checkout_error(&self) -> Option<&str> {
+        self.existing_checkout.error.as_deref()
+    }
+
+    pub(super) fn invalidate_stale_existing_checkout(&mut self) {
+        let stale = match (&self.existing_checkout.target, &self.existing_checkout.plan) {
+            (Some(target), Some(plan)) => !self.existing_checkout_plan_is_current(target, plan),
+            _ => false,
+        };
+        if !stale {
+            return;
+        }
+        let busy = self.existing_checkout.cancellation.is_some();
+        if let Some(cancel) = &self.existing_checkout.cancellation {
+            cancel.cancel();
+        }
+        let had_completed = self.existing_checkout.completed.take().is_some();
+        if busy {
+            self.existing_checkout.error = Some(STALE_EXISTING_CHECKOUT_CANCEL_NOTICE.into());
+        } else if had_completed
+            || !self.existing_checkout.accepted
+            || self.existing_checkout.error.is_none()
+        {
+            self.existing_checkout.error = Some(STALE_EXISTING_CHECKOUT_NOTICE.into());
+        }
     }
 
     pub fn checkout_target_is_current(&self, target: &CheckoutTarget) -> bool {
@@ -267,10 +318,26 @@ impl State {
                     .cancellation
                     .take()
                     .is_some_and(|token| token.is_cancelled());
+                let current = self
+                    .existing_checkout
+                    .target
+                    .as_ref()
+                    .zip(self.existing_checkout.plan.as_ref())
+                    .is_some_and(|(target, plan)| {
+                        self.existing_checkout_plan_is_current(target, plan)
+                    });
                 match result {
+                    Ok(_receipt) if !current => {
+                        self.existing_checkout.completed = None;
+                        self.existing_checkout.error =
+                            Some(STALE_EXISTING_CHECKOUT_SETTLED_NOTICE.into());
+                    }
                     Ok(receipt) => {
                         self.existing_checkout.completed = Some(receipt);
-                        self.existing_checkout.error=cancelled.then(||"Checkout reconciliation completed after cancellation was requested. Review the outcome before opening it.".into());
+                        self.existing_checkout.error = cancelled.then(|| {
+                            "Checkout reconciliation completed after cancellation was requested. Review the outcome before opening it."
+                                .into()
+                        });
                     }
                     Err(error) => self.existing_checkout.error = Some(error),
                 }
@@ -284,10 +351,7 @@ impl State {
                     return ActionTask::none();
                 };
                 if self.refreshing || !self.existing_checkout_plan_is_current(target, plan) {
-                    self.existing_checkout.error = Some(
-                        "The checkout no longer matches this review. Prepare checkout again."
-                            .into(),
-                    );
+                    self.existing_checkout.error = Some(STALE_EXISTING_CHECKOUT_OPEN_NOTICE.into());
                     return ActionTask::none();
                 }
                 let path = match checkout::verified_existing_path(target, plan, receipt) {
@@ -325,11 +389,18 @@ impl State {
             )
             .into(),
         ];
-        if !current {
-            rows.push(
-                design::caption("The PR branch, source or head changed. Prepare checkout again.")
-                    .into(),
-            );
+        if !current
+            && !matches!(
+                self.existing_checkout.error.as_deref(),
+                Some(
+                    STALE_EXISTING_CHECKOUT_NOTICE
+                        | STALE_EXISTING_CHECKOUT_CANCEL_NOTICE
+                        | STALE_EXISTING_CHECKOUT_SETTLED_NOTICE
+                        | STALE_EXISTING_CHECKOUT_OPEN_NOTICE
+                )
+            )
+        {
+            rows.push(design::caption(STALE_EXISTING_CHECKOUT_NOTICE).into());
         }
         if let Some(error) = &self.existing_checkout.error {
             rows.push(design::caption(error).into());
@@ -1009,6 +1080,142 @@ pub(crate) mod tests {
         assert!(
             state.take_effects().is_empty(),
             "refused or stale receipts never open a worktree"
+        );
+    }
+
+    #[test]
+    fn adopt_cancels_inflight_existing_checkout_and_rejects_stale_receipt_on_same_head_identity_change()
+     {
+        if isolated_fixture_case(concat!(
+            module_path!(),
+            "::",
+            "adopt_cancels_inflight_existing_checkout_and_rejects_stale_receipt_on_same_head_identity_change"
+        )) {
+            return;
+        }
+        let fixture = ExistingCheckout::new();
+        let plan = fixture.plan();
+        let service = RepositoryService::system("git");
+        let receipt = service
+            .reconcile_existing_pr_checkout(&plan, &CancellationToken::new())
+            .unwrap();
+        for changed_source in [false, true] {
+            for phase in 0..3 {
+                let mut state = State::new(
+                    Arc::new(crate::github::GitHubService::system("gh")),
+                    RepositoryService::system("git"),
+                );
+                fixture.open_review(&mut state);
+                let _ = state.take_effects();
+                drop(state.offer_existing_checkout(
+                    fixture.target(),
+                    plan.clone(),
+                    "Set upstream.".into(),
+                ));
+                let ticket = if phase == 1 {
+                    Some(state.fixture_existing_checkout_pending())
+                } else {
+                    if phase == 2 {
+                        let ticket = state.fixture_existing_checkout_pending();
+                        let generation = state.generation;
+                        drop(state.update(super::super::Action::ExistingCheckout(
+                            Action::Finished {
+                                generation,
+                                ticket,
+                                result: Ok(receipt.clone()),
+                            },
+                        )));
+                        assert!(state.existing_checkout_completed().is_some());
+                    }
+                    None
+                };
+                let token = state.existing_checkout_cancellation();
+                let mut refreshed = super::super::test_support::loaded(Vec::new(), Vec::new());
+                refreshed.pull_request = fixture.pull_request();
+                refreshed.context.head_oid = fixture.head.as_str().to_owned();
+                refreshed.range = fixture.range();
+                if changed_source {
+                    refreshed
+                        .pull_request
+                        .head_repository_owner
+                        .as_mut()
+                        .unwrap()
+                        .login = "other".into();
+                } else {
+                    refreshed.pull_request.head_ref_name = "renamed".into();
+                }
+                super::super::test_support::finish_load(&mut state, refreshed);
+                if let Some(token) = token {
+                    assert!(
+                        token.is_cancelled(),
+                        "in-flight reconciliation must cancel when PR branch/source changes"
+                    );
+                }
+                match phase {
+                    0 => {
+                        drop(state.update(super::super::Action::ExistingCheckout(Action::Confirm)));
+                    }
+                    1 => {
+                        let generation = state.generation;
+                        drop(state.update(super::super::Action::ExistingCheckout(
+                            Action::Finished {
+                                generation,
+                                ticket: ticket.unwrap(),
+                                result: Ok(receipt.clone()),
+                            },
+                        )));
+                        assert_eq!(
+                            state.existing_checkout_error(),
+                            Some(STALE_EXISTING_CHECKOUT_SETTLED_NOTICE),
+                        );
+                        // A subsequent refresh must not clobber the settled outcome notice.
+                        let mut later = super::super::test_support::loaded(Vec::new(), Vec::new());
+                        later.pull_request = fixture.pull_request();
+                        later.context.head_oid = fixture.head.as_str().to_owned();
+                        later.range = fixture.range();
+                        later.pull_request.head_ref_name = "renamed-again".into();
+                        super::super::test_support::finish_load(&mut state, later);
+                        assert_eq!(
+                            state.existing_checkout_error(),
+                            Some(STALE_EXISTING_CHECKOUT_SETTLED_NOTICE),
+                        );
+                    }
+                    _ => {
+                        drop(state.update(super::super::Action::ExistingCheckout(Action::Open)));
+                    }
+                }
+                assert!(!state.existing_checkout.busy());
+                assert!(state.existing_checkout_completed().is_none());
+                assert!(state.existing_checkout_error().is_some());
+                assert!(state.take_effects().is_empty());
+            }
+        }
+        // A settled reconciliation failure is preserved across later stale refreshes.
+        let mut state = State::new(
+            Arc::new(crate::github::GitHubService::system("gh")),
+            RepositoryService::system("git"),
+        );
+        fixture.open_review(&mut state);
+        let _ = state.take_effects();
+        drop(state.offer_existing_checkout(fixture.target(), plan, "Set upstream.".into()));
+        let ticket = state.fixture_existing_checkout_pending();
+        let generation = state.generation;
+        drop(
+            state.update(super::super::Action::ExistingCheckout(Action::Finished {
+                generation,
+                ticket,
+                result: Err("git refused fast-forward".into()),
+            })),
+        );
+        let mut refreshed = super::super::test_support::loaded(Vec::new(), Vec::new());
+        refreshed.pull_request = fixture.pull_request();
+        refreshed.context.head_oid = fixture.head.as_str().to_owned();
+        refreshed.range = fixture.range();
+        refreshed.pull_request.head_ref_name = "renamed-after-error".into();
+        super::super::test_support::finish_load(&mut state, refreshed);
+        assert_eq!(
+            state.existing_checkout_error(),
+            Some("git refused fast-forward"),
         );
     }
 }

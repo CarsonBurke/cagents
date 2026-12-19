@@ -1491,7 +1491,30 @@ impl Editor {
         })
     }
 
+    pub(super) fn review_panel_visible(&self, tab: &Tab) -> bool {
+        self.sidebar_open
+            && tab.git
+            && self.sidebar_panel == WorktreePanel::PullRequests
+            && tab.review.is_open()
+    }
+
+    fn block_close_if_review_busy(&mut self, id: CardId) -> bool {
+        let Some(reason) = self.tab(id).and_then(|tab| tab.review.restart_blocker()) else {
+            return false;
+        };
+        if self.closing == Some(id) {
+            self.closing = None;
+            self.close_confirmed = false;
+        }
+        self.exiting = false;
+        self.notice = Some(reason.to_owned());
+        true
+    }
+
     pub(super) fn request_close(&mut self, id: CardId) -> Task<Message> {
+        if self.block_close_if_review_busy(id) {
+            return Task::none();
+        }
         if let Some(save) = self.close_after_save(id) {
             return save;
         }
@@ -1500,6 +1523,9 @@ impl Editor {
 
     /// Closes `id`, or asks what to do with edits or work that keep it open.
     pub(super) fn close_or_prompt(&mut self, id: CardId) -> Task<Message> {
+        if self.block_close_if_review_busy(id) {
+            return Task::none();
+        }
         if let Some(focus) = self.close_prompt_focus(id) {
             self.activate(id);
             self.closing = Some(id);
@@ -1529,6 +1555,15 @@ impl Editor {
             self.notice = Some(
                 "Finish or resolve retained file operations before closing this window.".into(),
             );
+            return Task::none();
+        }
+        if let Some(reason) = self
+            .tabs
+            .iter()
+            .find_map(|tab| tab.review.restart_blocker())
+        {
+            self.exiting = false;
+            self.notice = Some(reason.to_owned());
             return Task::none();
         }
 
