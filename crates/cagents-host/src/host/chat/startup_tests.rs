@@ -193,7 +193,7 @@ fn managed_pane_retries_the_original_cleanup_before_replacing_its_provider() {
     assert_eq!(failure.attempts.load(Ordering::Relaxed), 3);
     let state = host.lock().unwrap();
     assert!(state.native_actor_startups.is_empty());
-    let replacement = state.chats[&source.id].handle.clone();
+    let replacement = state.chats[&source.id].handle();
     assert_ne!(original.provider_process(), replacement.provider_process());
     drop(state);
     replacement.close().unwrap();

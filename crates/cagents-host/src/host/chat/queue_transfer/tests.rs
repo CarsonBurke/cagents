@@ -292,7 +292,7 @@ fn reconnect_recovers_the_prior_exact_queue_while_its_replacement_runs() {
     assert!(history.read_exited_chat_queue(source).unwrap().is_none());
     assert_eq!(archive.state.lock().unwrap().bytes, 0);
     assert_eq!(
-        host.lock().unwrap().chats[&id].execution_instance,
+        host.lock().unwrap().chats[&id].execution_instance(),
         replacement
     );
     assert!(!handle.is_completed());
@@ -387,11 +387,8 @@ fn a_lost_close_reply_does_not_make_the_exact_receipt_unreadable() {
             Default::default(),
         );
         super::super::Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,

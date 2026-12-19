@@ -187,7 +187,7 @@ fn completed_retained_automation_retires_only_after_exact_idle_close() {
     else {
         panic!("automation did not establish its native source");
     };
-    let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&source.id].handle();
     let identity = handle
         .actor_identity()
         .expect("this regression must execute the real retained helper");
@@ -411,7 +411,7 @@ fn a_replaced_fresh_automation_releases_its_handle_and_reopens_from_history() {
     let Some(HostedSession::Chat(source)) = &authoritative.session else {
         panic!("expected the exact hosted conversation");
     };
-    let original = host.lock().unwrap().chats[&source.id].handle.clone();
+    let original = host.lock().unwrap().chats[&source.id].handle();
     let conversation = original
         .confirmed_session_id()
         .expect("the fixture provider confirmed its conversation");
@@ -594,7 +594,7 @@ fn a_hidden_fresh_automation_reopens_its_saved_conversation_from_history() {
         (firing, source.id())
     };
     let card = CardId::from_uuid(accepted.agent.id.as_uuid());
-    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&chat_id].handle();
     let conversation = handle.confirmed_session_id().unwrap();
     save_confirmed_claude_history(&path, &conversation, &automation.definition.prompt);
     let control = host.lock().unwrap().control_gate.clone();
@@ -733,7 +733,7 @@ fn a_stopped_agent_reopens_only_in_the_directory_it_was_accepted_in() {
     assert_eq!(directories(), [nested.as_path()]);
 
     // Its provider stops while the agent stays open.
-    let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&source.id].handle();
     handle
         .actor_identity()
         .expect("this regression must execute the real retained helper");

@@ -168,7 +168,7 @@ fn a_window_reopens_an_agents_conversation_only_in_its_directory() {
     };
     // ChatAttached can arrive before the provider runs its initialization.
     // The fixture logs its directory before replying to initialize.
-    let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session.id].handle();
     crate::test_timing::eventually("the reopened Claude provider becoming ready", || {
         handle.is_ready()
     });

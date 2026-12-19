@@ -171,7 +171,7 @@ pub(super) fn admit_account_recovery(
             error("The original conversation is no longer hosted; reconnect before switching accounts")
         })?;
         if record.current_session() != *source
-            || record.handle.confirmed_session_id() != source.launch.session_id
+            || record.handle().confirmed_session_id() != source.launch.session_id
             || record.returning_terminal()
             || record.paired_terminal.is_some()
             || state.chat_handoffs.contains_key(&source.id)
@@ -285,9 +285,9 @@ pub(super) fn recover_account(
     {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
-            record.session.launch.provider != source.launch.provider
-                || record.session.launch.recipe != source.launch.recipe
-                || record.handle.session_id() != source.launch.session_id
+            record.session().launch.provider != source.launch.provider
+                || record.session().launch.recipe != source.launch.recipe
+                || record.handle().session_id() != source.launch.session_id
         }) {
             return Err(error(
                 "The original hosted conversation changed before account recovery",
@@ -297,7 +297,7 @@ pub(super) fn recover_account(
             || state
                 .chats
                 .get(&source.id)
-                .is_some_and(|record| record.handle.owns_work())
+                .is_some_and(|record| record.handle().owns_work())
             || state
                 .terminals
                 .get(&source.id)
@@ -358,7 +358,7 @@ pub(super) fn recover_account(
         .chats
         .get(&id)
         .ok_or_else(|| unavailable("The account recovery candidate disappeared"))?
-        .handle
+        .handle()
         .clone();
     let confirmation = confirm_saved_conversation(
         &handle,
@@ -370,17 +370,17 @@ pub(super) fn recover_account(
     let response = confirmation.map_err(unavailable).and_then(|()| {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = attached(&state, client, id)?;
-        if !record.handle.same_actor(&handle)
-            || !chat::is_account_recovery(&source, &record.session)
+        if !record.handle().same_actor(&handle)
+            || !chat::is_account_recovery(&source, &record.session())
         {
             return Err(error(
                 "The account recovery candidate changed before confirmation",
             ));
         }
         let attachment = (
-            record.session.clone(),
-            record.handle.clone(),
-            record.execution_instance,
+            record.session(),
+            record.handle(),
+            record.execution_instance(),
         );
         drop(state);
         current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
@@ -435,10 +435,10 @@ pub(in crate::host) fn resume_direct(
             ));
         }
         let record = state.chats.get(&source.id).ok_or_else(changed)?;
-        let execution = if record.handle.is_completed() {
-            ResumeExecution::Stopped(record.execution_instance)
+        let execution = if record.handle().is_completed() {
+            ResumeExecution::Stopped(record.execution_instance())
         } else {
-            ResumeExecution::Reopened(record.execution_instance)
+            ResumeExecution::Reopened(record.execution_instance())
         };
         let resume = state
             .direct_chat_resumes
@@ -455,7 +455,7 @@ pub(in crate::host) fn resume_direct(
         let mut expected = source.clone();
         // A resumed actor can learn its own continuity after it starts.
         expected.native_continuity = current.native_continuity.clone();
-        let confirmed = record.handle.confirmed_session_id();
+        let confirmed = record.handle().confirmed_session_id();
         if resume.login_refusal
             && matches!(execution, ResumeExecution::Reopened(_))
             && source.launch.session_id.is_none()
@@ -473,8 +473,8 @@ pub(in crate::host) fn resume_direct(
             || ((resume.login_refusal || resume.permission_mode.is_none())
                 && (source.terminal.is_some() || record.paired_terminal.is_some()))
             || record.returning_terminal()
-            || record.handle.actor_identity().is_some()
-            || record.handle.is_read_only_history()
+            || record.handle().actor_identity().is_some()
+            || record.handle().is_read_only_history()
         {
             return Err(changed());
         }
@@ -624,16 +624,16 @@ pub(super) fn parked_direct_resume(state: &HostState, source: &Session) -> Optio
         || source.terminal.is_some()
         || record.paired_terminal.is_some()
         || record.returning_terminal()
-        || !record.handle.provider_parked()
-        || record.handle.failure().is_some()
-        || record.handle.launch_account_scope().is_err()
+        || !record.handle().provider_parked()
+        || record.handle().failure().is_some()
+        || record.handle().launch_account_scope().is_err()
     {
         return None;
     }
     let permission_mode = match source.launch.provider {
         Provider::Antigravity => Some(
             record
-                .handle
+                .handle()
                 .stopped_antigravity_policy()?
                 .mode()
                 .to_owned(),
@@ -641,16 +641,16 @@ pub(super) fn parked_direct_resume(state: &HostState, source: &Session) -> Optio
         Provider::Codex
             if cfg!(target_os = "linux")
                 && source.owns_codex_listener()
-                && record.handle.codex_idle_policy().is_some() =>
+                && record.handle().codex_idle_policy().is_some() =>
         {
             None
         }
         _ => return None,
     };
-    let (model, reasoning) = record.handle.local_model_settings()?;
+    let (model, reasoning) = record.handle().local_model_settings()?;
     Some(DirectResume {
         source: source.clone(),
-        execution: ResumeExecution::Stopped(record.execution_instance),
+        execution: ResumeExecution::Stopped(record.execution_instance()),
         permission_mode,
         login_refusal: false,
         parked_settings: Some(ParkedSettings { model, reasoning }),
@@ -735,9 +735,9 @@ pub(super) fn parked_codex_predecessor(
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     Ok(predecessors.into_iter().find_map(|id| {
         let record = state.chats.get(&id)?;
-        (record.handle.provider_parked()
+        (record.handle().provider_parked()
             && chat::is_prepared_resume(&record.current_session(), prepared))
-        .then(|| record.handle.clone())
+        .then(|| record.handle())
     }))
 }
 

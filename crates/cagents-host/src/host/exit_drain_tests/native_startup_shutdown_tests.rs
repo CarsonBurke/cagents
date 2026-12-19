@@ -705,7 +705,7 @@ fn committed_startup_shutdown(cut: StartupCut) {
         ));
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .is_read_only_history()
         );
     }

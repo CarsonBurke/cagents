@@ -2967,7 +2967,7 @@ fn recorded(
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .get(&conversation)
-        .map(|record| record.handle.clone());
+        .map(|record| record.handle());
     let mut found = Vec::new();
     let mut caught_up = false;
     let read = match handle.map(|handle| handle.unread(&items.again())) {

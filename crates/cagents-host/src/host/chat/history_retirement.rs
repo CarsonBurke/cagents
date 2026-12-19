@@ -62,7 +62,7 @@ pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
                     && !state.window_claims_session(**id)
                     && !capacity::history_resolution_pending(&state, record)
             })
-            .map(|(&id, record)| (id, record.execution_instance))
+            .map(|(&id, record)| (id, record.execution_instance()))
             .collect();
         if candidates.is_empty() {
             return Ok(());
@@ -105,7 +105,7 @@ pub(super) fn collect(host: &SharedHost) -> Result<(), String> {
                 state.startup_state() == crate::terminal_ipc::StartupState::Ready
                     && !state.window_claims_session(id)
                     && state.chats.get(&id).is_some_and(|record| {
-                        record.unsubscribed_history() && record.execution_instance == execution
+                        record.unsubscribed_history() && record.execution_instance() == execution
                     })
             };
             if !still_eligible {

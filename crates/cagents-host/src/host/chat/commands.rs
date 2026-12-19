@@ -312,7 +312,7 @@ pub(super) fn matches_pane_retry_owner(
     }
     if let Some(record) = state.chats.get(&hosted.id) {
         return record.current_session() == *hosted
-            && (record.handle.owns_work()
+            && (record.handle().owns_work()
                 || state
                     .native_actor_startups
                     .get(&hosted.id)
@@ -449,8 +449,8 @@ pub(super) fn prepare_resume(
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .get(&source.id)
-            .filter(|record| record.handle.provider_parked())
-            .map(|record| record.handle.clone());
+            .filter(|record| record.handle().provider_parked())
+            .map(|record| record.handle());
         if let Some(handle) = parked {
             require_reproducible_codex_account(&source, &handle)?;
         }
@@ -693,7 +693,7 @@ pub(super) fn commit_completed_queue(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.chats.get(&source.id).is_some_and(|record| {
             completed_queue_owner(record, source, Some(instance))
-                && record.handle.same_attachment(&handle)
+                && record.handle().same_attachment(&handle)
         }) {
             // Order the resident mark with removal. The durable receipt is
             // unlinked outside HostState and serialized with publication.
@@ -1098,8 +1098,8 @@ pub(super) fn process_inner(
                 state
                     .chats
                     .get(&session.id)
-                    .filter(|record| record.handle.is_completed())
-                    .map(|record| record.session.launch.clone())
+                    .filter(|record| record.handle().is_completed())
+                    .map(|record| record.session().launch.clone())
             };
             if let Some(launch) = stopped_launch {
                 check_launch_account(&launch)?;
@@ -1122,9 +1122,9 @@ pub(super) fn process_inner(
             let record = state.chats.get_mut(&session.id).ok_or_else(|| {
                 unavailable("Exact native chat not found; no replacement process was spawned")
             })?;
-            let actual_id = record.handle.session_id();
-            if record.session.launch.provider != session.launch.provider
-                || record.session.launch.recipe != session.launch.recipe
+            let actual_id = record.handle().session_id();
+            if record.session().launch.provider != session.launch.provider
+                || record.session().launch.recipe != session.launch.recipe
                 || (session.launch.session_id.is_some() && session.launch.session_id != actual_id)
             {
                 return Err(error(
@@ -1292,11 +1292,11 @@ pub(super) fn process_inner(
                     .is_some_and(|resume| {
                         resume.permission_mode.is_some()
                             && resume.execution
-                                == ResumeExecution::Stopped(record.execution_instance)
+                                == ResumeExecution::Stopped(record.execution_instance())
                     })
                 {
                     return Err(terminal_handoff_source_closed(
-                        record.session.launch.provider,
+                        record.session().launch.provider,
                     ));
                 }
                 let owners = paired_close::Owners::capture(&state, record)?;
@@ -1435,9 +1435,9 @@ pub(super) fn process_inner(
                                         .permission_modes()
                                         .contains(&mode.as_str())))
                                 && session.launch.session_id.is_some()
-                                && record.handle.is_completed()
-                                && record.handle.actor_identity().is_none()
-                                && record.handle.launch_account_scope().is_ok()
+                                && record.handle().is_completed()
+                                && record.handle().actor_identity().is_none()
+                                && record.handle().launch_account_scope().is_ok()
                         })
                         .map(|mode| DirectResume {
                             source: record.current_session(),

@@ -36,7 +36,7 @@ pub(in crate::host) fn author(
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .get(&session)?
-            .handle
+            .handle()
             .clone();
         let snapshot = handle.snapshot(None)?;
         if snapshot.has_later {

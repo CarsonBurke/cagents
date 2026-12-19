@@ -326,28 +326,28 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         for (&id, record) in state
             .chats
             .iter()
-            .filter(|(_, record)| record.handle.owns_work())
+            .filter(|(_, record)| record.handle().owns_work())
         {
             // Nothing of an ended provider is left to checkpoint: its window
             // restarts the saved conversation, as after any daemon restart.
             if state.provider_ended(id, record) {
                 continue;
             }
-            if record.handle.is_completed() {
+            if record.handle().is_completed() {
                 return Err(upgrade_error(
                     "A native provider stopped but may still hold unconfirmed work and cannot be checkpointed",
                 ));
             }
-            let mut source = record.session.clone();
-            source.native_continuity = record.handle.native_continuity();
+            let mut source = record.session();
+            source.native_continuity = record.handle().native_continuity();
             if source.native_continuity.retains_provider() {
-                source.launch.session_id = record.handle.confirmed_session_id();
+                source.launch.session_id = record.handle().confirmed_session_id();
                 // This is an issued descriptor, including after a provider
                 // changed its thread. Only the separate effective launch below
                 // may normalize resume argv for that confirmed identity.
             }
             let mut launch = source.launch.clone();
-            launch.session_id = record.handle.confirmed_session_id();
+            launch.session_id = record.handle().confirmed_session_id();
             // An interrupt-driven reset rotates the live conversation past
             // the originally launched resume ID. The confirmed identity is
             // the provider's own report, so record it in the recipe too —
@@ -378,7 +378,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
             super::super::chat::validate_upgrade_environment(
                 &launch,
                 hosted_source,
-                &record.handle,
+                &record.handle(),
             )
             .map_err(upgrade_error)?;
             let carried = state
@@ -391,11 +391,11 @@ pub(super) fn prepare_upgrade_with_carry_policy(
                 })
                 .map_err(upgrade_error)?
             {
-                paired_codex.insert(source.id, (selected, record.handle.clone()));
+                paired_codex.insert(source.id, (selected, record.handle()));
             }
             #[cfg(target_os = "macos")]
             if require_continuity && state.releases_codex_server(id, record) {
-                native_releases.push(record.handle.clone());
+                native_releases.push(record.handle());
             }
             chats.push(Chat {
                 previous_sources: state
@@ -793,7 +793,7 @@ pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
                     state
                         .chats
                         .get(&chat.source.id)
-                        .map(|record| (record.handle.clone(), record.execution_instance))
+                        .map(|record| (record.handle(), record.execution_instance()))
                         .ok_or_else(|| {
                             "Checkpoint native provider disappeared during shutdown".to_string()
                         })
@@ -1246,7 +1246,7 @@ pub(super) fn restore_relaunched_execution_authority(
         else {
             return;
         };
-        (registry, record.session.clone(), sources.clone())
+        (registry, record.session(), sources.clone())
     };
     let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
     let adopted = (|| {
@@ -2260,7 +2260,7 @@ pub(super) fn restore_upgrade_checkpoint(
             let paired = {
                 let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                 state.chats.get_mut(&session.id).is_some_and(|record| {
-                    if !super::super::chat::owns_codex_listener(&record.session) {
+                    if !super::super::chat::owns_codex_listener(&record.session()) {
                         return false;
                     }
                     record.set_returning_terminal(true);
@@ -2290,7 +2290,7 @@ pub(super) fn restore_upgrade_checkpoint(
             let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
             if paired && let Some(chat) = state.chats.get_mut(&terminal.source.id) {
                 chat.set_returning_terminal(false);
-                chat.session.terminal = Some(Box::new(descriptor.session));
+                chat.set_terminal(Some(Box::new(descriptor.session)));
             }
             state
                 .adopt_upgrade_lineage(
@@ -2328,9 +2328,9 @@ pub(super) fn restore_upgrade_checkpoint(
                         return None;
                     }
                     let record = state.chats.get(&chat.source.id)?;
-                    let mut replacement = record.session.clone();
-                    replacement.launch.session_id = record.handle.session_id();
-                    replacement.native_continuity = record.handle.native_continuity();
+                    let mut replacement = record.session();
+                    replacement.launch.session_id = record.handle().session_id();
+                    replacement.native_continuity = record.handle().native_continuity();
                     Some(crate::upgrade::handoff::RecoveredChat {
                         evidence: chat.clone(),
                         replacement,
@@ -2360,7 +2360,7 @@ pub(super) fn restore_upgrade_checkpoint(
                 state
                     .chats
                     .get(&id)
-                    .is_some_and(|record| record.handle.actor_identity().is_some())
+                    .is_some_and(|record| record.handle().actor_identity().is_some())
                     || state
                         .native_actor_startups
                         .get(&id)
@@ -2381,7 +2381,10 @@ pub(super) fn restore_upgrade_checkpoint(
                 .terminals
                 .values()
                 .any(|record| !record.handle.is_completed())
-            || state.chats.values().any(|record| record.handle.owns_work())
+            || state
+                .chats
+                .values()
+                .any(|record| record.handle().owns_work())
         {
             let message = format!(
                 "Upgrade restore retained original ownership: {error}; checkpoint retained at {}",
@@ -2570,8 +2573,8 @@ impl<'a> DeliberateClose<'a> {
             if let Some(record) = state.chats.get(&self.id)
                 && super::super::chat::lists_chat_record(&state, record)
             {
-                let instance = record.execution_instance;
-                let generation = record.handle.observe_next_update();
+                let instance = record.execution_instance();
+                let generation = record.handle().observe_next_update();
                 state
                     .unconfirmed_deliberate_closes
                     .insert(self.id, (instance, generation));
@@ -3121,7 +3124,7 @@ pub(super) fn close_failed_restore(
             state
                 .chats
                 .values()
-                .map(|record| record.handle.clone())
+                .map(|record| record.handle())
                 .collect::<Vec<_>>(),
             state
                 .terminals

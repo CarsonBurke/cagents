@@ -1795,7 +1795,7 @@ impl HostState {
     pub(super) fn chat_availability(&self, id: TerminalId) -> super::chat::Availability {
         use super::chat::Availability;
         self.chats.get(&id).map_or(Availability::Exited, |record| {
-            Availability::of(&record.handle, self.retiring_providers.contains_key(&id))
+            Availability::of(&record.handle(), self.retiring_providers.contains_key(&id))
         })
     }
 
@@ -1804,13 +1804,13 @@ impl HostState {
     pub(super) fn sync_claude_settings_watch(&self, id: TerminalId) {
         if !self.shutting_down()
             && let Some(record) = self.chats.get(&id)
-            && record.session.launch.provider == crate::agent::Provider::Claude
+            && record.session().launch.provider == crate::agent::Provider::Claude
             && record.has_subscribers()
-            && !record.handle.is_read_only_history()
-            && record.handle.provider_running()
+            && !record.handle().is_read_only_history()
+            && record.handle().provider_running()
         {
             self.claude_settings
-                .watch(id, record.handle.clone(), &record.session.launch.recipe);
+                .watch(id, record.handle(), &record.session().launch.recipe);
         } else {
             self.claude_settings.unwatch(id);
         }
@@ -1821,7 +1821,7 @@ impl HostState {
         self.stopped_automation_chats.remove(&id);
         self.sync_claude_settings_watch(id);
         if let (Some(work), Some(record)) = (self.services.work(), self.chats.get(&id)) {
-            work.chat_added(id, record.session.launch.provider);
+            work.chat_added(id, record.session().launch.provider);
         }
         if let Some(titles) = self.services.channel_titles() {
             titles.offer(super::workspace::titles::Target::Chat(id));
@@ -1844,7 +1844,7 @@ impl HostState {
         instance: uuid::Uuid,
     ) -> Result<(), String> {
         if !self.chats.get(&id).is_some_and(|record| {
-            record.execution_instance == instance && record.handle.is_completed()
+            record.execution_instance() == instance && record.handle().is_completed()
         }) {
             return Err("The automation provider changed before its stop was recorded".into());
         }
@@ -1855,7 +1855,8 @@ impl HostState {
     }
 
     pub(super) fn automation_chat_stopped(&self, record: &super::chat::Record) -> bool {
-        self.stopped_automation_chats.get(&record.session.id) == Some(&record.execution_instance)
+        self.stopped_automation_chats.get(&record.session().id)
+            == Some(&record.execution_instance())
     }
 
     pub(super) fn recheck_history_readers(&self) {
@@ -2137,7 +2138,7 @@ impl HostState {
             .filter(|record| record.running)
             .filter_map(|record| record.handle.agent_activity())
             .map(|activity| activity.state);
-        let chats = self.chats.values().map(|record| record.handle.activity());
+        let chats = self.chats.values().map(|record| record.handle().activity());
         terminals
             .chain(chats)
             .fold(crate::tray::AgentTally::default(), |mut tally, state| {
@@ -2208,8 +2209,8 @@ impl HostState {
         if let MobileWatch::Conversation(chat) = topic
             && self.chats.get(&chat).is_none_or(|record| {
                 !record.has_subscriber(client)
-                    || (record.handle.is_completed()
-                        && !record.handle.owns_work()
+                    || (record.handle().is_completed()
+                        && !record.handle().owns_work()
                         && !record.returning_terminal())
             })
         {
@@ -2266,7 +2267,7 @@ impl HostState {
         self.direct_chat_resumes.remove(&id);
         self.exited_queue_archive
             .get()
-            .forget_resident(record.execution_instance);
+            .forget_resident(record.execution_instance());
         self.mobile_chat_ended(id);
         // Its lineage may have no live conversation left for its messages.
         if let Some(courier) = self.services.mailbox() {
@@ -2495,8 +2496,8 @@ impl HostState {
     ) -> Result<crate::chat::runtime::ConversationNaming, ProtocolError> {
         let actual = self.chats.get(&expected.id).ok_or_else(Self::stale_title)?;
         if expected.proof.as_ref() != Some(self.proof())
-            || actual.session.launch.provider != expected.launch.provider
-            || actual.session.launch.recipe != expected.launch.recipe
+            || actual.session().launch.provider != expected.launch.provider
+            || actual.session().launch.recipe != expected.launch.recipe
         {
             return Err(Self::stale_title());
         }
@@ -2504,7 +2505,7 @@ impl HostState {
         // resident identity guard through its SQLite commit. Read only current
         // metadata, not Store, history or files; no later workspace edit can
         // overtake the validated commit.
-        let naming = actual.handle.conversation_naming().map_err(|reason| {
+        let naming = actual.handle().conversation_naming().map_err(|reason| {
             let busy = reason == crate::chat::runtime::TitleUnavailable::Busy;
             ProtocolError::new(
                 if busy {
@@ -2612,7 +2613,7 @@ impl HostState {
         for (&chat_id, record) in &mut self.chats {
             recheck_history |= record.detach(client_id);
             if !record.has_subscribers()
-                && record.session.launch.provider == crate::agent::Provider::Claude
+                && record.session().launch.provider == crate::agent::Provider::Claude
             {
                 self.claude_settings.unwatch(chat_id);
             }
@@ -2734,7 +2735,7 @@ impl HostState {
         transcripts.extend(
             self.chats
                 .values()
-                .filter_map(|record| conversation_transcript(&record.session)),
+                .filter_map(|record| conversation_transcript(&record.session())),
         );
         transcripts.extend(
             self.chat_spawning
@@ -3033,11 +3034,12 @@ impl HostState {
                         .is_some_and(|paired| paired.id == terminal_id)
             })
             || self.chats.get(&terminal_id).is_some_and(|record| {
-                record.handle.owns_work()
+                record.handle().owns_work()
                     && !paired.is_some_and(|terminal| {
                         record.accepts_execution_console(terminal)
                             || (record.returning_terminal()
-                                && record.session.launch.provider == crate::agent::Provider::Codex)
+                                && record.session().launch.provider
+                                    == crate::agent::Provider::Codex)
                     })
             })
         {
@@ -3137,7 +3139,7 @@ impl HostState {
             || self
                 .chats
                 .get(id)
-                .is_some_and(|record| record.handle.owns_work() || record.returning_terminal())
+                .is_some_and(|record| record.handle().owns_work() || record.returning_terminal())
             || self.chat_handoffs.contains_key(id)
             || self.native_actor_startups.contains_key(id)
             || self.native_closing.contains_key(id)
@@ -3587,7 +3589,7 @@ impl HostState {
         let mut completed = 0;
         for record in self.chats.values_mut() {
             if !record.completion_observed
-                && !record.handle.owns_work()
+                && !record.handle().owns_work()
                 && !record.returning_terminal()
             {
                 record.completion_observed = true;
@@ -3644,10 +3646,10 @@ impl HostState {
         let mut tasks: Vec<_> = self
             .chats
             .iter()
-            .filter(|(_, record)| record.handle.owns_work())
+            .filter(|(_, record)| record.handle().owns_work())
             .flat_map(|(&session, record)| {
                 record
-                    .handle
+                    .handle()
                     .background_subagents()
                     .into_iter()
                     .map(move |id| (session, id))
@@ -3744,7 +3746,7 @@ impl HostState {
                 || self
                     .chats
                     .values()
-                    .any(|record| record.handle.owns_work() || record.returning_terminal()))
+                    .any(|record| record.handle().owns_work() || record.returning_terminal()))
         {
             // Native chats own work, so this stop is refused for confirmation,
             // not because the caller demanded an empty daemon. Reporting
@@ -4096,7 +4098,7 @@ impl HostState {
                 || self
                     .chats
                     .iter()
-                    .any(|(id, record)| held(id) && record.handle.owns_work()))
+                    .any(|(id, record)| held(id) && record.handle().owns_work()))
     }
 
     pub(super) fn startup_blocks_shutdown(&self) -> bool {

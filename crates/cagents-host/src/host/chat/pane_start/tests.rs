@@ -229,7 +229,7 @@ fn real_provider_admission(local: bool) {
         .unwrap()
         .chats
         .values()
-        .filter(|record| record.handle.owns_work())
+        .filter(|record| record.handle().owns_work())
         .count();
     let mut close_errors = Vec::new();
     for (client, chat_id) in admitted {
@@ -1175,7 +1175,7 @@ fn raw_fresh_start_reclaims_its_pane_before_or_after_the_prepared_resume_is_refu
             session.id
         );
         assert_eq!(
-            fixture.host.lock().unwrap().chats[&session.id].session.id,
+            fixture.host.lock().unwrap().chats[&session.id].session().id,
             session.id
         );
         drop(raced);

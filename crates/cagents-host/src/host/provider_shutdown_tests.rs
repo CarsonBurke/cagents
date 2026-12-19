@@ -296,11 +296,8 @@ fn record(session: chat::Session, handle: Handle) -> super::chat::Record {
             Default::default(),
         );
         super::chat::Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -850,7 +847,7 @@ for line in sys.stdin:
             }
         }
     }
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle.actor_identity().expect("real retained actor");
     let helper_pin = ProcessPin::capture(identity.record.holder.clone());
     let provider_pin = ProcessPin::capture(identity.record.root.clone());
@@ -886,7 +883,7 @@ for line in sys.stdin:
         "SDK did not consume the prompt",
     );
     let healthy = quiet_chat(&root);
-    let mut healthy_source = host.lock().unwrap().chats[&id].session.clone();
+    let mut healthy_source = host.lock().unwrap().chats[&id].session();
     healthy_source.id = TerminalId::from_uuid(Uuid::from_u128(2));
     assert!(
         id < healthy_source.id,
@@ -964,7 +961,7 @@ for line in sys.stdin:
     }
     if final_commit == FinalCommit::LeftToNextDaemon {
         // The pane keeps the descriptor it last saw.
-        let saved = host.lock().unwrap().chats[&id].session.clone();
+        let saved = host.lock().unwrap().chats[&id].session();
         // That daemon exits now, with its provider closed and helper unretired.
         let old_host = Arc::downgrade(&host);
         let old_proxy_alive = handle.resource_lifetime();
@@ -1265,7 +1262,7 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
     // A successor given no work is only a reopening its card may give up:
     // ending it leaves the agent stopped, for the next resume to take over.
     let actor = host.lock().unwrap().remove_chat(successor.id).unwrap();
-    actor.handle.close().unwrap();
+    actor.handle().close().unwrap();
     agent_execution::retired(&host, &successor).unwrap();
     let agent = registry.lock().unwrap().agent(accepted.agent.id).unwrap();
     assert!(!agent.closed, "giving up a reopening keeps the agent");
@@ -1284,10 +1281,10 @@ fn ordinary_shutdown_keeps_managed_agents_with_their_panes_and_channels() {
     assert!(agent_execution::follow_restart(&host, &again));
 
     // Once given work, ending it ends the agent's process and the agent.
-    let handle = host.lock().unwrap().chats[&again.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&again.id].handle();
     agent_execution::begin_work(&host, again.id, &handle).finish(true);
     let actor = host.lock().unwrap().remove_chat(again.id).unwrap();
-    actor.handle.close().unwrap();
+    actor.handle().close().unwrap();
     agent_execution::retired(&host, &again).unwrap();
     assert!(
         registry
@@ -2036,7 +2033,7 @@ fn a_stopped_chat_with_resident_history_can_adopt_a_running_successor() {
     );
     assert!(!reader.is_completed());
     let running = host.lock().unwrap().remove_chat(successor.id).unwrap();
-    running.handle.close().unwrap();
+    running.handle().close().unwrap();
     reader.close().unwrap();
 }
 

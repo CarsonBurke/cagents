@@ -40,12 +40,8 @@ use std::{
 
 pub(in crate::host) struct ChatStream {
     pub(in crate::host) handle: Handle,
-    pub(super) execution_instance: uuid::Uuid,
-    pub(super) session: crate::chat::Session,
-    pub(super) provider: Provider,
-    pub(super) recipe: crate::model::LaunchRecipe,
-    pub(super) initial_session_id: Option<String>,
-    pub(super) working_directory: PathBuf,
+    pub(in crate::host) execution_instance: uuid::Uuid,
+    pub(in crate::host) session: crate::chat::Session,
     pub(in crate::host) subscribers: BTreeMap<ClientId, bool>,
     pub(in crate::host) observations: BTreeMap<ClientId, Observation>,
     // A failed terminal spawn must keep the closed actor's execution context
@@ -61,18 +57,10 @@ impl ChatStream {
         subscribers: BTreeMap<ClientId, bool>,
         observations: BTreeMap<ClientId, Observation>,
     ) -> Self {
-        let provider = session.launch.provider;
-        let recipe = session.launch.recipe.clone();
-        let initial_session_id = session.launch.session_id.clone();
-        let working_directory = recipe.working_directory.clone();
         Self {
             handle,
             execution_instance,
             session,
-            provider,
-            recipe,
-            initial_session_id,
-            working_directory,
             subscribers,
             observations,
             returning_terminal: false,
@@ -338,7 +326,7 @@ impl SharedChatPresentation {
             == instance
     }
 
-    /// Captures the mirrored session and actor handle for a matching native
+    /// Captures the authoritative session and actor handle for a matching native
     /// execution instance without acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn observation_target(
         &self,
@@ -734,8 +722,8 @@ impl SharedChatPresentation {
                 let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
                 (
                     id,
-                    guard.provider,
-                    guard.working_directory.clone(),
+                    guard.session.launch.provider,
+                    guard.session.launch.recipe.working_directory.clone(),
                     guard.handle.clone(),
                     retiring.contains(&id),
                 )
@@ -753,8 +741,8 @@ impl SharedChatPresentation {
         let retiring = self.is_retiring(id);
         let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
         Some((
-            guard.provider,
-            guard.working_directory.clone(),
+            guard.session.launch.provider,
+            guard.session.launch.recipe.working_directory.clone(),
             guard.handle.clone(),
             retiring,
         ))
@@ -801,13 +789,13 @@ impl SharedChatPresentation {
     pub(in crate::host) fn working_directory(&self, id: TerminalId) -> Option<PathBuf> {
         let stream = self.stream(id)?;
         let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
-        Some(guard.working_directory.clone())
+        Some(guard.session.launch.recipe.working_directory.clone())
     }
 
     pub(in crate::host) fn provider(&self, id: TerminalId) -> Option<Provider> {
         let stream = self.stream(id)?;
         let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
-        Some(guard.provider)
+        Some(guard.session.launch.provider)
     }
 
     pub(in crate::host) fn title(&self, id: TerminalId) -> Option<String> {
@@ -823,12 +811,12 @@ impl SharedChatPresentation {
         let stream = self.stream(id)?;
         let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
         Some((
-            guard.provider,
-            guard.recipe.clone(),
+            guard.session.launch.provider,
+            guard.session.launch.recipe.clone(),
             guard
                 .handle
                 .session_id()
-                .or_else(|| guard.initial_session_id.clone()),
+                .or_else(|| guard.session.launch.session_id.clone()),
         ))
     }
 
@@ -839,7 +827,12 @@ impl SharedChatPresentation {
         self.snapshot_streams()
             .into_iter()
             .filter_map(|(id, stream)| {
-                let provider = stream.lock().unwrap_or_else(|p| p.into_inner()).provider;
+                let provider = stream
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .session
+                    .launch
+                    .provider;
                 predicate(provider).then_some(id)
             })
             .collect()
@@ -850,7 +843,8 @@ impl SharedChatPresentation {
             .into_iter()
             .filter_map(|(id, stream)| {
                 let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
-                (!guard.handle.is_completed()).then(|| (id, guard.provider, guard.handle.clone()))
+                (!guard.handle.is_completed())
+                    .then(|| (id, guard.session.launch.provider, guard.handle.clone()))
             })
             .collect()
     }
@@ -863,7 +857,7 @@ impl SharedChatPresentation {
                 guard
                     .handle
                     .provider_running()
-                    .then(|| (id, guard.provider, guard.handle.clone()))
+                    .then(|| (id, guard.session.launch.provider, guard.handle.clone()))
             })
             .collect()
     }
@@ -880,7 +874,7 @@ impl SharedChatPresentation {
     ) -> Option<(Provider, Handle)> {
         let stream = self.stream(id)?;
         let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
-        Some((guard.provider, guard.handle.clone()))
+        Some((guard.session.launch.provider, guard.handle.clone()))
     }
 
     pub(in crate::host) fn availability(&self, id: TerminalId) -> super::Availability {
@@ -935,7 +929,7 @@ impl SharedChatPresentation {
         if reads_cache && !guard.is_visible_to(client) {
             return Err(super::error(crate::chat::failure::cache_read::HIDDEN));
         }
-        Ok((guard.handle.clone(), guard.provider))
+        Ok((guard.handle.clone(), guard.session.launch.provider))
     }
 
     pub(super) fn require_current_read_attachment(
@@ -1175,6 +1169,33 @@ impl Record {
         self.stream.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub(in crate::host) fn session(&self) -> crate::chat::Session {
+        self.stream().session.clone()
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn with_session_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut crate::chat::Session) -> R,
+    ) -> R {
+        f(&mut self.stream().session)
+    }
+
+    pub(in crate::host) fn set_terminal(
+        &mut self,
+        terminal: Option<Box<crate::model::TerminalSession>>,
+    ) {
+        self.stream().session.terminal = terminal;
+    }
+
+    pub(in crate::host) fn handle(&self) -> Handle {
+        self.stream().handle.clone()
+    }
+
+    pub(in crate::host) fn execution_instance(&self) -> uuid::Uuid {
+        self.stream().execution_instance
+    }
+
     pub(in crate::host) fn has_subscriber(&self, client: ClientId) -> bool {
         self.stream().subscribers.contains_key(&client)
     }
@@ -1188,24 +1209,22 @@ impl Record {
     }
 
     pub(in crate::host) fn set_launch_session_id(&mut self, session_id: Option<String>) {
-        self.session.launch.session_id.clone_from(&session_id);
-        let mut stream = self.stream();
-        stream.session.launch.session_id.clone_from(&session_id);
-        stream.initial_session_id = session_id;
+        self.stream().session.launch.session_id = session_id;
     }
 
     #[cfg(test)]
-    pub(in crate::host) fn replace_handle_for_test(&mut self, handle: Handle) {
-        self.handle = handle;
-        self.sync_stream_actor_for_test();
+    pub(in crate::host) fn set_handle_for_test(&mut self, handle: Handle) {
+        self.stream().handle = handle;
     }
 
     #[cfg(test)]
-    pub(in crate::host) fn sync_stream_actor_for_test(&self) {
-        let mut stream = self.stream();
-        stream.handle = self.handle.clone();
-        stream.execution_instance = self.execution_instance;
-        stream.session = self.session.clone();
+    pub(in crate::host) fn set_execution_instance_for_test(&mut self, instance: uuid::Uuid) {
+        self.stream().execution_instance = instance;
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn set_session_for_test(&mut self, session: crate::chat::Session) {
+        self.stream().session = session;
     }
 }
 
@@ -1249,11 +1268,8 @@ mod detach_tests {
             state.chats.insert(
                 chat_id,
                 Record {
-                    execution_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session,
-                    handle,
                     source_process: None,
                     completion_observed: false,
                     stream,
@@ -1315,11 +1331,8 @@ mod detach_tests {
             state.chats.insert(
                 chat_id,
                 Record {
-                    execution_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: session.clone(),
-                    handle: handle.clone(),
                     source_process: None,
                     completion_observed: false,
                     stream,
@@ -1374,5 +1387,123 @@ mod detach_tests {
                 .live_chat_sessions([chat_id], TerminalId::new())
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn pairing_terminal_updates_authoritative_session_for_snapshot_and_provider_checks() {
+        let host = crate::host::service::test_host();
+        let chat_id = TerminalId::new();
+        let execution_instance = uuid::Uuid::new_v4();
+        let session = crate::chat::Session {
+            id: chat_id,
+            launch: crate::chat::Launch {
+                provider: Provider::Codex,
+                recipe: crate::model::LaunchRecipe::shell("/tmp".into()).unwrap(),
+                session_id: Some("codex-pair".into()),
+                draft_model: None,
+            },
+            proof: Some(host.proof().clone()),
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: crate::chat::NativeContinuity::ReconnectOnly,
+        };
+        let handle = Handle::fixture_waiting_remote();
+        let provider_process = handle
+            .provider_process()
+            .expect("fixture waiting remote handle must carry a live provider process");
+        let other_terminal = TerminalId::new();
+        let stream = ChatStream::shared(
+            handle.clone(),
+            execution_instance,
+            &session,
+            Default::default(),
+            Default::default(),
+        );
+        {
+            let mut state = host.lock().unwrap();
+            state.chats.insert(
+                chat_id,
+                Record {
+                    console_recipe: Some(crate::model::LaunchRecipe::shell("/tmp".into()).unwrap()),
+                    paired_terminal: None,
+                    source_process: None,
+                    completion_observed: false,
+                    stream,
+                },
+            );
+            state.chat_added(chat_id);
+        }
+
+        // Before pairing, the chat is unpaired so hosts_other_live_native_provider
+        // reports true for another terminal querying the same provider process.
+        assert!(
+            host.chat_presentation()
+                .hosts_other_live_native_provider(other_terminal, &provider_process)
+        );
+
+        // Pair a CLI terminal after creation, matching the open-CLI-view and
+        // agent-console-pairing paths.
+        let paired_terminal = crate::model::TerminalSession {
+            id: chat_id,
+            launch: crate::model::LaunchRecipe::shell("/tmp".into()).unwrap(),
+            continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+                recipe: crate::model::LaunchRecipe::shell("/tmp".into()).unwrap(),
+                last_exit: None,
+            },
+            resume_hint: None,
+            transcript_path: None,
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+        };
+        let updated_session = {
+            let mut state = host.lock().unwrap();
+            let record = state.chats.get_mut(&chat_id).unwrap();
+            record.set_terminal(Some(Box::new(paired_terminal)));
+            // Must not self-deadlock when reading session + checking console ownership.
+            assert!(record.owns_execution_console());
+            record.session()
+        };
+        assert!(updated_session.terminal.is_some());
+
+        // Snapshot verification, session reads, and live-provider checks must
+        // all see the paired terminal immediately, never a stale copy.
+        assert_eq!(
+            host.chat_presentation().session(chat_id),
+            Some(updated_session.clone())
+        );
+        assert!(
+            !host
+                .chat_presentation()
+                .hosts_other_live_native_provider(other_terminal, &provider_process),
+            "paired terminal chat must no longer appear unpaired to hosts_other_live_native_provider"
+        );
+        host.chat_presentation()
+            .verify_snapshot_attachment(&updated_session, &handle, execution_instance)
+            .expect("verify_snapshot_attachment must accept the post-pairing session");
+        assert!(
+            host.chat_presentation()
+                .verify_snapshot_attachment(&session, &handle, execution_instance)
+                .is_err(),
+            "stale unpaired session must no longer match after pairing"
+        );
+
+        // Unpairing must likewise reflect immediately in the single authoritative copy.
+        let unpaired_session = {
+            let mut state = host.lock().unwrap();
+            let record = state.chats.get_mut(&chat_id).unwrap();
+            record.set_terminal(None);
+            assert!(!record.owns_execution_console());
+            record.session()
+        };
+        assert!(unpaired_session.terminal.is_none());
+        assert!(
+            host.chat_presentation()
+                .hosts_other_live_native_provider(other_terminal, &provider_process),
+            "unpaired chat must again match hosts_other_live_native_provider"
+        );
+        host.chat_presentation()
+            .verify_snapshot_attachment(&unpaired_session, &handle, execution_instance)
+            .expect("verify_snapshot_attachment must accept the unpaired session");
     }
 }

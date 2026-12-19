@@ -305,14 +305,14 @@ pub(in crate::host) fn guard_predecessor_removal(
                 .values()
                 .map(|startup| &startup.requested),
         )
-        .filter(|session| possible_successor(session));
-    let resident = state
-        .chats
-        .values()
-        .filter(|record| possible_successor(&record.session) && record.handle.owns_work())
-        .map(|record| &record.session);
-    for successor in starting.chain(resident) {
-        let placement = Registry::chat_placement_in(db, successor.id)?;
+        .filter(|session| possible_successor(session))
+        .map(|session| session.id);
+    let resident = state.chats.values().filter_map(|record| {
+        let session = record.session();
+        (possible_successor(&session) && record.handle().owns_work()).then_some(session.id)
+    });
+    for successor_id in starting.chain(resident) {
+        let placement = Registry::chat_placement_in(db, successor_id)?;
         if placement.predecessor && placement.panes.contains(&before.id) {
             return Err(EditError::RemovalConflict);
         }
@@ -652,7 +652,7 @@ pub(in crate::host) fn validate_edit(
             // listener. Only the daemon's exact installed descriptor admits it.
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             if matches!(&pane.kind, CardKind::Chat(desired) if state.chats.get(&source.id)
-                .is_some_and(|record| same_launch(&record.session, desired)))
+                .is_some_and(|record| same_launch(&record.session(), desired)))
             {
                 continue;
             }

@@ -132,9 +132,9 @@ pub(super) fn finish_parked_ready(
                     .chats
                     .get(&chat.source.id)
                     .ok_or_else(|| format!("Retained chat {} did not reopen", chat.source.id))?;
-                let mut replacement = record.session.clone();
-                replacement.launch.session_id = record.handle.session_id();
-                replacement.native_continuity = record.handle.native_continuity();
+                let mut replacement = record.session();
+                replacement.launch.session_id = record.handle().session_id();
+                replacement.native_continuity = record.handle().native_continuity();
                 Ok(crate::upgrade::handoff::RecoveredChat {
                     evidence: chat.clone(),
                     replacement,
@@ -262,9 +262,9 @@ fn publish_ready_effects(
             .chats
             .values()
             .map(|record| {
-                let mut session = record.session.clone();
-                session.launch.session_id = record.handle.session_id();
-                session.native_continuity = record.handle.native_continuity();
+                let mut session = record.session();
+                session.launch.session_id = record.handle().session_id();
+                session.native_continuity = record.handle().native_continuity();
                 session
             })
             .collect::<Vec<_>>();
@@ -323,9 +323,9 @@ pub(super) fn reconnect_selected_codex(host: &SharedHost) -> Result<(), String> 
                 .chats
                 .get(&id)
                 .ok_or("Reconnected Codex owner disappeared")?;
-            let mut session = record.session.clone();
-            session.launch.session_id = record.handle.session_id();
-            session.native_continuity = record.handle.native_continuity();
+            let mut session = record.session();
+            session.launch.session_id = record.handle().session_id();
+            session.native_continuity = record.handle().native_continuity();
             session
         };
         store.record_recovered(&[RecoveredChat {
@@ -486,11 +486,11 @@ fn restore_recovered(
         let chats = state
             .chats
             .values()
-            .filter(|record| !record.handle.is_read_only_history())
+            .filter(|record| !record.handle().is_read_only_history())
             .map(|record| {
-                let mut session = record.session.clone();
-                session.launch.session_id = record.handle.session_id();
-                session.native_continuity = record.handle.native_continuity();
+                let mut session = record.session();
+                session.launch.session_id = record.handle().session_id();
+                session.native_continuity = record.handle().native_continuity();
                 session
             })
             .collect::<Vec<_>>();
@@ -652,9 +652,9 @@ pub(super) fn restore(host: &SharedHost) -> Result<Option<recovery::RecoveryReco
             .iter()
             .filter_map(|chat| {
                 let record = state.chats.get(&chat.source.id)?;
-                let mut replacement = record.session.clone();
-                replacement.launch.session_id = record.handle.session_id();
-                replacement.native_continuity = record.handle.native_continuity();
+                let mut replacement = record.session();
+                replacement.launch.session_id = record.handle().session_id();
+                replacement.native_continuity = record.handle().native_continuity();
                 Some(crate::upgrade::handoff::RecoveredChat {
                     evidence: chat.clone(),
                     replacement,
@@ -681,11 +681,11 @@ pub(super) fn live_chat_descriptors(state: &state::HostState) -> Vec<crate::chat
     state
         .chats
         .values()
-        .filter(|record| !record.handle.is_read_only_history())
+        .filter(|record| !record.handle().is_read_only_history())
         .map(|record| {
-            let mut session = record.session.clone();
-            session.launch.session_id = record.handle.session_id();
-            session.native_continuity = record.handle.native_continuity();
+            let mut session = record.session();
+            session.launch.session_id = record.handle().session_id();
+            session.native_continuity = record.handle().native_continuity();
             session
         })
         .collect()
@@ -1400,7 +1400,7 @@ mod tests {
             history_source.launch.session_id
         );
         assert_eq!(client.session().proof, Some(proof("cold-start")));
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let unapplied = handle.snapshot(None).unwrap();
         assert!(
             !unapplied.exited && unapplied.read_only_reason.is_none(),
@@ -1836,7 +1836,7 @@ mod tests {
             agent.session,
             Some(crate::agent_execution::HostedSession::Chat(alias.clone()))
         );
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         // The reader applies its frame's read-only reason before its exit,
         // so wait for the exit, which ends the frame (#2964).
         let snapshot = crate::test_timing::wait_for(

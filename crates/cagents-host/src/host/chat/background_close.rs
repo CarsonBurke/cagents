@@ -421,7 +421,7 @@ fn capture(host: &SharedHost, source: &Session) -> Result<Option<CloseTarget>, S
     let Some(record) = state.chats.get(&source.id) else {
         return Ok(None);
     };
-    if record.session != *source && record.current_session() != *source {
+    if record.session() != *source && record.current_session() != *source {
         return Err("The hosted chat changed before close. Its replacement was kept.".into());
     }
     CloseTarget::capture(&state, record)
@@ -528,11 +528,8 @@ mod tests {
                 Default::default(),
             );
             Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,

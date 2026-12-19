@@ -140,9 +140,9 @@ impl Grant {
                 .get(&client)
                 .is_some_and(|attempt| attempt.id() == self.attempt)
             && state.chats.get(&self.record.id).is_some_and(|record| {
-                record.session == self.record
-                    && record.execution_instance == self.execution_instance
-                    && record.handle.same_attachment(&self.handle)
+                record.session() == self.record
+                    && record.execution_instance() == self.execution_instance
+                    && record.handle().same_attachment(&self.handle)
             })
     }
 
@@ -222,7 +222,7 @@ fn resolve_with_policy(
             state
                 .chats
                 .get(&source.id)
-                .is_some_and(|record| record.handle.is_close_only()),
+                .is_some_and(|record| record.handle().is_close_only()),
         )
     };
     if cleanup {
@@ -309,19 +309,19 @@ fn resolve_with_policy(
             .chats
             .get(&source.id)
             .ok_or_else(|| unavailable("Resolved native actor is no longer hosted"))?;
-        if record.handle.actor_identity().is_none() {
+        if record.handle().actor_identity().is_none() {
             // Existing local/Codex resolution keeps its ordinary attachment
             // contract. It cannot mint the retained-Claude transition witness.
             if resolved.native_continuity.is_retained_actor() {
                 return Err(unavailable("Retained recovery lost its exact remote actor"));
             }
-            if record.handle.is_read_only_history() {
+            if record.handle().is_read_only_history() {
                 if state.chat_spawning.contains_key(&source.id) {
                     return Err(retryable_unavailable(
                         "Native history ownership is changing; retry after the transition finishes",
                     ));
                 }
-                let execution = record.execution_instance;
+                let execution = record.execution_instance();
                 state.chat_resolutions.insert(
                     client,
                     Attempt::History {
@@ -341,9 +341,9 @@ fn resolve_with_policy(
             attempt,
             source: source.clone(),
             resolved,
-            record: record.session.clone(),
-            handle: record.handle.clone(),
-            execution_instance: record.execution_instance,
+            record: record.session(),
+            handle: record.handle(),
+            execution_instance: record.execution_instance(),
             proof: state.proof().clone(),
             expires: Instant::now() + LIFETIME,
         }
@@ -458,8 +458,8 @@ impl Drop for ProvisionalSubscription<'_> {
         }
         let mut state = self.host.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(record) = state.chats.get_mut(&self.grant.record.id)
-            && record.execution_instance == self.grant.execution_instance
-            && record.handle.same_attachment(&self.grant.handle)
+            && record.execution_instance() == self.grant.execution_instance
+            && record.handle().same_attachment(&self.grant.handle)
         {
             {
                 let mut stream = record.stream();

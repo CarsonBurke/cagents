@@ -126,11 +126,8 @@ use std::{
 };
 
 pub(super) struct Record {
-    pub(super) execution_instance: uuid::Uuid,
     pub(super) console_recipe: Option<crate::model::LaunchRecipe>,
     pub(super) paired_terminal: Option<crate::terminal::TerminalHandle>,
-    pub session: Session,
-    pub handle: Handle,
     // Retain the exact CLI/account that authorized a shared Codex attachment.
     pub(super) source_process: Option<crate::model::agent_recovery::AgentProcess>,
     pub(super) stream: Arc<std::sync::Mutex<presentation::ChatStream>>,
@@ -178,16 +175,16 @@ pub(super) fn hosted_transcript_sessions(
     }
     let mut roster = chat::protocol::HostedTranscriptSessions::default();
     for record in state.chats.values() {
-        let launch = &record.session.launch;
+        let launch = &record.session().launch;
         if matches!(launch.provider, Provider::Claude | Provider::Antigravity) {
             // A history page can own the actor snapshot while we own the host
             // roster. Defer collection so ordinary host requests can proceed.
-            let current = record.handle.try_session_id()?;
+            let current = record.handle().try_session_id()?;
             if launch.provider == Provider::Antigravity {
                 roster.include_antigravity(
                     launch.session_id.as_deref(),
                     current.as_deref(),
-                    record.handle.antigravity_transcript_home(),
+                    record.handle().antigravity_transcript_home(),
                 );
             } else {
                 roster.include(launch.provider, launch.session_id.as_deref());
@@ -223,7 +220,7 @@ impl Record {
     /// Whether this attachment still runs a provider. A history reader stays
     /// resident to page saved text without running one.
     pub(super) fn provider_running(&self) -> bool {
-        self.handle.provider_running()
+        self.handle().provider_running()
     }
 
     pub(super) fn unsubscribed_history(&self) -> bool {
@@ -231,11 +228,12 @@ impl Record {
     }
 
     fn subscribe(&mut self, client: ClientId) -> (Session, Handle, uuid::Uuid) {
-        self.stream().subscribe(client);
+        let mut stream = self.stream();
+        stream.subscribe(client);
         (
-            self.session.clone(),
-            self.handle.clone(),
-            self.execution_instance,
+            stream.session.clone(),
+            stream.handle.clone(),
+            stream.execution_instance,
         )
     }
 
@@ -257,10 +255,7 @@ impl Record {
     /// learned since. A new conversation learns its ID only after it starts,
     /// so `session` alone may name none.
     pub(in crate::host) fn current_session(&self) -> Session {
-        let mut session = self.session.clone();
-        session.launch.session_id = self.handle.session_id();
-        session.native_continuity = self.handle.native_continuity();
-        session
+        self.stream().current_session()
     }
 
     /// `source` as its provider has named it since: this conversation's
@@ -268,8 +263,9 @@ impl Record {
     /// source, such as an alias an upgrade left, names an older identity
     /// and keeps its own.
     pub(in crate::host) fn names(&self, source: &Session) -> Session {
-        if self.session == *source {
-            self.current_session()
+        let stream = self.stream();
+        if stream.session == *source {
+            stream.current_session()
         } else {
             source.clone()
         }
@@ -278,17 +274,28 @@ impl Record {
     /// The private recipe is installed only by the execution service after
     /// accepting this actor. A CLI basename or user-supplied argv is no proof.
     pub(super) fn owns_execution_console(&self) -> bool {
-        self.session
+        let stream = self.stream();
+        stream
+            .session
             .terminal
             .as_ref()
-            .is_some_and(|terminal| self.accepts_execution_console(terminal))
+            .is_some_and(|terminal| self.accepts_console_for(stream.session.id, terminal))
     }
 
     pub(super) fn accepts_execution_console(
         &self,
         terminal: &crate::model::TerminalSession,
     ) -> bool {
-        terminal.id == self.session.id
+        let session_id = self.stream().session.id;
+        self.accepts_console_for(session_id, terminal)
+    }
+
+    fn accepts_console_for(
+        &self,
+        session_id: TerminalId,
+        terminal: &crate::model::TerminalSession,
+    ) -> bool {
+        terminal.id == session_id
             && terminal.owned_codex_listener.is_none()
             && self.console_recipe.as_ref() == Some(&terminal.launch)
     }
@@ -661,7 +668,7 @@ fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Reco
     let record = state.chats.get(&id).ok_or_else(|| {
         unavailable("Exact native chat is not hosted; explicit recovery is required")
     })?;
-    if record.handle.is_close_only() {
+    if record.handle().is_close_only() {
         return Err(unavailable(
             "This exact retained actor is reserved for cleanup",
         ));
@@ -683,7 +690,7 @@ fn attached_mut(
     let record = state.chats.get_mut(&id).ok_or_else(|| {
         unavailable("Exact native chat is not hosted; explicit recovery is required")
     })?;
-    if record.handle.is_close_only() {
+    if record.handle().is_close_only() {
         return Err(unavailable(
             "This exact retained actor is reserved for cleanup",
         ));
@@ -849,8 +856,8 @@ fn changed_for_instance(
             if let Some(notifications) = host.services().notifications() {
                 let mut event = crate::notifications::Event::session(
                     id,
-                    stream.provider,
-                    stream.working_directory.clone(),
+                    stream.session.launch.provider,
+                    stream.session.launch.recipe.working_directory.clone(),
                     evidence.clone(),
                 );
                 if let Update::AttentionContext { content, .. } = &update {
@@ -935,7 +942,7 @@ fn changed_for_instance(
                     && state
                         .chats
                         .get(&id)
-                        .is_some_and(|record| record.execution_instance == recorded_instance)
+                        .is_some_and(|record| record.execution_instance() == recorded_instance)
                 {
                     let listed = state
                         .chats
@@ -973,7 +980,7 @@ fn changed_for_instance(
         state
             .chats
             .get(&id)
-            .is_none_or(|record| record.execution_instance != instance)
+            .is_none_or(|record| record.execution_instance() != instance)
     }) {
         return;
     }
@@ -982,9 +989,9 @@ fn changed_for_instance(
     // completed actor without retained work before clearing on exit.
     if let Some(record) = state.chats.get(&id)
         && let Some(notifications) = state.services.notifications()
-        && record.handle.actor_identity().is_none()
-        && record.handle.is_completed()
-        && !record.handle.owns_work()
+        && record.handle().actor_identity().is_none()
+        && record.handle().is_completed()
+        && !record.handle().owns_work()
     {
         notifications.clear_session_waiting(id);
     }
@@ -1002,14 +1009,14 @@ fn changed_for_instance(
     // Check the exact current producer under HostState; a failed/retained owner
     // must not masquerade as released work. Remote proxies publish Resident
     // metadata before this callback, so this reads no helper or transcript.
-    let completed = record.handle.is_completed();
-    if completed && !record.handle.provider_running() {
+    let completed = record.handle().is_completed();
+    if completed && !record.handle().provider_running() {
         claude_settings.unwatch(id);
     }
-    let released = completed && !record.handle.owns_work();
+    let released = completed && !record.handle().owns_work();
     let mobile_ended = released && !record.returning_terminal();
     let queue_ended =
-        (completed && !record.returning_terminal() && !record.handle.is_read_only_history())
+        (completed && !record.returning_terminal() && !record.handle().is_read_only_history())
             .then(|| record.current_session());
     if let Update::Observed { generation } = &update {
         let mut stream = record.stream();
@@ -1026,7 +1033,7 @@ fn changed_for_instance(
                     &proof,
                     ServerMessage::ChatQueueEnded {
                         source: source.clone(),
-                        execution: record.execution_instance,
+                        execution: stream.execution_instance,
                         current: true,
                     },
                 ));
@@ -1060,7 +1067,7 @@ fn changed_for_instance(
                     .get(client)
                     .is_none_or(|observation| !observation.notified)
         }) {
-            record.handle.observe_next_update();
+            stream.handle.observe_next_update();
         }
     }
     // The completion flag is published after the final Activity event.
@@ -1075,7 +1082,7 @@ fn changed_for_instance(
         && state
             .chats
             .get(&id)
-            .is_some_and(|record| record.execution_instance == recorded_instance)
+            .is_some_and(|record| record.execution_instance() == recorded_instance)
     {
         let listed = state
             .chats
@@ -1489,11 +1496,11 @@ pub(super) fn start_for_boot_resume(
 
 impl PublishedStart {
     pub(super) fn permits_adoption(&self, state: &HostState, record: &Record) -> bool {
-        record.handle.same_attachment(&self.handle)
+        record.handle().same_attachment(&self.handle)
             && self
                 .admission
                 .as_ref()
-                .is_some_and(|admission| admission.holds(state, record.session.id))
+                .is_some_and(|admission| admission.holds(state, record.session().id))
     }
 
     pub(super) fn release(&mut self) {
@@ -1513,7 +1520,7 @@ impl PublishedStart {
             let Some(record) = state
                 .chats
                 .get(&id)
-                .filter(|record| record.handle.same_attachment(&self.handle))
+                .filter(|record| record.handle().same_attachment(&self.handle))
             else {
                 return Ok(());
             };
@@ -2220,7 +2227,7 @@ fn publication_refusal(
         || require_unreserved_terminals(state, session).is_err()
         || state.proof() != proof
         || state.chats.get(&session.id).is_some_and(|current| {
-            current.handle.owns_work()
+            current.handle().owns_work()
                 && !replacing_login.is_some_and(|owner| owner.replaces_completed(current))
         });
     if transient {
@@ -2258,11 +2265,11 @@ pub(super) fn reopen_codex_terminal(
             .chats
             .get_mut(&started.id)
             .ok_or_else(|| retryable_unavailable("The resumed Codex provider is unavailable"))?;
-        if !crate::agent_execution::same_chat_process(&record.session, started)
-            || expected.is_some_and(|handle| !record.handle.same_actor(handle))
+        if !crate::agent_execution::same_chat_process(&record.session(), started)
+            || expected.is_some_and(|handle| !record.handle().same_actor(handle))
             || !record.provider_running()
-            || record.handle.is_close_only()
-            || record.handle.confirmed_session_id() != started.launch.session_id
+            || record.handle().is_close_only()
+            || record.handle().confirmed_session_id() != started.launch.session_id
         {
             return Err(retryable_unavailable(
                 "The exact resumed Codex provider is unavailable",
@@ -2292,9 +2299,9 @@ pub(super) fn reopen_codex_terminal(
     };
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let record = attached(&state, client, started.id)?;
-    if !crate::agent_execution::same_chat_process(&record.session, started)
-        || expected.is_some_and(|handle| !record.handle.same_actor(handle))
-        || !record.session.terminal.as_ref().is_some_and(|source| {
+    if !crate::agent_execution::same_chat_process(&record.session(), started)
+        || expected.is_some_and(|handle| !record.handle().same_actor(handle))
+        || !record.session().terminal.as_ref().is_some_and(|source| {
             matches_paired_terminal(&terminal, source, state.proof())
                 && state.terminals.get(&source.id).is_some_and(|live| {
                     !live.handle.is_completed()
@@ -2396,7 +2403,7 @@ fn codex_terminal_view(
                 "The thread changed while opening its CLI view.",
             ));
         }
-        if let Some(terminal) = &record.session.terminal
+        if let Some(terminal) = &record.session().terminal
             && let Some(live) = state.terminals.get(&terminal.id)
             && !live.handle.is_completed()
         {
@@ -2451,7 +2458,7 @@ fn codex_terminal_view(
                 terminal.handle.clone(),
                 state.proof().clone(),
             ))
-        } else if record.session.terminal.is_some() {
+        } else if record.session().terminal.is_some() {
             return Err(unavailable(
                 "The prior CLI owner is unavailable; explicitly close or recover it before opening another view.",
             ));
@@ -2505,7 +2512,7 @@ fn codex_terminal_view(
             }
             state.retire_terminal(chat_id);
             let record = state.chats.get_mut(&chat_id).expect("checked actor");
-            record.session.terminal = None;
+            record.set_terminal(None);
             record.paired_terminal = None;
             owners = paired_close::Owners::capture(&state, &state.chats[&chat_id])?;
             session = unpaired;
@@ -2595,7 +2602,7 @@ fn codex_terminal_view(
                 .ok_or_else(|| unavailable("The thread closed while opening its CLI view."))?;
             // Retain local cleanup ownership even if the holder acknowledgment
             // is lost. Neither owner is rediscovered through a reusable ID.
-            record.session.terminal = Some(Box::new(descriptor.session.clone()));
+            record.set_terminal(Some(Box::new(descriptor.session.clone())));
             record.paired_terminal = Some(paired_terminal.clone());
             owners = paired_close::Owners::capture(&state, &state.chats[&chat_id])?;
         }
@@ -2720,7 +2727,7 @@ fn codex_terminal_view(
             .get_mut(&chat_id)
             .filter(|record| owners.target.matches(record))
         {
-            record.session.terminal = None;
+            record.set_terminal(None);
             record.paired_terminal = None;
         }
         return Err(error);
@@ -2752,15 +2759,15 @@ fn client_session(host: &SharedHost, mut session: Session) -> Session {
         .chats
         .get(&session.id)
         .filter(|record| {
-            record.session.launch.provider == session.launch.provider
-                && record.handle.session_id() == session.launch.session_id
+            record.session().launch.provider == session.launch.provider
+                && record.handle().session_id() == session.launch.session_id
                 && record
-                    .session
+                    .session()
                     .owned_codex_listener
                     .as_ref()
                     .is_some_and(|owned| owned.matches(session.id, &session.launch.recipe))
         })
-        .and_then(|record| record.session.owned_codex_listener.clone());
+        .and_then(|record| record.session().owned_codex_listener.clone());
     // The exact allocation namespace already authorizes this daemon to reopen
     // this endpoint, including legacy recipes. Retain its original allocator
     // across an unclean restart instead of replacing provenance with today's
@@ -2844,7 +2851,7 @@ impl RetainedStart {
         let session = ready.and_then(|()| {
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let record = self.record(&state)?;
-            saved_conversation_status(&record.handle, &self.expected, true)
+            saved_conversation_status(&record.handle(), &self.expected, true)
                 .ok_or("The provider stopped before its saved conversation was ready")??;
             let session = record.current_session();
             if session.launch.session_id.as_deref() != Some(self.expected.as_str()) {
@@ -2864,8 +2871,8 @@ impl RetainedStart {
             .chats
             .get(&self.source.id)
             .ok_or("The resumed conversation disappeared")?;
-        if record.execution_instance != self.instance
-            || !record.handle.same_attachment(&self.handle)
+        if record.execution_instance() != self.instance
+            || !record.handle().same_attachment(&self.handle)
         {
             return Err("The resumed conversation changed its owner".into());
         }
@@ -2880,7 +2887,7 @@ impl RetainedStart {
         let confirmation = ready.and_then(|()| {
             let session = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                self.record(&state)?.session.clone()
+                self.record(&state)?.session()
             };
             let current =
                 current_session_snapshot(host, session, self.handle.clone(), self.instance)
@@ -2924,13 +2931,13 @@ impl RetainedStart {
             let record = state.chats.get(&id).ok_or_else(|| {
                 unavailable("The unconfirmed conversation lost its cleanup owner")
             })?;
-            if record.execution_instance != self.instance
-                || !record.handle.same_attachment(&self.handle)
+            if record.execution_instance() != self.instance
+                || !record.handle().same_attachment(&self.handle)
             {
                 // A newly authenticated proxy for this same actor owns
                 // cleanup. Release only our obsolete startup reservation.
-                let same_actor = record.execution_instance == self.instance
-                    && record.handle.same_actor(&self.handle);
+                let same_actor = record.execution_instance() == self.instance
+                    && record.handle().same_actor(&self.handle);
                 drop(state);
                 if same_actor {
                     retained_actor::forget_startup(host, &self.source, &self.context);
@@ -3073,9 +3080,9 @@ fn defer_interactive_claim(
         }
         let record = &state.chats[&chat];
         (
-            record.execution_instance,
-            record.handle.clone(),
-            record.session.launch.provider,
+            record.execution_instance(),
+            record.handle(),
+            record.session().launch.provider,
         )
     };
     if !super::agent_execution::claims_deferred_interaction(host, &handle, provider, command) {
@@ -3098,9 +3105,9 @@ fn input_has_deferred_authority(state: &HostState, client: ClientId, chat: Termi
     client != super::agent_execution::EXECUTION_CLIENT
         && !state.client_standing.is_agent(client)
         && state.chats.get(&chat).is_some_and(|record| {
-            state.workspace_deferred_native.get(&chat) == Some(&record.execution_instance)
+            state.workspace_deferred_native.get(&chat) == Some(&record.execution_instance())
                 && record.has_subscriber(client)
-                && record.session.proof.as_ref() == Some(state.proof())
+                && record.session().proof.as_ref() == Some(state.proof())
         })
 }
 
@@ -3136,7 +3143,7 @@ pub(super) fn read_presentation(
                     "Hidden chat has no presentation stream; make it visible before reading",
                 ));
             }
-            record.handle.clone()
+            record.handle()
         }
     };
     // Presentation reads leave daemon custody unchanged. A slow retained
@@ -3189,8 +3196,8 @@ impl TerminalViewReservation<'_> {
                     && owners.require_locked(state, closing).is_ok()
                     && state.chats.get(&terminal_id).is_some_and(|record| {
                         record.returning_terminal()
-                            && record.session.launch.provider == Provider::Codex
-                            && record.session.terminal.is_none()
+                            && record.session().launch.provider == Provider::Codex
+                            && record.session().terminal.is_none()
                             && record.paired_terminal.is_none()
                     })
             }
@@ -3218,12 +3225,12 @@ pub(super) struct CloseTarget {
 
 impl CloseTarget {
     fn capture(state: &HostState, record: &Record) -> Result<Self, ProtocolError> {
-        if state.shutting_down() || state.chat_handoffs.contains_key(&record.session.id) {
+        if state.shutting_down() || state.chat_handoffs.contains_key(&record.session().id) {
             return Err(unavailable(
                 "Native ownership is shutting down or returning to terminal",
             ));
         }
-        if record.handle.is_close_only() {
+        if record.handle().is_close_only() {
             return Err(unavailable(
                 "This exact retained actor is reserved for cleanup",
             ));
@@ -3233,9 +3240,9 @@ impl CloseTarget {
 
     fn from_record(record: &Record) -> Self {
         Self {
-            source: record.session.clone(),
-            handle: record.handle.clone(),
-            instance: record.execution_instance,
+            source: record.session(),
+            handle: record.handle(),
+            instance: record.execution_instance(),
             only_subscriber: None,
         }
     }
@@ -3245,7 +3252,7 @@ impl CloseTarget {
         record: &Record,
         expected: &Session,
     ) -> Result<Self, ProtocolError> {
-        if !crate::agent_execution::same_chat_process(&record.session, expected) {
+        if !crate::agent_execution::same_chat_process(&record.session(), expected) {
             return Err(unavailable(
                 "The agent ownership changed before close; its successor was not stopped",
             ));
@@ -3263,22 +3270,22 @@ impl CloseTarget {
         let record = state
             .chats
             .get(&session.id)
-            .filter(|record| record.execution_instance == instance)
+            .filter(|record| record.execution_instance() == instance)
             .ok_or_else(|| unavailable("The conversation's cleanup owner changed"))?;
         Self::for_execution(&state, record, session)
     }
 
     fn replaces_completed(&self, record: &Record) -> bool {
-        record.handle.is_completed()
-            && record.handle.actor_identity().is_none()
-            && !record.handle.is_read_only_history()
+        record.handle().is_completed()
+            && record.handle().actor_identity().is_none()
+            && !record.handle().is_read_only_history()
             && self.matches(record)
     }
 
     fn matches(&self, record: &Record) -> bool {
-        record.session == self.source
-            && record.execution_instance == self.instance
-            && record.handle.same_attachment(&self.handle)
+        record.session() == self.source
+            && record.execution_instance() == self.instance
+            && record.handle().same_attachment(&self.handle)
             && self.only_subscriber.is_none_or(|client| {
                 record
                     .stream()
@@ -3320,7 +3327,7 @@ pub(super) fn settle_fresh_automation(
         let record = state
             .chats
             .get(&source.id)
-            .filter(|record| record.handle.same_attachment(handle))
+            .filter(|record| record.handle().same_attachment(handle))
             .ok_or("The exact automation provider changed before settlement")?;
         let target =
             CloseTarget::for_execution(&state, record, source).map_err(|error| error.message)?;
@@ -3482,9 +3489,9 @@ pub(super) fn detach_stopped_automation_chats(
         .filter_map(|source| {
             let record = state.chats.get(&source.id)?;
             if (state.automation_chat_stopped(record)
-                && crate::agent_execution::same_chat_process(&record.session, source))
-                || (record.handle.is_read_only_history()
-                    && record.session.is_saved_history_projection_of(source))
+                && crate::agent_execution::same_chat_process(&record.session(), source))
+                || (record.handle().is_read_only_history()
+                    && record.session().is_saved_history_projection_of(source))
             {
                 remove_closed_chat(&mut state, source.id)
             } else {
@@ -3582,7 +3589,7 @@ fn close_captured_with_startup(
             .chat_close_reservations
             .get(&chat_id)
             .filter(|removal| {
-                removal.source == record.session
+                removal.source == record.session()
                     && removal.current.launch.provider == Provider::Codex
                     && removal.current.terminal.is_some()
                     && matches!(
@@ -3597,17 +3604,21 @@ fn close_captured_with_startup(
         #[cfg(target_os = "linux")]
         let issued_pair: Option<&capacity::CloseRemoval> = None;
         let pending = state.native_closing.get(&chat_id);
-        let retained = issued_pair.map_or(&record.session, |removal| {
-            // A previous retained-close request may already have matched and
-            // reserved the hosted launch descriptor. Settle that same retry.
-            pending
-                .map(native_cleanup::NativeClose::source)
-                .filter(|source| **source == removal.source)
-                .unwrap_or(&removal.current)
-        });
+        let retained = issued_pair.map_or_else(
+            || record.session(),
+            |removal| {
+                // A previous retained-close request may already have matched and
+                // reserved the hosted launch descriptor. Settle that same retry.
+                pending
+                    .map(native_cleanup::NativeClose::source)
+                    .filter(|source| **source == removal.source)
+                    .unwrap_or(&removal.current)
+                    .clone()
+            },
+        );
         (
             record.current_session(),
-            retained.clone(),
+            retained,
             pending.is_some(),
             issued_pair.is_some(),
         )
@@ -3658,9 +3669,9 @@ fn close_captured_with_startup(
             .get(&chat_id)
             .filter(|record| target.matches(record));
         let paired = record
-            .and_then(|record| record.session.terminal.as_ref())
+            .and_then(|record| record.session().terminal)
             .filter(|terminal| terminal.id == chat_id);
-        match paired.and_then(|source| {
+        match paired.as_deref().and_then(|source| {
             state
                 .terminals
                 .get(&source.id)
@@ -3721,8 +3732,8 @@ fn close_captured_with_startup(
     };
     if let Some(record) = &record {
         // A holder that died before its Release left the allocation behind.
-        let _ = return_listener_allocation(&record.session);
-        super::agent_execution::retired(host, &record.session).map_err(unavailable)?;
+        let _ = return_listener_allocation(&record.session());
+        super::agent_execution::retired(host, &record.session()).map_err(unavailable)?;
     }
     drop(record);
     if let Some(retained_actor::ClosedStartup { startup, .. }) = local_startup {
@@ -3735,11 +3746,11 @@ fn close_captured_with_startup(
 /// Whether inventory lists `record`'s chat, apart from any reservation that
 /// fences it.
 pub(super) fn lists_chat_record(state: &HostState, record: &Record) -> bool {
-    record.handle.owns_work()
+    record.handle().owns_work()
         || record.returning_terminal()
         || state
             .native_actor_startups
-            .get(&record.session.id)
+            .get(&record.session().id)
             .is_some_and(|pending| {
                 pending
                     .failed_close

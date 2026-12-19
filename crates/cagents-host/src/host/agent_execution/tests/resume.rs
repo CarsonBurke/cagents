@@ -81,7 +81,7 @@ pub(in crate::host) fn confirmed_conversation(
 ) -> (chat::Session, String) {
     let mut chat = session_of(host, accepted.agent.id);
     let confirmed = host.lock().unwrap().chats[&chat.id]
-        .handle
+        .handle()
         .confirmed_session_id()
         .expect("the fixture provider confirmed its conversation");
     chat.launch.session_id = Some(confirmed.clone());
@@ -270,7 +270,7 @@ fn the_person_resumes_a_stopped_agent_in_place_and_its_pane_and_agent_follow() {
             .unwrap()
             .chats
             .get(&before.id)
-            .is_some_and(|record| !record.handle.is_completed())
+            .is_some_and(|record| !record.handle().is_completed())
     );
     let pane = panes(&host)
         .into_iter()
@@ -404,7 +404,7 @@ fn resume_starts_no_second_writer_for_a_successor_that_never_started() {
             .unwrap()
             .chats
             .get(&before.id)
-            .is_some_and(|record| !record.handle.is_completed())
+            .is_some_and(|record| !record.handle().is_completed())
     );
 
     let refused = resume(&host, elsewhere.id.to_string()).unwrap_err();
@@ -604,10 +604,7 @@ fn ready_restore_leaves_an_unopened_idle_agent_for_its_next_prompt() {
         .unwrap();
     let (proof, handle) = {
         let state = host.lock().unwrap();
-        (
-            state.proof().clone(),
-            state.chats[&source.id].handle.clone(),
-        )
+        (state.proof().clone(), state.chats[&source.id].handle())
     };
     // The accepted update has an exact conversation and its provider has
     // stopped. Leave the agent bound as it was when the daemon prepared it.
@@ -1133,7 +1130,7 @@ fn a_history_reader_is_listed_and_upgraded_to_a_provider() {
         crate::host::chat::process(&host, 7, ClientRequest::ChatAttach { session: requested })
             .unwrap();
     assert!(matches!(response, ServerResponse::ChatAttached { .. }));
-    let reader = host.lock().unwrap().chats[&saved.id].handle.clone();
+    let reader = host.lock().unwrap().chats[&saved.id].handle();
     assert!(reader.is_read_only_history());
     assert!(!reader.is_completed(), "the reader itself is still open");
     assert_eq!(stopped_ids(&host), [saved.id]);
@@ -1145,7 +1142,7 @@ fn a_history_reader_is_listed_and_upgraded_to_a_provider() {
     assert!(!root.join("spawns").exists());
     assert!(
         host.lock().unwrap().chats[&saved.id]
-            .handle
+            .handle()
             .same_attachment(&reader)
     );
 
@@ -1569,7 +1566,7 @@ while IFS= read -r frame; do :; done
             state
                 .chats
                 .values()
-                .find(|record| record.handle.actor_identity().is_some())
+                .find(|record| record.handle().actor_identity().is_some())
                 .map(|record| (state.control_gate.clone(), record.current_session()))
         });
     // The launch fence defers new starts. A worker already published must
@@ -1637,7 +1634,7 @@ while IFS= read -r frame; do :; done
         };
         assert_eq!(resumed.stopped, saved.id);
         assert!(!resumed.starting);
-        let handle = host.lock().unwrap().chats[&resumed.session].handle.clone();
+        let handle = host.lock().unwrap().chats[&resumed.session].handle();
         assert!(handle.is_ready());
         assert_eq!(
             handle.confirmed_session_id().as_deref(),
@@ -1690,9 +1687,9 @@ fn a_window_restoring_its_panes_during_the_resume_starts_no_second_writer() {
     let writers: Vec<_> = state
         .chats
         .values()
-        .filter(|record| record.handle.owns_work() || !record.handle.is_completed())
-        .filter(|record| record.handle.session_id().as_deref() == Some(conversation.as_str()))
-        .map(|record| record.session.id)
+        .filter(|record| record.handle().owns_work() || !record.handle().is_completed())
+        .filter(|record| record.handle().session_id().as_deref() == Some(conversation.as_str()))
+        .map(|record| record.session().id)
         .collect();
     assert_eq!(writers, [saved.id], "one process runs the conversation");
 }
@@ -1732,7 +1729,7 @@ fn a_pane_a_window_reopened_first_is_left_to_it() {
     let writers = state
         .chats
         .values()
-        .filter(|record| record.handle.session_id().as_deref() == Some(conversation.as_str()))
+        .filter(|record| record.handle().session_id().as_deref() == Some(conversation.as_str()))
         .collect::<Vec<_>>();
     // The one writer is the window's.
     assert_eq!(writers.len(), 1);
@@ -1758,7 +1755,7 @@ fn send(id: crate::model::TerminalId, text: &str) -> ClientRequest {
 fn idle(host: &SharedHost, id: crate::model::TerminalId) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         if handle
             .snapshot(None)
             .is_some_and(|snapshot| snapshot.ready && !snapshot.busy)
@@ -1785,7 +1782,7 @@ fn a_pane_restarted_after_its_daemon_was_lost_keeps_working_with_its_agent() {
     show_in_a_channel(&host, &path, &accepted);
     let pane = panes(&host).into_iter().next().unwrap();
     // The daemon ends without recording that its provider stopped.
-    let handle = host.lock().unwrap().chats[&pane.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&pane.id].handle();
     handle.close().unwrap();
     std::mem::forget(host);
 
@@ -1803,7 +1800,7 @@ fn a_pane_restarted_after_its_daemon_was_lost_keeps_working_with_its_agent() {
         },
     )
     .unwrap();
-    let running = host.lock().unwrap().chats[&pane.id].session.clone();
+    let running = host.lock().unwrap().chats[&pane.id].session();
     assert!(crate::agent_execution::same_chat_process(
         &session_of(&host, accepted.agent.id),
         &running
@@ -1834,7 +1831,7 @@ fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
     )
     .unwrap();
     idle(&host, session.id);
-    let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session.id].handle();
     // The provider may still publish after its turn, such as its usage; a
     // stop refused for that changed generation is retried at the new one.
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1852,7 +1849,7 @@ fn a_window_left_behind_by_a_reopen_is_told_to_reconnect() {
         std::thread::sleep(Duration::from_millis(20));
     }
     while !host.lock().unwrap().chats[&session.id]
-        .handle
+        .handle()
         .is_completed()
     {
         assert!(Instant::now() < deadline, "the chat never stopped");

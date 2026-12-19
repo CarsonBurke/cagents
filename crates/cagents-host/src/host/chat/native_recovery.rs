@@ -332,7 +332,7 @@ fn restore_with_policy_for_start(
         if state
             .chats
             .get(&source.id)
-            .is_some_and(|record| record.handle.owns_work())
+            .is_some_and(|record| record.handle().owns_work())
         {
             return Err(retryable_unavailable(
                 "The native conversation already has a live actor; attach to it",
@@ -340,8 +340,8 @@ fn restore_with_policy_for_start(
         }
         if state.chat_handoffs.contains_key(&source.id)
             || state.chats.values().any(|record| {
-                record.handle.owns_work()
-                    && same_conversation(&record.session.launch, &source.launch)
+                record.handle().owns_work()
+                    && same_conversation(&record.session().launch, &source.launch)
             })
             || state.chat_spawning.iter().any(|(id, pending)| {
                 *id != source.id && same_conversation(&pending.launch, &source.launch)
@@ -375,7 +375,7 @@ fn restore_with_policy_for_start(
             state
                 .chats
                 .get(&source.id)
-                .map(|record| record.execution_instance),
+                .map(|record| record.execution_instance()),
         )
     };
     if let Some(instance) = predecessor {
@@ -752,18 +752,15 @@ fn restore_authenticated(
         observations,
     );
     let record = Record {
-        execution_instance,
         console_recipe: execution_console,
         paired_terminal: paired,
-        session,
-        handle,
         source_process: None,
         stream,
         completion_observed: false,
     };
     drop(state);
     let response =
-        session_snapshot(&record.session, &record.handle).map_err(SetupError::Unavailable)?;
+        session_snapshot(&record.session(), &record.handle()).map_err(SetupError::Unavailable)?;
     #[cfg(test)]
     BEFORE_PUBLICATION.with(|slot| {
         if let Some(action) = slot.borrow_mut().take() {
@@ -773,19 +770,19 @@ fn restore_authenticated(
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let pair_current = pair_projection_is_current(
         &state,
-        record.session.terminal.as_deref(),
+        record.session().terminal.as_deref(),
         record.paired_terminal.as_ref(),
     );
     let current = state.chats.get(&id);
     if state.shutting_down()
-        || require_unreserved_terminals(&state, &record.session).is_err()
+        || require_unreserved_terminals(&state, &record.session()).is_err()
         || state.proof() != proof
-        || current.map(|current| current.execution_instance) != predecessor
-        || current.is_some_and(|current| current.handle.owns_work())
+        || current.map(|current| current.execution_instance()) != predecessor
+        || current.is_some_and(|current| current.handle().owns_work())
         || !pair_current
     {
         drop(state);
-        let _ = record.handle.close();
+        let _ = record.handle().close();
         return Err(if pair_current {
             SetupError::Unavailable("Native adoption changed before attachment publication".into())
         } else {
@@ -796,7 +793,7 @@ fn restore_authenticated(
     // flag, not a holder RPC. Keep it uncommitted through every refusal above
     // so dropping the failed attachment preserves the original provider.
     record
-        .handle
+        .handle()
         .commit_native_installation()
         .map_err(SetupError::Unavailable)?;
     let retired = state.chats.insert(id, record);
@@ -888,9 +885,9 @@ pub(in crate::host) fn reconcile_reopened_authority(host: &SharedHost) -> Result
                 .chats
                 .get(&id)
                 .filter(|record| {
-                    record.execution_instance == instance
-                        && record.handle.owns_work()
-                        && record.session.proof.as_ref() == Some(state.proof())
+                    record.execution_instance() == instance
+                        && record.handle().owns_work()
+                        && record.session().proof.as_ref() == Some(state.proof())
                 })
                 .map(|record| {
                     let retained = state
@@ -900,7 +897,7 @@ pub(in crate::host) fn reconcile_reopened_authority(host: &SharedHost) -> Result
                         .flatten()
                         .map(|alias| HostedSession::Chat(alias.source.clone()))
                         .collect::<Vec<_>>();
-                    (record.session.clone(), record.handle.clone(), retained)
+                    (record.session(), record.handle(), retained)
                 })
         };
         if let Some((source, handle, retained)) = owner {
@@ -966,9 +963,9 @@ fn publish_reopened_owner(
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
     let claims = state.workspace_deferred_interaction.get(&id) == Some(&instance)
         && state.chats.get(&id).is_some_and(|record| {
-            record.execution_instance == instance
-                && record.handle.same_attachment(handle)
-                && record.handle.owns_work()
+            record.execution_instance() == instance
+                && record.handle().same_attachment(handle)
+                && record.handle().owns_work()
         });
     if claims {
         drop(state);

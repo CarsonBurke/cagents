@@ -944,7 +944,7 @@ pub(super) fn reopen_parked(
             || expected.provider_parked(),
             |record| {
                 state.chat_availability(id) == Availability::Parked
-                    && record.handle.same_attachment(expected)
+                    && record.handle().same_attachment(expected)
             },
         )
     };
@@ -1009,8 +1009,8 @@ fn reopen_parked_pane(
             return Ok(None);
         }
         match state.chat_availability(id) {
-            super::chat::Availability::Running => return Ok(Some((id, record.handle.clone()))),
-            super::chat::Availability::Parked if record.handle.same_attachment(expected) => (
+            super::chat::Availability::Running => return Ok(Some((id, record.handle()))),
+            super::chat::Availability::Parked if record.handle().same_attachment(expected) => (
                 source,
                 crate::terminal_ipc::PaneResumeOrigin {
                     registry: identity,
@@ -1152,8 +1152,8 @@ fn usage_limit(
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .get(&session.id)
-        .filter(|record| !record.handle.is_completed())
-        .map(|record| (record.session.launch.provider, record.handle.clone()))
+        .filter(|record| !record.handle().is_completed())
+        .map(|record| (record.session().launch.provider, record.handle()))
     else {
         return Ok(None);
     };
@@ -1497,7 +1497,7 @@ fn automatic_dispatch_is_authorized(
     if let Some(HostedSession::Chat(source)) = &accepted.agent.session {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if ownership::deferred_interactive_record(&state, source.id).is_some_and(|record| {
-            crate::agent_execution::same_chat_process(&record.session, source)
+            crate::agent_execution::same_chat_process(&record.session(), source)
         }) {
             return Ok(false);
         }
@@ -1674,7 +1674,7 @@ fn dispatch(
                         .into(),
                 )
             })?
-            .handle
+            .handle()
             .clone();
         let binding = registry
             .lock()
@@ -1798,7 +1798,7 @@ fn dispatch(
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .get(&session.id)
-        .is_some_and(|record| record.handle.same_actor(&handle))
+        .is_some_and(|record| record.handle().same_actor(&handle))
     {
         return Err(before(
             "The exact provider changed before prompt dispatch".into(),
@@ -2321,8 +2321,8 @@ fn begin_work_locked(
     let record = state
         .chats
         .get(&chat)
-        .filter(|record| record.handle.same_attachment(handle))?;
-    let instance = record.execution_instance;
+        .filter(|record| record.handle().same_attachment(handle))?;
+    let instance = record.execution_instance();
     let work = state.chat_work(chat, instance);
     work.0.lock().unwrap_or_else(|p| p.into_inner()).pending += 1;
     Some(WorkAttempt(Some(work)))
@@ -2359,7 +2359,7 @@ impl<'a> RestartAttachment<'a> {
         let record = state.chats.get(&started.id)?;
         let restart = Self {
             session: started.clone(),
-            instance: record.execution_instance,
+            instance: record.execution_instance(),
             client,
             published,
         };
@@ -2371,21 +2371,21 @@ impl<'a> RestartAttachment<'a> {
         self.session.proof.as_ref() == Some(state.proof())
             && !state.native_closing.contains_key(&id)
             && state.chats.get(&id).is_some_and(|record| {
-                record.execution_instance == self.instance
+                record.execution_instance() == self.instance
                     && record.provider_running()
-                    && !record.handle.is_close_only()
+                    && !record.handle().is_close_only()
                     && !record.returning_terminal()
                     && self.published.map_or_else(
                         || !state.chat_spawning.contains_key(&id),
                         |published| published.permits_adoption(state, record),
                     )
-                    && record.session.terminal.as_ref().is_none_or(|terminal| {
+                    && record.session().terminal.as_ref().is_none_or(|terminal| {
                         state.ensure_retention_available(&[terminal.id]).is_ok()
                     })
                     && self
                         .client
                         .is_none_or(|client| record.has_subscriber(client))
-                    && crate::agent_execution::same_chat_process(&record.session, &self.session)
+                    && crate::agent_execution::same_chat_process(&record.session(), &self.session)
             })
     }
 
@@ -2531,8 +2531,8 @@ fn adopt_successor(
             if predecessor.id != successor.id
                 && !state.chat_spawning.contains_key(&predecessor.id)
                 && state.chats.get(&predecessor.id).is_some_and(|record| {
-                    record.handle.provider_parked()
-                        && crate::agent_execution::same_chat_process(&record.session, predecessor)
+                    record.handle().provider_parked()
+                        && crate::agent_execution::same_chat_process(&record.session(), predecessor)
                 })
             {
                 parked = state.remove_chat(predecessor.id);
@@ -2541,7 +2541,7 @@ fn adopt_successor(
             if can_reattach
                 && restart.is_current(&state)
                 && successor.launch.session_id.is_some()
-                && state.chats[&successor.id].handle.confirmed_session_id()
+                && state.chats[&successor.id].handle().confirmed_session_id()
                     == successor.launch.session_id
             {
                 // A window still on the previous proof may attach to the
@@ -3658,7 +3658,7 @@ fn create_console(
         let record = state
             .chats
             .get_mut(&session.id)
-            .filter(|record| record.handle.same_actor(handle))
+            .filter(|record| record.handle().same_actor(handle))
             .ok_or("The provider changed before opening its console")?;
         record.console_recipe = Some(recipe.clone());
     }
@@ -3701,7 +3701,7 @@ fn create_console(
             if !state
                 .chats
                 .get(&session.id)
-                .is_some_and(|record| record.handle.same_actor(handle))
+                .is_some_and(|record| record.handle().same_actor(handle))
                 || !state
                     .terminals
                     .get(&session.id)
@@ -3710,7 +3710,7 @@ fn create_console(
                 return Err("The exact provider or console changed before pairing".into());
             }
             let record = state.chats.get_mut(&session.id).expect("checked actor");
-            record.session.terminal = Some(Box::new(descriptor.session.clone()));
+            record.set_terminal(Some(Box::new(descriptor.session.clone())));
             record.paired_terminal = Some(console_handle.clone());
         }
         let mut retained = retained_before.clone();
@@ -3732,9 +3732,9 @@ fn create_console(
             let record = state
                 .chats
                 .get_mut(&session.id)
-                .filter(|record| record.handle.same_actor(handle))
+                .filter(|record| record.handle().same_actor(handle))
                 .ok_or("The provider closed while publishing its console")?;
-            record.session.terminal = Some(Box::new(descriptor.session.clone()));
+            record.set_terminal(Some(Box::new(descriptor.session.clone())));
             record.paired_terminal = Some(console_handle.clone());
         }
         let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -3779,9 +3779,9 @@ fn create_console(
             if let Some(record) = state
                 .chats
                 .get_mut(&session.id)
-                .filter(|record| record.handle.same_actor(handle))
+                .filter(|record| record.handle().same_actor(handle))
             {
-                record.session.terminal = None;
+                record.set_terminal(None);
                 record.console_recipe = None;
                 record.paired_terminal = None;
             }
@@ -3829,7 +3829,7 @@ fn console(
             .get(&terminal.id)
             .filter(|record| record.owns_execution_console())
             .ok_or("The exact paired provider console is unavailable")?;
-        record.handle.clone()
+        record.handle()
     };
     // Older console clients expressed interruption as a generic control.
     // Normalize it before claiming interactive ownership so a refused request
@@ -3926,7 +3926,7 @@ fn console(
             {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 if state.chats.get(&terminal.id).is_some_and(|record| {
-                    record.owns_execution_console() && record.handle.same_attachment(&handle)
+                    record.owns_execution_console() && record.handle().same_attachment(&handle)
                 }) {
                     state
                         .execution

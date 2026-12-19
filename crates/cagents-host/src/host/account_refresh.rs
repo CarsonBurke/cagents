@@ -297,11 +297,8 @@ mod tests {
                 Default::default(),
             );
             Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,

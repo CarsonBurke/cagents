@@ -142,7 +142,7 @@ fn lost_codex_holder_fixture(provider_alive: bool, durable: bool, observer: Lost
     )
     .unwrap();
     let _close = CloseFixtureChat(&host, 0, Some(chat_id));
-    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&chat_id].handle();
     wait_until(
         || {
             handle.confirmed_session_id().as_deref() == Some(THREAD)
@@ -911,7 +911,7 @@ fn committed_upgrade_fixture(inject_close_failure: bool) {
             Arc::new(crate::chat::protocol::ExecutionContext::default()),
         )
         .unwrap();
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         wait_durable(&handle);
         // A committed upgrade transfers delegated capability ownership; the
         // normal-shutdown retirement hook must not erase this live source.
@@ -919,9 +919,8 @@ fn committed_upgrade_fixture(inject_close_failure: bool) {
             .unwrap()
             .install_model(crate::host::model::Registry::at(&ownership_path).unwrap());
         let execution = super::super::agent_execution::registry(&host).unwrap();
-        let source = crate::agent_execution::HostedSession::Chat(
-            host.lock().unwrap().chats[&id].session.clone(),
-        );
+        let source =
+            crate::agent_execution::HostedSession::Chat(host.lock().unwrap().chats[&id].session());
         execution
             .lock()
             .unwrap()
@@ -1406,11 +1405,8 @@ fn committed_upgrade_fixture(inject_close_failure: bool) {
                     Default::default(),
                 );
                 super::super::chat::Record {
-                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: __session,
-                    handle: __handle,
                     source_process: None,
                     completion_observed: true,
                     stream: __stream,
@@ -1596,7 +1592,7 @@ fn upgrade_restore_isolates_a_retained_conversation_whose_rollout_is_missing() {
         Arc::new(crate::chat::protocol::ExecutionContext::default()),
     )
     .unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     wait_durable(&handle);
     let socket = registry::socket(&registry::directory(Kind::Native).unwrap(), id);
     let record = registry::evidence(&socket, Kind::Native).unwrap().unwrap();
@@ -2180,7 +2176,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
             Arc::new(crate::chat::protocol::ExecutionContext::default()),
         )
         .unwrap();
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         wait_until(
             || {
                 handle.confirmed_session_id().as_deref() == Some(thread)
@@ -2328,7 +2324,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
     assert!(store().load().unwrap().is_none(), "checkpoint was consumed");
     assert_eq!(updated.lock().unwrap().startup_recovery(), None);
     for thread in [retained, restarted] {
-        let handle = updated.lock().unwrap().chats[&ids[thread]].handle.clone();
+        let handle = updated.lock().unwrap().chats[&ids[thread]].handle();
         assert_eq!(handle.confirmed_session_id().as_deref(), Some(thread));
         assert!(handle.failure().is_none());
         if thread == restarted {
@@ -2340,7 +2336,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
         let registry = registry.lock().unwrap();
         let rebound = registry.agent(agent).unwrap().session.unwrap();
         let current = updated.lock().unwrap().chats[&ids[restarted]]
-            .session
+            .session()
             .clone();
         assert_eq!(
             rebound,
@@ -2473,7 +2469,7 @@ fn upgrade_restore_stops_only_the_conversations_whose_restart_fails() {
 
     let (reopened, serving) = connect(pane_session, crate::chat::Intent::Start);
     let reopened = reopened.unwrap();
-    let handle = updated.lock().unwrap().chats[&ids[stalled]].handle.clone();
+    let handle = updated.lock().unwrap().chats[&ids[stalled]].handle();
     track(ids[stalled]);
     wait_until(
         || handle.confirmed_session_id().as_deref() == Some(stalled),
@@ -2589,7 +2585,7 @@ fn verify_agent_run_warning(
         .unwrap();
     let agent = accepted.agent.id;
     let run = accepted.run.id;
-    let session = HostedSession::Chat(host.lock().unwrap().chats[&id].session.clone());
+    let session = HostedSession::Chat(host.lock().unwrap().chats[&id].session());
     registry.reserve_agent_launch(agent, &session).unwrap();
     registry.bind_agent(agent, None, session).unwrap();
     accepted.agent = registry.agent(agent).unwrap();
@@ -2876,7 +2872,7 @@ fn cli_resume_reopens_the_pair_from_a_mounted_floor_history() {
     let floor = crate::upgrade::floor::load().unwrap();
     assert!(floor.history_replacement(&source, &reader_session));
     assert!(floor.history_replacement(&unpaired, &reader_session));
-    let history = host.lock().unwrap().chats[&source.id].handle.clone();
+    let history = host.lock().unwrap().chats[&source.id].handle();
     crate::test_timing::wait_for("the floor reader to finish loading", || {
         history.snapshot(None).filter(|snapshot| snapshot.exited)
     });
@@ -2988,7 +2984,7 @@ fn cli_resume_reopens_the_pair_from_a_mounted_floor_history() {
         let state = host.lock().unwrap();
         let record = &state.chats[&resumed.session];
         assert_eq!(
-            record.handle.confirmed_session_id().as_deref(),
+            record.handle().confirmed_session_id().as_deref(),
             Some(THREAD)
         );
         assert!(

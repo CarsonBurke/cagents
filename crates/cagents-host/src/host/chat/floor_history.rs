@@ -65,7 +65,9 @@ pub(in crate::host) fn resume_source<'a>(
         state
             .chats
             .get(&requested.id)
-            .filter(|record| record.handle.is_read_only_history() && record.session == *requested)
+            .filter(|record| {
+                record.handle().is_read_only_history() && record.session() == *requested
+            })
             .and_then(|_| state.upgrade_chats.get(&requested.id)?.first())
             .map(|entry| entry.source.clone())
     })
@@ -291,9 +293,6 @@ fn install(
         state.chats.insert(
             id,
             Record {
-                session,
-                handle,
-                execution_instance,
                 console_recipe: None,
                 paired_terminal: None,
                 source_process: None,
@@ -339,9 +338,9 @@ pub(super) fn prepare_resume(
             || state.chat_spawning.contains_key(&source.id)
             || state.native_closing.contains_key(&source.id)
             || state.chats.values().any(|record| {
-                record.handle.owns_work()
-                    && record.session.launch.provider == source.launch.provider
-                    && record.handle.session_id().as_deref() == Some(conversation)
+                record.handle().owns_work()
+                    && record.session().launch.provider == source.launch.provider
+                    && record.handle().session_id().as_deref() == Some(conversation)
             })
         {
             return Err(unavailable(
@@ -572,7 +571,7 @@ mod tests {
             .chats
             .get(&source.id)
             .unwrap()
-            .handle
+            .handle()
             .clone();
         // The reader applies its frame's read-only reason before its exit,
         // so wait for the exit, which ends the frame (#2964).
@@ -656,7 +655,7 @@ mod flow_tests {
         .unwrap()
         .0;
         assert!(matches!(response, ServerResponse::ChatAttached { .. }));
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         let snapshot =
             crate::test_timing::wait_for("the provider history reader to settle", || {
                 handle.snapshot(None).filter(|snapshot| snapshot.exited)
@@ -683,7 +682,7 @@ mod flow_tests {
             session
         };
         let resolved = resolve(1);
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         crate::test_timing::wait_for("the resolved history reader to settle", || {
             handle.snapshot(None).filter(|snapshot| snapshot.exited)
         });
@@ -713,7 +712,7 @@ mod flow_tests {
                 session: resolved.clone(),
             },
         );
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         host.lock().unwrap().register_client(2);
         request(
             2,
@@ -802,7 +801,7 @@ mod flow_tests {
         let ledger = crate::upgrade::floor::load().unwrap();
         assert!(ledger.history_replacement(&competing, &resolved));
         assert_eq!(resume_source(host, &ledger, &resolved), Ok(Some(original)));
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         crate::test_timing::wait_for("the resolved history reader to settle", || {
             handle.snapshot(None).filter(|snapshot| snapshot.exited)
         });
@@ -1024,7 +1023,7 @@ mod flow_tests {
                 .chats
                 .get(&original.id)
                 .unwrap()
-                .handle
+                .handle()
                 .clone();
             // The reader applies its saved frame after attach returns; its exit
             // ends that frame.
@@ -1211,9 +1210,6 @@ mod flow_tests {
                 BTreeMap::new(),
             );
             Record {
-                session: __session,
-                handle: __handle,
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
                 source_process: None,
@@ -1233,7 +1229,7 @@ mod flow_tests {
             .unwrap()
             .chats
             .values()
-            .map(|record| record.handle.clone())
+            .map(|record| record.handle())
             .collect();
         for handle in handles {
             handle.close().unwrap();

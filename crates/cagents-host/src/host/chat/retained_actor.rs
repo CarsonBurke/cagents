@@ -197,9 +197,9 @@ impl SemanticTarget {
 
     fn require_current_state(&self, state: &super::HostState) -> Result<(), String> {
         let current = state.chats.get(&self.source.id).is_some_and(|record| {
-            record.handle.same_attachment(&self.handle)
-                && record.session == self.source
-                && record.execution_instance == self.identity.instance
+            record.handle().same_attachment(&self.handle)
+                && record.session() == self.source
+                && record.execution_instance() == self.identity.instance
         });
         if current {
             Ok(())
@@ -275,13 +275,13 @@ impl AnswerSync {
                 .chats
                 .get(&identity.record.terminal)
                 .filter(|record| {
-                    record.handle.same_attachment(handle)
-                        && record.execution_instance == identity.instance
+                    record.handle().same_attachment(handle)
+                        && record.execution_instance() == identity.instance
                 })
                 .ok_or("The exact retained Answer attachment changed")?;
             SemanticTarget {
                 handle: handle.clone(),
-                source: record.session.clone(),
+                source: record.session(),
                 identity,
                 notifications: state.services.notifications(),
             }
@@ -497,12 +497,12 @@ fn drain(host: &SharedHost, id: TerminalId) -> Result<bool, String> {
         let Some(record) = state.chats.get(&id) else {
             return Ok(false);
         };
-        let Some(identity) = record.handle.actor_identity() else {
+        let Some(identity) = record.handle().actor_identity() else {
             return Ok(false);
         };
         SemanticTarget {
-            handle: record.handle.clone(),
-            source: record.session.clone(),
+            handle: record.handle(),
+            source: record.session(),
             identity,
             notifications: state.services.notifications(),
         }
@@ -554,9 +554,9 @@ fn drain(host: &SharedHost, id: TerminalId) -> Result<bool, String> {
             .chats
             .get(&id)
             .is_some_and(|record| {
-                record.handle.same_attachment(handle)
-                    && record.execution_instance == identity.instance
-                    && record.session == *source
+                record.handle().same_attachment(handle)
+                    && record.execution_instance() == identity.instance
+                    && record.session() == *source
             });
         if !current {
             return Err("Retained actor changed before continuity-loss acknowledgement".into());
@@ -671,8 +671,8 @@ fn waiting_resolution(
     through: Option<u64>,
 ) -> Result<RetainedWaiting, String> {
     if state.chats.get(&target.source.id).is_none_or(|record| {
-        record.execution_instance != target.identity.instance
-            || !record.handle.same_attachment(&target.handle)
+        record.execution_instance() != target.identity.instance
+            || !record.handle().same_attachment(&target.handle)
     }) {
         return Err("Retained actor ownership changed before notification admission".into());
     }
@@ -923,7 +923,7 @@ pub(super) fn reconcile_startup_for_start(
             || state
                 .chats
                 .get(&source.id)
-                .is_some_and(|record| !pending.local || record.handle.owns_work())
+                .is_some_and(|record| !pending.local || record.handle().owns_work())
         {
             return Err(SetupError::Unavailable(
                 "The exact retained startup is still transitioning".into(),
@@ -1028,7 +1028,7 @@ pub(super) fn prepare_failed_start_for_start(
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let same_source = state.chats.get(&target.source.id).is_some_and(|record| {
                 target.matches(record)
-                    && record.session.terminal.as_ref().is_none_or(|source| {
+                    && record.session().terminal.as_ref().is_none_or(|source| {
                         state.terminals.get(&source.id).is_none_or(|terminal| {
                             super::matches_paired_terminal(&terminal.session, source, state.proof())
                                 && record
@@ -1343,9 +1343,6 @@ mod startup_retryability_tests {
                 Default::default(),
             );
             super::super::Record {
-                session: __session,
-                handle: __handle,
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
                 source_process: None,
@@ -1370,8 +1367,8 @@ mod startup_retryability_tests {
             Err(SetupError::Unavailable(_)),
         ));
         let state = host.lock().unwrap();
-        assert!(state.chats[&source.id].handle.same_attachment(&handle));
-        assert_eq!(state.chats[&source.id].session, source);
+        assert!(state.chats[&source.id].handle().same_attachment(&handle));
+        assert_eq!(state.chats[&source.id].session(), source);
         assert!(state.chat_spawning.is_empty());
     }
 
@@ -1410,9 +1407,6 @@ mod startup_retryability_tests {
                         Default::default(),
                     );
                     super::super::Record {
-                        session: __session,
-                        handle: __handle,
-                        execution_instance: __exec_instance,
                         console_recipe: None,
                         paired_terminal: None,
                         source_process: None,
@@ -1866,8 +1860,8 @@ pub(in crate::host) fn finish_interrupted_exit_of_for_start(
             None => None,
             // Only a cleanup-only attachment whose provider has exited; a
             // usable one is the conversation itself.
-            Some(record) if record.handle.is_close_only() && record.handle.is_completed() => {
-                let Some(identity) = record.handle.actor_identity() else {
+            Some(record) if record.handle().is_close_only() && record.handle().is_completed() => {
+                let Some(identity) = record.handle().actor_identity() else {
                     return Ok(false);
                 };
                 Some((identity.record, super::CloseTarget::from_record(record)))
@@ -1911,9 +1905,9 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
         };
         if !chat::runtime::supports_retained_json_lines(source.launch.provider)
             || source.proof.as_ref() != Some(state.proof())
-            || record.handle.actor_identity().is_none()
-            || !record.handle.is_completed()
-            || record.handle.is_close_only()
+            || record.handle().actor_identity().is_none()
+            || !record.handle().is_completed()
+            || record.handle().is_close_only()
             || record.returning_terminal()
         {
             return Ok(false);
@@ -1925,7 +1919,7 @@ pub(in crate::host) fn finish_exited_attachment_for_start(
         }
         (
             super::CloseTarget::from_record(record),
-            if record.handle.provider_parked() {
+            if record.handle().provider_parked() {
                 Ending::ReopeningParked
             } else {
                 Ending::Stopped
@@ -1966,20 +1960,20 @@ pub(super) fn finish_outdated_exited_attachment(
         let Some(record) = state.chats.get(&id) else {
             return Ok(false);
         };
-        if !record.handle.same_attachment(expected_handle)
+        if !record.handle().same_attachment(expected_handle)
             || !super::capacity::is_outdated_actor(record)
-            || !record.handle.is_completed()
-            || record.handle.is_close_only()
+            || !record.handle().is_completed()
+            || record.handle().is_close_only()
             || super::capacity::has_ui_subscribers(record)
             || record.returning_terminal()
             || record.paired_terminal.is_some()
             || record
-                .session
+                .session()
                 .terminal
                 .as_ref()
                 .is_some_and(|terminal| state.terminals.contains_key(&terminal.id))
-            || record.handle.confirmed_session_id().is_none()
-            || record.handle.failure().is_some()
+            || record.handle().confirmed_session_id().is_none()
+            || record.handle().failure().is_some()
         {
             return Ok(false);
         }
@@ -2068,11 +2062,11 @@ pub(in crate::host) fn close_paired_view(host: &SharedHost, id: TerminalId) -> R
         let Some(record) = state.chats.get(&id) else {
             return Ok(());
         };
-        let (Some(terminal), Some(worker)) = (&record.session.terminal, &record.paired_terminal)
+        let (Some(terminal), Some(worker)) = (&record.session().terminal, &record.paired_terminal)
         else {
             return Ok(());
         };
-        if record.handle.actor_identity().is_none() || worker.holder_identity().is_none() {
+        if record.handle().actor_identity().is_none() || worker.holder_identity().is_none() {
             return Ok(());
         }
         if !state.terminals.get(&terminal.id).is_some_and(|current| {
@@ -2118,12 +2112,12 @@ pub(super) fn recover_cleanup_attachment_for_start(
             .get(&requested.id)
             .ok_or_else(|| SetupError::Unavailable("Cleanup owner disappeared".into()))?;
         if !recognizes_cleanup_source(&state, record, requested)
-            || !record.handle.is_close_only()
-            || !chat::runtime::supports_retained_json_lines(record.session.launch.provider)
+            || !record.handle().is_close_only()
+            || !chat::runtime::supports_retained_json_lines(record.session().launch.provider)
         {
             return Err("This conversation is not a running recoverable cleanup attachment".into());
         }
-        if record.handle.is_completed()
+        if record.handle().is_completed()
             || state.shutting_down()
             || state.chat_handoffs.contains_key(&requested.id)
             || state.native_closing.contains_key(&requested.id)
@@ -2141,7 +2135,7 @@ pub(super) fn recover_cleanup_attachment_for_start(
         }
         let target = super::CloseTarget::from_record(record);
         let identity = record
-            .handle
+            .handle()
             .actor_identity()
             .ok_or("Cleanup lost its exact helper")?;
         let proof = state.proof().clone();
@@ -2167,8 +2161,8 @@ pub(in crate::host) fn recover_cleanup_attachments(host: &SharedHost) -> Vec<Str
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .values()
-        .filter(|record| record.handle.is_close_only())
-        .map(|record| record.session.clone())
+        .filter(|record| record.handle().is_close_only())
+        .map(|record| record.session())
         .collect::<Vec<_>>();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut failures = Vec::new();
@@ -2562,14 +2556,11 @@ fn restore_actor_inner(
         observations,
     );
     let mut record = Record {
-        execution_instance: identity.instance,
         console_recipe: replacement
             .as_ref()
             .map(|r| r.terminal.launch.clone())
             .or(inspection.execution_console),
         paired_terminal: paired.clone(),
-        session,
-        handle: handle.clone(),
         source_process: None,
         stream,
         completion_observed: false,
@@ -2578,13 +2569,13 @@ fn restore_actor_inner(
         record.set_returning_terminal(true);
     }
     let response = if publish_snapshot {
-        session_snapshot(&record.session, &record.handle).map_err(SetupError::Unavailable)?
+        session_snapshot(&record.session(), &record.handle()).map_err(SetupError::Unavailable)?
     } else {
         // Cleanup adopts ownership without reading a presentation window.
         ServerResponse::Accepted
     };
     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-    let pair_unchanged = match (&record.session.terminal, &paired) {
+    let pair_unchanged = match (&record.session().terminal, &paired) {
         (None, None) => true,
         (Some(terminal), None) => pair_closed && !state.terminals.contains_key(&terminal.id),
         (Some(terminal), Some(handle)) => {
@@ -2600,9 +2591,9 @@ fn restore_actor_inner(
     }
     if replacing.is_none()
         && state.chats.get(&id).is_some_and(|current| {
-            current.session == record.session
-                && current.execution_instance == record.execution_instance
-                && current.handle.same_actor(&handle)
+            current.session() == record.session()
+                && current.execution_instance() == record.execution_instance()
+                && current.handle().same_actor(&handle)
         })
     {
         return Err(SetupError::Unavailable("Daemon ownership changed before retained Claude registration; the provider remains owned by its holder".into()));
@@ -2797,10 +2788,10 @@ fn recognizes_cleanup_source(
     record: &super::Record,
     requested: &Session,
 ) -> bool {
-    let mut observed = record.session.clone();
-    observed.launch.session_id = record.handle.session_id();
-    observed.native_continuity = record.handle.native_continuity();
-    record.session == *requested
+    let mut observed = record.session();
+    observed.launch.session_id = record.handle().session_id();
+    observed.native_continuity = record.handle().native_continuity();
+    record.session() == *requested
         || observed == *requested
         || state
             .upgrade_chats
@@ -2953,15 +2944,16 @@ fn close_with_target_inner(
                 .get(&requested.id)
                 .filter(|record| {
                     !record.returning_terminal()
-                        && !record.handle.owns_work()
-                        && record.handle.actor_identity().is_none()
-                        && (record.handle.is_completed() || record.handle.is_read_only_history())
-                        && record.session.proof.as_ref() == Some(state.proof())
-                        && record.session.terminal.is_none()
+                        && !record.handle().owns_work()
+                        && record.handle().actor_identity().is_none()
+                        && (record.handle().is_completed()
+                            || record.handle().is_read_only_history())
+                        && record.session().proof.as_ref() == Some(state.proof())
+                        && record.session().terminal.is_none()
                         && record.paired_terminal.is_none()
-                        && record.session.launch.provider == startup.requested.launch.provider
-                        && record.session.launch.recipe == startup.requested.launch.recipe
-                        && record.handle.session_id() == startup.requested.launch.session_id
+                        && record.session().launch.provider == startup.requested.launch.provider
+                        && record.session().launch.recipe == startup.requested.launch.recipe
+                        && record.handle().session_id() == startup.requested.launch.session_id
                 })
                 .map(super::CloseTarget::from_record)
         } else {
@@ -3064,7 +3056,7 @@ fn close_with_target_inner(
             );
         }
         let identity = record
-            .handle
+            .handle()
             .actor_identity()
             .ok_or("This descriptor belongs to another native runtime")?;
         if !authority.matches_actor(&identity)
@@ -3081,7 +3073,7 @@ fn close_with_target_inner(
                 "The retained actor does not recognize this exact cleanup descriptor".into(),
             );
         }
-        let paired = match (&record.session.terminal, &record.paired_terminal) {
+        let paired = match (&record.session().terminal, &record.paired_terminal) {
             (None, None) => None,
             (Some(terminal), Some(expected)) => {
                 let current = state.terminals.get(&terminal.id)
@@ -3113,9 +3105,9 @@ fn close_with_target_inner(
             // check below still requires close proof if a paired holder exists.
             (Some(terminal), None)
                 if !state.terminals.contains_key(&terminal.id)
-                    && (record.handle.is_close_only()
+                    && (record.handle().is_close_only()
                         || (ending == Ending::Stopped
-                            && record.handle.is_completed()
+                            && record.handle().is_completed()
                             && super::capacity::is_outdated_actor(record))) =>
             {
                 None
@@ -3123,8 +3115,8 @@ fn close_with_target_inner(
             _ => return Err("Retained Claude pairing lacks its exact worker evidence".into()),
         };
         (
-            record.handle.clone(),
-            record.session.clone(),
+            record.handle(),
+            record.session(),
             paired,
             super::CloseTarget::from_record(record),
         )
@@ -3685,9 +3677,9 @@ pub(in crate::host) fn defer_proved_shutdown(
         }
         if !state.shutting_down()
             || !state.chats.get(&requested.id).is_some_and(|record| {
-                record.execution_instance == identity.instance
-                    && record.session == *requested
-                    && record.handle.same_attachment(handle)
+                record.execution_instance() == identity.instance
+                    && record.session() == *requested
+                    && record.handle().same_attachment(handle)
             })
         {
             return Err("The retained shutdown attachment changed; its journal was kept".into());
@@ -3764,11 +3756,11 @@ fn finish_close_inner(
         let record = state
             .chats
             .get(&requested.id)
-            .filter(|record| record.handle.same_attachment(handle))
+            .filter(|record| record.handle().same_attachment(handle))
             .ok_or("Actor close ownership changed before final acknowledgement")?;
         SemanticTarget {
             handle: handle.clone(),
-            source: record.session.clone(),
+            source: record.session(),
             identity: identity.clone(),
             notifications: notifications.clone(),
         }
@@ -3824,7 +3816,7 @@ fn finish_close_inner(
                 && state
                     .chats
                     .get(&source.id)
-                    .is_some_and(|record| record.handle.same_attachment(handle))
+                    .is_some_and(|record| record.handle().same_attachment(handle))
         };
         if !current {
             return Err(
@@ -3915,7 +3907,7 @@ fn finish_close_inner(
                     && state
                         .chats
                         .get(&source.id)
-                        .is_some_and(|record| record.handle.same_attachment(handle))
+                        .is_some_and(|record| record.handle().same_attachment(handle))
             };
             if !current {
                 return Err("Actor close ownership changed before final acknowledgement".into());

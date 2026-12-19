@@ -136,7 +136,7 @@ fn refused(session: &Session) -> chat::StartFailure {
 fn wait_for_ready(host: &SharedHost, source: &Session, client: &ClientHandle) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let snapshot = handle.attachment_snapshot();
         assert!(!snapshot.exited, "provider exited: {:?}", snapshot.error);
         if snapshot.ready {
@@ -1033,7 +1033,7 @@ fn missing_claude_history_repair_restores_the_same_read_only_card_without_launch
     assert_eq!(client.session(), source);
     assert!(
         host.lock().unwrap().chats[&source.id]
-            .handle
+            .handle()
             .is_read_only_history()
     );
     assert!(!root.join("launches").exists());
@@ -1230,11 +1230,8 @@ fn publication_retries_transient_changes_and_blocks_a_lost_reservation() {
             Default::default(),
         );
         Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,

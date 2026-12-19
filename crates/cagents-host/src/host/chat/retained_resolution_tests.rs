@@ -183,7 +183,7 @@ impl Fixture {
             Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap()),
         )
         .unwrap();
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         let identity = handle
             .actor_identity()
             .expect("actual remote helper required");
@@ -215,7 +215,7 @@ impl Fixture {
             }
             thread::sleep(Duration::from_millis(10));
         }
-        let original = host.lock().unwrap().chats[&id].session.clone();
+        let original = host.lock().unwrap().chats[&id].session();
         assert!(original.launch.session_id.is_none());
         assert!(matches!(
             original.native_continuity,
@@ -233,7 +233,7 @@ impl Fixture {
 
     fn handle(&self) -> Handle {
         self.host.lock().unwrap().chats[&self.original.id]
-            .handle
+            .handle()
             .clone()
     }
 
@@ -413,7 +413,7 @@ impl Drop for Fixture {
             .unwrap()
             .chats
             .get(&self.original.id)
-            .map(|r| r.handle.clone());
+            .map(|r| r.handle());
         if let Some(handle) = handle
             && handle.close().is_ok()
             && handle.finish_retained_close().is_ok()
@@ -705,7 +705,7 @@ fn real_retained_claude_update_preview_preserves_pre_id_and_active_turns() {
         .chats
         .get_mut(&fixture.original.id)
         .unwrap()
-        .session
+        .session()
         .native_continuity = chat::NativeContinuity::ReconnectOnly;
     let unnamed = inspect(&fixture.host);
     assert!(unnamed.ready(), "pre-ID retained owner: {unnamed:?}");
@@ -1045,7 +1045,7 @@ fn real_helper_epoch_rotation_between_resolve_and_attach_rejects_old_proxy() {
         .chats
         .get_mut(&resolved.id)
         .unwrap()
-        .replace_handle_for_test(replacement);
+        .set_handle_for_test(replacement);
     let retry = fixture.resolve(11, &fixture.original).unwrap();
     assert!(matches!(
         fixture.attach(11, &retry),
@@ -1256,7 +1256,7 @@ fn real_helper_epoch_rotation_after_snapshot_rejects_cached_hydration() {
         .chats
         .get_mut(&resolved.id)
         .unwrap()
-        .replace_handle_for_test(replacement);
+        .set_handle_for_test(replacement);
     let retry = fixture.resolve(11, &fixture.original).unwrap();
     assert!(matches!(
         fixture.attach(11, &retry),
@@ -1289,7 +1289,7 @@ fn real_helper_explicit_reset_resolves_known_a_to_b_from_authenticated_lineage()
         fixture.publicly_attached_identity(None, "HOST never published actual identity A");
     assert!(
         fixture.host.lock().unwrap().chats[&fixture.original.id]
-            .session
+            .session()
             .launch
             .session_id
             .is_none(),
@@ -1380,12 +1380,10 @@ fn real_helper_snapshot_publication_rechecks_exact_host_binding() {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&id).unwrap();
             if let Some(handle) = replacement {
-                record.replace_handle_for_test(handle);
+                record.set_handle_for_test(handle);
             } else {
-                record.execution_instance = uuid::Uuid::new_v4();
-                record.sync_stream_actor_for_test();
+                record.set_execution_instance_for_test(uuid::Uuid::new_v4());
             }
-            record.sync_stream_actor_for_test();
         });
         assert!(
             fixture.attach(11, &resolved).is_err(),
@@ -1437,7 +1435,7 @@ fn real_retirement_commit_failure_cannot_reinstall_a_completed_cleanup_owner() {
     let cleanup_handle = fixture.handle();
     assert!(cleanup_handle.is_close_only());
     let cleanup_source = fixture.host.lock().unwrap().chats[&fixture.original.id]
-        .session
+        .session()
         .clone();
     let registry = super::super::agent_execution::registry(&fixture.host).unwrap();
     let ownership = registry
@@ -1466,10 +1464,10 @@ fn real_retirement_commit_failure_cannot_reinstall_a_completed_cleanup_owner() {
     {
         let state = fixture.host.lock().unwrap();
         let record = &state.chats[&fixture.original.id];
-        assert!(record.handle.same_attachment(&cleanup_handle));
-        assert!(record.handle.is_close_only());
-        assert_eq!(record.session, cleanup_source);
-        assert_eq!(record.execution_instance, fixture.identity.instance);
+        assert!(record.handle().same_attachment(&cleanup_handle));
+        assert!(record.handle().is_close_only());
+        assert_eq!(record.session(), cleanup_source);
+        assert_eq!(record.execution_instance(), fixture.identity.instance);
         assert!(!record.has_subscribers());
         assert!(state.chat_spawning.is_empty());
     }

@@ -455,9 +455,6 @@ fn channel_title_admission_rejects_delayed_names_from_the_same_resident_actor() 
             BTreeMap::new(),
         );
         super::super::chat::Record {
-            execution_instance: __exec_instance,
-            session: __session,
-            handle: __handle,
             console_recipe: None,
             paired_terminal: None,
             source_process: None,
@@ -661,9 +658,6 @@ fn a_pane_that_has_not_recorded_its_conversation_takes_its_first_prompt_name() {
                     BTreeMap::new(),
                 );
                 super::super::chat::Record {
-                    execution_instance: __exec_instance,
-                    session: __session,
-                    handle: __handle,
                     console_recipe: None,
                     paired_terminal: None,
                     source_process: None,
@@ -1814,7 +1808,7 @@ for line in sys.stdin:
         )
         .unwrap();
         let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&session.id]
-            .handle
+            .handle()
             .clone();
         (session, handle)
     };
@@ -2005,7 +1999,7 @@ for line in sys.stdin:
     )
     .unwrap();
     let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&source.id]
-        .handle
+        .handle()
         .clone();
     let trace = executable.with_extension("trace");
     wait_for_local_fixture_identity(&handle, A, &trace);
@@ -2158,7 +2152,7 @@ for line in sys.stdin:
     assert!(launches[2].contains(&format!("--resume={B}")));
     assert!(!launches[2].iter().any(|arg| arg.contains(A)));
     let restored_handle = replacement.lock().unwrap_or_else(|p| p.into_inner()).chats[&source.id]
-        .handle
+        .handle()
         .clone();
     restored_handle.close().unwrap();
 }
@@ -4237,11 +4231,8 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
             BTreeMap::new(),
         );
         super::super::chat::Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -4291,7 +4282,7 @@ fn background_task_replacement_invalidates_stop_and_update_consent() {
         use crate::agent_execution::{
             Destination, HostedSession, Origin, Spec, Submit, Surface, Target, Update,
         };
-        let hosted = HostedSession::Chat(state.chats[&interrupt.sessions[0].id].session.clone());
+        let hosted = HostedSession::Chat(state.chats[&interrupt.sessions[0].id].session());
         // The registry is written outside the host, as the daemon does.
         drop(state);
         let mut registry =

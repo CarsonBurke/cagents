@@ -142,7 +142,7 @@ fn close_retained_inner(
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .get(&source.id)
-            .is_some_and(|record| record.handle.actor_identity().is_some());
+            .is_some_and(|record| record.handle().actor_identity().is_some());
         if hosted
             || source.native_continuity.retains_provider()
             || owner.as_ref().is_some_and(|record| {
@@ -188,14 +188,14 @@ fn close_retained_inner(
             // proved its provider teardown. A retained protocol diagnosis must
             // not block its paired cleanup; unattached cleanup still cannot
             // bypass a failed or live actor's own close path.
-            let closed_capture = expected.is_some() && record.handle.is_completed();
-            if record.handle.owns_work() && !closed_capture {
+            let closed_capture = expected.is_some() && record.handle().is_completed();
+            if record.handle().owns_work() && !closed_capture {
                 return Err("The native actor still owns work; use its existing close path".into());
             }
             // Identity/continuity are cached actor metadata; never hydrate a
             // potentially remote transcript while holding HostState.
             let observed = record.current_session();
-            if record.session != *source
+            if record.session() != *source
                 && observed != *source
                 && !state
                     .upgrade_chats
@@ -517,8 +517,8 @@ fn close_retained_inner(
         }
         if let Some(actor) = actor {
             if state.chats.get(&source.id).is_some_and(|record| {
-                record.execution_instance != actor.instance
-                    || !record.handle.same_actor(&actor.handle)
+                record.execution_instance() != actor.instance
+                    || !record.handle().same_actor(&actor.handle)
             }) {
                 return Err(
                     "The native actor was replaced during cleanup; its replacement was retained"

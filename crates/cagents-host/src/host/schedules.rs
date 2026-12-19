@@ -314,12 +314,12 @@ impl Handle {
             state
                 .chats
                 .iter()
-                .filter(|(_, record)| record.handle.stops_schedule())
+                .filter(|(_, record)| record.handle().stops_schedule())
                 .map(|(id, record)| {
                     let starting = state.chat_spawning.contains_key(id)
                         || state.native_actor_startups.contains_key(id)
                         || state.chat_handoffs.contains_key(id);
-                    (*id, record.handle.clone(), starting)
+                    (*id, record.handle(), starting)
                 })
                 .collect()
         };
@@ -804,7 +804,7 @@ pub(super) fn request(
         let Some(handle) = state
             .chats
             .get(&chat)
-            .map(|record| &record.handle)
+            .map(|record| record.handle())
             .filter(|handle| !handle.is_completed() && handle.stops_schedule())
         else {
             return Err(NOT_NATIVE.into());
@@ -822,9 +822,9 @@ pub(super) fn stop(host: &SharedHost, chat: TerminalId, stop: &Stop) -> Result<(
         let running = state
             .chats
             .get(&chat)
-            .map(|record| &record.handle)
+            .map(|record| record.handle())
             .filter(|handle| !handle.is_completed() && !handle.is_idle())
-            .map(chat::runtime::Handle::turn_generation);
+            .map(|handle| handle.turn_generation());
         (service(host, "Stopping scheduled runs")?, running)
     };
     service.stop(lineage(host, chat)?, stop, running);

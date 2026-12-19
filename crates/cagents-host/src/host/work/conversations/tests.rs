@@ -2099,11 +2099,8 @@ fn host_chat(
             BTreeMap::new(),
         );
         crate::host::chat::Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -2686,7 +2683,7 @@ fn conversation_watch_can_retry_a_reserved_chat_until_it_is_hosted() {
         state.services.set_work(Some(work.clone()));
         state.register_client(1);
         let record = state.chats.remove(&id).unwrap();
-        state.chat_spawning.insert(id, record.session.clone());
+        state.chat_spawning.insert(id, record.session());
         record
     };
     let watch = |conversation| {
@@ -2705,7 +2702,11 @@ fn conversation_watch_can_retry_a_reserved_chat_until_it_is_hosted() {
     assert!(!unknown.retryable);
     assert!(work.conversations().watched.is_empty());
 
-    assert!(host.lock().unwrap().clear_chat_reservation(&record.session));
+    assert!(
+        host.lock()
+            .unwrap()
+            .clear_chat_reservation(&record.session())
+    );
     assert!(!watch(id).unwrap_err().retryable);
     {
         let mut state = host.lock().unwrap();
@@ -2719,7 +2720,7 @@ fn conversation_watch_can_retry_a_reserved_chat_until_it_is_hosted() {
     assert!(work.conversations().watched[&id].watchers.contains_key(&1));
 
     let record = host.lock().unwrap().chats.remove(&id).unwrap();
-    let _ = record.handle.close();
+    let _ = record.handle().close();
 }
 
 #[test]
@@ -2785,7 +2786,7 @@ fn a_recorded_chat_added_while_the_loop_waits_is_read_without_anything_showing_i
     // A daemon-origin command writes a record without provider output or
     // visible presentation. The next record read is triggered by that write.
     let observed = signal.observe().unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     handle
         .command(crate::chat::Command::SetModel {
             model: "https://github.com/me/repo/pull/2".into(),
@@ -2800,7 +2801,7 @@ fn a_recorded_chat_added_while_the_loop_waits_is_read_without_anything_showing_i
     assert_eq!(numbers(&work.conversations().watched[&id]), [1, 2]);
 
     let record = host.lock().unwrap().chats.remove(&id).unwrap();
-    let _ = record.handle.close();
+    let _ = record.handle().close();
 }
 
 #[test]
@@ -2896,7 +2897,7 @@ fn an_inspected_claude_chat_finds_its_first_transcript_when_a_turn_starts() {
     assert_eq!(signal.observe(), Some(observed));
 
     let record = host.lock().unwrap().chats.remove(&id).unwrap();
-    let _ = record.handle.close();
+    let _ = record.handle().close();
 }
 
 #[test]

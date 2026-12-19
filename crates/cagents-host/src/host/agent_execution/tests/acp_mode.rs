@@ -560,7 +560,7 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
     else {
         panic!("Antigravity did not bind the conversation");
     };
-    let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&source.id].handle();
     handle
         .command(Command::SetModel {
             model: "gemini-3.8-flash".into(),
@@ -601,7 +601,7 @@ fn parked_antigravity_reopens_the_confirmed_model_and_permission_mode() {
     .unwrap();
     assert_eq!(receipt, Start::Sent { resumed: true });
     assert_eq!(settled(&host, next.run.id).state, State::Succeeded);
-    let reopened = host.lock().unwrap().chats[&source.id].handle.clone();
+    let reopened = host.lock().unwrap().chats[&source.id].handle();
     assert_eq!(
         reopened.confirmed_session_id(),
         handle.confirmed_session_id()
@@ -657,7 +657,7 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
         execution_environment: Default::default(),
     };
     request(start(session.clone())).unwrap();
-    let seed = host.lock().unwrap().chats[&session.id].handle.clone();
+    let seed = host.lock().unwrap().chats[&session.id].handle();
     eventually(|| seed.is_ready(), "the Plan fixture did not open");
     assert_eq!(seed.permission_mode().as_deref(), Some("plan"));
     let saved_id = seed.confirmed_session_id().unwrap();
@@ -684,7 +684,7 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
     session.launch.session_id = Some(saved_id.clone());
     std::fs::write(&marker, "").unwrap();
     request(start(session.clone())).unwrap();
-    let failed = host.lock().unwrap().chats[&session.id].handle.clone();
+    let failed = host.lock().unwrap().chats[&session.id].handle();
     eventually(
         || failed.is_completed(),
         "the sign-in refusal left a provider",
@@ -695,7 +695,7 @@ fn stopped_named_acp_load_resumes_with_the_exact_identity_and_account() {
     assert_eq!(failed.antigravity_startup_policy().unwrap().mode(), "plan");
     let current_is_failed = || {
         host.lock().unwrap().chats[&source.id]
-            .handle
+            .handle()
             .same_actor(&failed)
     };
     let resume = || ClientRequest::ChatResumeDirect {
@@ -789,7 +789,7 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
         terminate_source: false,
         execution_environment: Default::default(),
     });
-    let old = host.lock().unwrap().chats[&id].handle.clone();
+    let old = host.lock().unwrap().chats[&id].handle();
     eventually(|| old.is_ready(), "the Auto fixture did not open");
     assert_eq!(old.permission_mode().as_deref(), Some("auto"));
     let command = |command| {
@@ -912,7 +912,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     let Some(HostedSession::Chat(stopped)) = agent.session else {
         panic!("agent owns no stopped chat")
     };
-    let old = host.lock().unwrap().chats[&stopped.id].handle.clone();
+    let old = host.lock().unwrap().chats[&stopped.id].handle();
     eventually(|| old.is_completed(), "the failed provider never completed");
     assert!(old.confirmed_session_id().is_none());
     assert!(old.permission_mode().is_none());
@@ -954,7 +954,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
     }
     assert!(
         host.lock().unwrap().chats[&stopped.id]
-            .handle
+            .handle()
             .same_actor(&old)
     );
     assert!(
@@ -1001,7 +1001,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
         );
         assert!(
             host.lock().unwrap().chats[&stopped.id]
-                .handle
+                .handle()
                 .same_actor(&old)
         );
         assert_eq!(
@@ -1046,7 +1046,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
         let ServerResponse::ChatAttached { session, snapshot } = resume_pane().unwrap() else {
             panic!("the pane did not reopen");
         };
-        let installed = host.lock().unwrap().chats[&stopped.id].handle.clone();
+        let installed = host.lock().unwrap().chats[&stopped.id].handle();
         assert!(!installed.same_actor(&old));
         assert_eq!(session.id, stopped.id);
         assert!(snapshot.ready && session.launch.session_id.is_some());
@@ -1061,7 +1061,7 @@ fn resume_unnamed_acp_agent(test: &str, native: bool) {
         ));
         assert!(
             host.lock().unwrap().chats[&stopped.id]
-                .handle
+                .handle()
                 .same_actor(&installed)
         );
     } else {

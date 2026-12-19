@@ -1063,10 +1063,10 @@ fn terminal_close_pair(
         .chats
         .get(&terminal)
         .filter(|record| {
-            (record.session.launch.provider == crate::agent::Provider::Codex
+            (record.session().launch.provider == crate::agent::Provider::Codex
                 || record.owns_execution_console())
                 && record
-                    .session
+                    .session()
                     .terminal
                     .as_ref()
                     .is_some_and(|source| source.id == terminal)
@@ -1083,7 +1083,7 @@ fn terminal_close_pair(
                     true,
                 ));
             }
-            Ok(record.handle.clone())
+            Ok(record.handle())
         })
         .transpose()
 }
@@ -1226,7 +1226,7 @@ fn reserve_terminal_close(
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let pair_matches = match paired {
             Some(actor) => state.chats.get(&terminal).is_some_and(|record| {
-                record.handle.same_attachment(actor)
+                record.handle().same_attachment(actor)
                     && record
                         .paired_terminal
                         .as_ref()
@@ -1240,7 +1240,7 @@ fn reserve_terminal_close(
                     .paired_terminal
                     .as_ref()
                     .is_some_and(|handle| handle.same_worker(expected))
-                    && paired.is_none_or(|actor| !record.handle.same_attachment(actor))
+                    && paired.is_none_or(|actor| !record.handle().same_attachment(actor))
             })
             || (capture.is_some() && state.removal_in_transition(terminal))
             || super::chat::terminal_claim_pending(&state, terminal)
