@@ -823,6 +823,28 @@ impl Session {
 
     /// Waits for the targets. An agent's wait also ends when a message arrives
     /// for it. The user's shell has `cagents inbox` and is never busy.
+    /// Changes `agent`'s settings, refused by a daemon too old to take them
+    /// as one to restart.
+    fn settings(
+        &mut self,
+        agent: AgentId,
+        settings: cagents::agent_execution::Settings,
+    ) -> Result<cagents::agent_execution::AppliedSettings, AppError> {
+        settings
+            .validate()
+            .map_err(|error| AppError::new("invalid_request", error))?;
+        let authority = self.context.authority.clone();
+        self.client()?
+            .agent_settings(authority, agent, settings)
+            .map_err(protocol_error)?
+            .ok_or_else(|| {
+                AppError::new(
+                    "daemon_incompatible",
+                    "The running cagents daemon is older than this command and can't change an agent's model, effort or fast mode. Restart cagents so the daemon updates, then run the command again",
+                )
+            })
+    }
+
     fn wait(
         &mut self,
         targets: &[WaitTarget],
@@ -1190,9 +1212,26 @@ pub(super) fn execute_with_context(
                 placed,
             )))
         }
+        AgentCommand::Set { agent, settings } => {
+            let Some(settings) = settings.settings() else {
+                return Err(AppError::new(
+                    "agent.set",
+                    "Choose --model, --effort, --fast or --no-fast",
+                ));
+            };
+            let agent = session.agent(&agent)?;
+            let applied = session.settings(agent, settings)?;
+            let name = session.handles(&[agent.to_string()]).name(agent);
+            Ok(CommandOutput {
+                command: "agent.set",
+                human: settings_line(&name, &applied),
+                data: json!({"agent": agent, "settings": applied}),
+            })
+        }
         AgentCommand::Send {
             agent,
             prompt,
+            settings,
             interrupt,
             acknowledge_interrupted,
             retry,
@@ -1201,6 +1240,12 @@ pub(super) fn execute_with_context(
         } => {
             let prompt = read(prompt)?;
             let agent = session.agent(&agent)?;
+            // Before the prompt, so it runs under them; a refusal sends
+            // nothing.
+            let applied = match settings.settings() {
+                Some(settings) => Some(session.settings(agent, settings)?),
+                None => None,
+            };
             // Read before the run starts a turn, which clears the limit and
             // refreshes the cache.
             let members = session.members(&[agent]);
@@ -1256,6 +1301,11 @@ pub(super) fn execute_with_context(
                     None => format!("{}\n{line}", output.human),
                 };
                 output.data["cache"] = cache;
+            }
+            if let Some(applied) = applied {
+                let name = session.handles(&[agent.to_string()]).name(agent);
+                output.human = format!("{}\n{}", settings_line(&name, &applied), output.human);
+                output.data["settings"] = json!(applied);
             }
             Ok(output)
         }
@@ -1500,6 +1550,34 @@ pub(super) fn execute_with_context(
             })
         }
     }
+}
+
+/// What an agent's settings are now, and when they apply.
+fn settings_line(name: &str, applied: &cagents::agent_execution::AppliedSettings) -> String {
+    let mut parts = vec![match &applied.model {
+        Some(model) => format!("model {model}"),
+        None => "its provider's default model".to_owned(),
+    }];
+    if let Some(effort) = &applied.reasoning_effort {
+        parts.push(format!("effort {effort}"));
+    }
+    if let Some(fast) = applied.fast {
+        parts.push(format!("fast mode {}", if fast { "on" } else { "off" }));
+    }
+    let mut line = if applied.confirmed {
+        format!("Agent {name} now uses {}", parts.join(", "))
+    } else {
+        format!(
+            "Agent {name}'s provider took the change but hasn't confirmed it yet; it still reports {}",
+            parts.join(", ")
+        )
+    };
+    line.push_str(match (applied.busy, applied.reopened) {
+        (true, _) => ". The turn under way finishes as it began; the next uses these",
+        (false, true) => ". Its stopped conversation was reopened to take them",
+        (false, false) => "",
+    });
+    line
 }
 
 /// Closes the caller's agents whose listed interruptions still block work.

@@ -36,6 +36,7 @@ pub(super) mod presenter;
 pub(super) use observations::{flush_observations, observed};
 pub(super) mod prompt_cache;
 mod resume;
+pub(in crate::host) mod settings;
 pub(super) use resume::{resume_after_boot, stage_stopped_login_prompt};
 pub(super) mod terminals;
 mod transcript;

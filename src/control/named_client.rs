@@ -59,6 +59,32 @@ impl ControlClient {
         )
     }
 
+    /// Changes the model, reasoning effort or fast mode of an agent the
+    /// caller owns; see [`crate::terminal_ipc::named::AgentSettings`].
+    /// `Ok(None)` from a daemon that predates the change, which a caller
+    /// reports as a daemon to restart.
+    pub fn agent_settings(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        agent: crate::model::AgentId,
+        settings: crate::agent_execution::Settings,
+    ) -> Result<Option<crate::agent_execution::AppliedSettings>, ControlError> {
+        use crate::terminal_ipc::named::AgentSettings;
+        if !self.supports(AgentSettings::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        // It may reopen a stopped conversation first, as a prompt does.
+        self.request_named_until(
+            AgentSettings {
+                authority,
+                agent,
+                settings,
+            },
+            Instant::now() + super::AGENT_RESUME_TIMEOUT,
+        )
+    }
+
     /// The agents the conversation of session or lineage `chat` started
     /// through cagents, open or closed, newest first: at most `limit`, up to
     /// [`crate::agent_execution::children::MAX_LISTED`]. `Ok(None)` from a

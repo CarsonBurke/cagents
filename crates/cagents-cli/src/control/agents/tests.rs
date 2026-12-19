@@ -1718,6 +1718,95 @@ fn interrupt_requires_explicit_background_permission() {
     );
 }
 
+#[test]
+fn set_and_send_name_the_settings_they_change() {
+    use cagents::agent_execution::Settings;
+    let settings = |arguments: &[&str]| match parse(arguments) {
+        AgentCommand::Set { agent, settings } => {
+            assert_eq!(agent, "1a2b");
+            settings.settings()
+        }
+        AgentCommand::Send { settings, .. } => settings.settings(),
+        command => panic!("{command:?}"),
+    };
+    assert_eq!(
+        settings(&["set", "1a2b", "--model", "opus", "--effort", "high"]),
+        Some(Settings {
+            model: Some("opus".into()),
+            reasoning_effort: Some("high".into()),
+            fast: None,
+        })
+    );
+    // Spawn's name for the effort works too.
+    assert_eq!(
+        settings(&["set", "1a2b", "--reasoning-effort", "low", "--no-fast"]),
+        Some(Settings {
+            model: None,
+            reasoning_effort: Some("low".into()),
+            fast: Some(false),
+        })
+    );
+    assert_eq!(
+        settings(&["set", "1a2b", "--fast"]).and_then(|settings| settings.fast),
+        Some(true)
+    );
+    assert_eq!(
+        settings(&["send", "1a2b", "go on", "--model", "haiku"]).and_then(|s| s.model),
+        Some("haiku".into())
+    );
+    assert_eq!(settings(&["send", "1a2b", "go on"]), None);
+    // `set` changes something, and fast mode one way.
+    for arguments in [
+        &["cagents", "agent", "set", "1a2b"][..],
+        &["cagents", "agent", "set", "1a2b", "--fast", "--no-fast"],
+    ] {
+        assert!(Cli::try_parse_from(arguments).is_err(), "{arguments:?}");
+    }
+    assert!(matches!(parse(&["spawn", "--effort", "high", "go"]),
+        AgentCommand::Spawn { reasoning_effort: Some(effort), .. } if effort == "high"));
+}
+
+#[test]
+fn a_settings_change_says_what_the_agent_uses_and_when() {
+    use cagents::agent_execution::AppliedSettings;
+    let applied = AppliedSettings {
+        model: Some("opus".into()),
+        reasoning_effort: Some("high".into()),
+        fast: Some(false),
+        confirmed: true,
+        reopened: false,
+        busy: false,
+    };
+    assert_eq!(
+        settings_line("reviewer", &applied),
+        "Agent reviewer now uses model opus, effort high, fast mode off"
+    );
+    assert_eq!(
+        settings_line(
+            "reviewer",
+            &AppliedSettings {
+                busy: true,
+                ..applied.clone()
+            }
+        ),
+        "Agent reviewer now uses model opus, effort high, fast mode off. The turn under way finishes as it began; the next uses these"
+    );
+    assert_eq!(
+        settings_line(
+            "reviewer",
+            &AppliedSettings {
+                model: None,
+                reasoning_effort: None,
+                fast: None,
+                confirmed: false,
+                reopened: true,
+                busy: false,
+            }
+        ),
+        "Agent reviewer's provider took the change but hasn't confirmed it yet; it still reports its provider's default model. Its stopped conversation was reopened to take them"
+    );
+}
+
 fn summary(agent: &str, run: &str) -> Summary {
     Summary {
         agent: Agent {

@@ -68,7 +68,7 @@ pub enum AgentCommand {
             value_parser = permission_mode)]
         permission_mode: Option<String>,
         /// The provider's effort name, such as low or high; omit for its default.
-        #[arg(long, value_name = "EFFORT")]
+        #[arg(long, value_name = "EFFORT", visible_alias = "effort")]
         reasoning_effort: Option<String>,
         #[command(flatten)]
         retry: RetryArgs,
@@ -81,13 +81,17 @@ pub enum AgentCommand {
     #[command(
         after_help = "An idle agent starts a run with it now, reopening its conversation \
         if its process stopped. A busy one holds it, unsent, and runs it as soon as its \
-        current work ends."
+        current work ends. --model, --effort and --fast change the agent's settings first, \
+        as `agent set` does, so this run and the ones after it use them; a refused setting \
+        sends nothing."
     )]
     Send {
         /// Agent handle, ID, or unique ID prefix.
         agent: String,
         #[command(flatten)]
         prompt: PromptArgs,
+        #[command(flatten)]
+        settings: SettingsArgs,
         /// Interrupt the current turn so this prompt runs when it stops;
         /// prompts already waiting still run first.
         #[arg(long)]
@@ -165,6 +169,21 @@ pub enum AgentCommand {
         #[arg(long)]
         including_subagents: bool,
     },
+    /// Change an owned agent's model, reasoning effort or fast mode.
+    #[command(
+        after_help = "The change applies from the agent's next turn: a turn under way \
+        finishes as it began. It goes through the agent's chat as the model picker does, so \
+        its pane shows it, and an agent whose conversation stopped is reopened to take it. \
+        A model or effort its provider doesn't offer is refused with the choices it does.",
+        group(clap::ArgGroup::new("change").required(true).multiple(true)
+            .args(["model", "effort", "fast", "no_fast"]))
+    )]
+    Set {
+        #[arg(help = "Agent handle, ID, or unique ID prefix")]
+        agent: String,
+        #[command(flatten)]
+        settings: SettingsArgs,
+    },
     /// Stop and close an agent, including its background subagents.
     Close {
         #[arg(help = "Agent handle, ID, or unique ID prefix")]
@@ -208,6 +227,41 @@ pub struct PromptArgs {
     /// Legacy named prompt; prefer the positional prompt or --prompt-file.
     #[arg(long = "prompt", hide = true, conflicts_with_all = ["text", "prompt_file"])]
     pub flag: Option<String>,
+}
+
+// An agent's model, effort and fast mode, as `set` and `send` change them.
+// Not a doc comment, for the reason `PromptArgs` gives.
+#[derive(Debug, Default, clap::Args)]
+pub struct SettingsArgs {
+    /// Provider model ID, as the chat's model picker lists it; a model the
+    /// provider doesn't offer is refused with the ones it does.
+    #[arg(long, value_name = "MODEL")]
+    pub model: Option<String>,
+    /// The provider's effort name for the model, such as low or high.
+    #[arg(long, value_name = "EFFORT", visible_alias = "reasoning-effort")]
+    pub effort: Option<String>,
+    /// Turn the provider's fast mode on.
+    #[arg(long, conflicts_with = "no_fast")]
+    pub fast: bool,
+    /// Turn the provider's fast mode off.
+    #[arg(long)]
+    pub no_fast: bool,
+}
+
+impl SettingsArgs {
+    /// The settings asked for, or `None` when none were.
+    pub fn settings(self) -> Option<crate::agent_execution::Settings> {
+        let settings = crate::agent_execution::Settings {
+            model: self.model,
+            reasoning_effort: self.effort,
+            fast: match (self.fast, self.no_fast) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            },
+        };
+        (!settings.is_empty()).then_some(settings)
+    }
 }
 
 #[derive(Debug, clap::Args)]
