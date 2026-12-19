@@ -12365,8 +12365,20 @@ fn a_cancelled_request_is_not_reported() {
     });
     assert!(app.lsp_ui.contexts[&card].context.notice.is_none());
 
+    // A reply to a request the pane no longer waits on is not reported,
+    // whatever its reason; one to the request it waits on is.
     app.apply_lsp_event(LspEvent::RequestFailed {
         request: crate::lsp::LspRequestId(2),
+        doc: LspDocumentId(1),
+        error: LspError::NoServer,
+    });
+    assert!(app.lsp_ui.contexts[&card].context.notice.is_none());
+    lsp_state(&mut app, card)
+        .context
+        .attachment
+        .references_requested(crate::lsp::LspRequestId(3));
+    app.apply_lsp_event(LspEvent::RequestFailed {
+        request: crate::lsp::LspRequestId(3),
         doc: LspDocumentId(1),
         error: LspError::NoServer,
     });

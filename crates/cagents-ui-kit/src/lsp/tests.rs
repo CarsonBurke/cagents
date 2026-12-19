@@ -3625,6 +3625,75 @@ fn a_result_computed_for_an_older_version_is_rejected() {
     });
 }
 
+/// #7817: a server that drops a request because the text changed, or
+/// because it was cancelled, has reported nothing wrong. Those codes keep
+/// their meaning so a shell can drop them silently; any other error code is
+/// still a protocol failure.
+#[test]
+fn routine_server_error_codes_are_named_and_others_stay_failures() {
+    block_on(async {
+        let (_guard, worktree, file) = workspace();
+        let mut manager = rust_manager();
+        let slot = install_fake(&mut manager, incremental_capabilities(), |incoming| {
+            let code = match incoming.method.as_str() {
+                "textDocument/hover" => -32801,
+                "textDocument/definition" => -32800,
+                "textDocument/references" => -32802,
+                "textDocument/completion" => -32603,
+                _ => return Vec::new(),
+            };
+            vec![json!({
+                "jsonrpc": "2.0",
+                "id": incoming.id,
+                "error": { "code": code, "message": "fixture" },
+            })]
+        });
+        let events = manager.events();
+        let doc = LspDocumentId(1);
+        manager.open_for_test(doc, &file, &worktree, rust_language(), 1, "abc\n");
+        let _handle = handle_of(&slot).await;
+        await_ready(&events, doc).await;
+
+        let at = LspPosition::new(0, 1);
+        for (request, expected) in [
+            (
+                manager.request_hover(doc, at),
+                Some(LspError::ContentModified),
+            ),
+            (
+                manager.request_definition(doc, at),
+                Some(LspError::Cancelled),
+            ),
+            (
+                manager.request_references(doc, at),
+                Some(LspError::Cancelled),
+            ),
+            (manager.request_completion(doc, at), None),
+        ] {
+            let error = next_matching(&events, |event| match event {
+                LspEvent::RequestFailed {
+                    request: failed,
+                    error,
+                    ..
+                } if *failed == request => Some(error.clone()),
+                _ => None,
+            })
+            .await;
+            match expected {
+                Some(expected) => {
+                    assert_eq!(error, expected);
+                    assert!(error.is_superseded());
+                }
+                None => {
+                    assert!(matches!(error, LspError::Protocol(_)), "{error:?}");
+                    assert!(!error.is_superseded());
+                }
+            }
+        }
+        manager.shutdown();
+    });
+}
+
 #[test]
 fn a_superseded_request_is_cancelled_on_the_wire() {
     block_on(async {

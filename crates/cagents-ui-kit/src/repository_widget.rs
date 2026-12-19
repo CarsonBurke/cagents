@@ -573,7 +573,6 @@ struct EditorLanguageState {
     marks: text_editor::Diagnostics,
     completions: Vec<Arc<LspCompletionItem>>,
     completion_epoch: CompletionEpoch,
-    completion_popup: bool,
     selected: usize,
     hover: Arc<[markdown::Item]>,
     hover_source: Option<Box<str>>,

@@ -584,4 +584,26 @@ pub enum LspError {
     Protocol(String),
     #[error("superseded by a newer request")]
     Cancelled,
+    /// The server dropped the request because the document changed while it
+    /// was computing the answer (JSON-RPC `ContentModified`, -32801).
+    #[error("the document changed before the server answered")]
+    ContentModified,
+}
+
+impl LspError {
+    /// Whether this failure is the ordinary end of a request the buffer has
+    /// moved past, rather than something wrong with the server or the
+    /// document. Every one of these describes text or a request the user no
+    /// longer has; reporting them would only show noise that resolves itself
+    /// on the next request.
+    #[must_use]
+    pub const fn is_superseded(&self) -> bool {
+        matches!(
+            self,
+            Self::Cancelled
+                | Self::ContentModified
+                | Self::StaleVersion { .. }
+                | Self::UnknownDocument(_)
+        )
+    }
 }

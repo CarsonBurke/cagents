@@ -602,6 +602,7 @@ impl Editor {
             note: untitled,
             attachment: AttachmentState::default(),
             lsp_error: None,
+            locations: None,
             problems_shown: false,
             lsp_path: None,
             mutation,
@@ -1307,50 +1308,6 @@ impl Editor {
         let events = self.lsp.events();
         let generation = self.lsp.generation();
         cosmic::task::future(async move { Message::Lsp(generation, events.recv().await.ok()) })
-    }
-
-    pub(super) fn apply_lsp_event(&mut self, event: LspEvent) {
-        let document = event.document();
-        let Some(id) = self
-            .tabs
-            .iter()
-            .find(|tab| tab.attachment.document == Some(document))
-            .map(|tab| tab.id)
-        else {
-            return;
-        };
-        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
-            return;
-        };
-        let outcome = tab.attachment.apply_runtime_event(
-            tab.id,
-            &mut self.lsp,
-            event,
-            RuntimeEventPolicy {
-                inline_completion_popup: false,
-                hover_requires_caret_match: true,
-                clear_diagnostics_on_desync: true,
-            },
-            Some(&mut tab.runtime),
-        );
-        match outcome {
-            RuntimeEventOutcome::DiagnosticsUpdated { has_diagnostics } => {
-                tab.problems_shown |= has_diagnostics;
-            }
-            RuntimeEventOutcome::Status(status) => {
-                if let Some(error) = language_server_failure(status) {
-                    tab.lsp_error = Some(error);
-                }
-            }
-            RuntimeEventOutcome::RequestFailed(error) | RuntimeEventOutcome::Desynced(error) => {
-                tab.lsp_error = Some(error.to_string());
-            }
-            RuntimeEventOutcome::CompletionsApplied
-            | RuntimeEventOutcome::HoverApplied
-            | RuntimeEventOutcome::Locations { .. }
-            | RuntimeEventOutcome::Progress(_)
-            | RuntimeEventOutcome::Ignored => {}
-        }
     }
 
     pub(super) fn reconcile_completion_intent(&mut self, id: CardId) {

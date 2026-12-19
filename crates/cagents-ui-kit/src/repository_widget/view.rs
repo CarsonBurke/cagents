@@ -1859,8 +1859,7 @@ pub(super) fn editable_document_view<'a>(
             &runtime.preview_scroll_seen,
         )
     } else {
-        let has_completions =
-            runtime.language.completion_popup && !runtime.language.completions.is_empty();
+        let has_completions = !runtime.language.completions.is_empty();
         let popup: Option<Element<'a, RepositoryAction>> = if has_completions {
             let selected = runtime.language.selected;
             let first = selected.saturating_sub(4);
