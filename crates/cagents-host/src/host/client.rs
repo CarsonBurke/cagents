@@ -1258,11 +1258,22 @@ fn reserve_terminal_close(
                 true,
             ));
         }
-        let source = state.terminals.get(&terminal)
-            .filter(|record| record.handle.same_worker(expected) && record.session == *source)
-            .ok_or_else(|| ProtocolError::new(ProtocolErrorCode::TerminalUnavailable,
-                "The terminal changed during close; its current owner and saved pin were retained", true))?
-            .session.clone();
+        let source = state
+            .terminals
+            .get(&terminal)
+            .filter(|record| {
+                record.handle.same_worker(expected)
+                    && same_terminal_close_source(&record.session, source)
+            })
+            .ok_or_else(|| {
+                ProtocolError::new(
+                    ProtocolErrorCode::TerminalUnavailable,
+                    "The terminal changed during close; its current owner and saved pin were retained",
+                    true,
+                )
+            })?
+            .session
+            .clone();
         if state
             .terminal_retirements
             .get(&terminal)
@@ -1484,6 +1495,32 @@ fn finish_terminal_close(
     Ok(())
 }
 
+fn same_terminal_close_source(
+    actual: &crate::model::TerminalSession,
+    expected: &crate::model::TerminalSession,
+) -> bool {
+    // `resume_hint` is a live foreground-process observation updated
+    // asynchronously via `WireTerminalEvent::ResumeHintChanged`, not an
+    // immutable terminal owner field (#8598).
+    let crate::model::TerminalSession {
+        id,
+        owned_codex_listener,
+        recovery_origin,
+        predecessor,
+        launch,
+        transcript_path,
+        resume_hint: _,
+        continuity,
+    } = actual;
+    *id == expected.id
+        && *owned_codex_listener == expected.owned_codex_listener
+        && *recovery_origin == expected.recovery_origin
+        && *predecessor == expected.predecessor
+        && *launch == expected.launch
+        && *transcript_path == expected.transcript_path
+        && *continuity == expected.continuity
+}
+
 fn close_retirement_is_current(
     state: &super::state::HostState,
     close: &TerminalCloseRetirement,
@@ -1495,7 +1532,8 @@ fn close_retirement_is_current(
             entry.ticket == close.ticket && entry.handle.same_worker(&close.handle)
         })
         && state.terminals.get(&close.terminal).is_some_and(|record| {
-            record.handle.same_worker(&close.handle) && record.session == close.source
+            record.handle.same_worker(&close.handle)
+                && same_terminal_close_source(&record.session, &close.source)
         })
         && !state.chats.values().any(|record| {
             record
@@ -2229,7 +2267,7 @@ fn validate_cleanup_source(
                         state.descriptor(0, source.id).is_ok_and(|descriptor| {
                             let mut current = descriptor.session;
                             current.continuity = source.continuity.clone();
-                            current == *source
+                            same_terminal_close_source(&current, source)
                         })
                     })
             }

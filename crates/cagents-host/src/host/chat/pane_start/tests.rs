@@ -150,6 +150,8 @@ fn omp_fixture(root: &std::path::Path) -> String {
     let executable = root.join("omp");
     std::fs::write(&executable, r#"#!/usr/bin/python3
 import json, sys, uuid
+if sys.argv[1:3] == ["config", "get"]:
+    sys.exit(0)
 identity = sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else str(uuid.uuid4())
 with open("launches", "a") as launches:
     launches.write(identity + "\n")

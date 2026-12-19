@@ -1898,6 +1898,69 @@ fn a_close_refused_after_removing_its_pin_can_retry() {
 }
 
 #[test]
+fn terminal_close_ignores_observed_resume_hint_updates_but_rejects_owner_changes() {
+    let (host, _directory, session, handle) = retention_client_host("close-resume-hint");
+    let id = session.id;
+    let source = host.lock().unwrap().terminals[&id].session.clone();
+
+    // Mutating an immutable owner field on the expected close source must
+    // still be rejected before reserving the close.
+    let mut wrong_owner = source.clone();
+    wrong_owner.launch.program = "/different-program".into();
+    let mismatch = reserve_terminal_close(&host, id, &handle, &wrong_owner, None, Ok(None), None)
+        .err()
+        .expect("immutable owner mismatch must be rejected");
+    assert_eq!(mismatch.code, ProtocolErrorCode::TerminalUnavailable);
+    assert!(mismatch.retryable);
+
+    // An asynchronous foreground `ResumeHintChanged` update before
+    // `validate_cleanup_source` / `reserve_terminal_close` must not reject
+    // closing the exact same worker.
+    let basis_source = host.lock().unwrap().descriptor(0, id).unwrap().session;
+    let basis = host
+        .lock()
+        .unwrap()
+        .terminal_removal_basis(&basis_source)
+        .unwrap();
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .set_resume_hint(Some("observed-before-reserve"))
+    );
+    {
+        let state = host.lock().unwrap();
+        validate_cleanup_source(&state, Some(&(basis_source.clone(), basis.clone()))).unwrap();
+        let mut wrong_basis_source = basis_source;
+        wrong_basis_source.launch.program = "/different-program".into();
+        let conflict =
+            validate_cleanup_source(&state, Some(&(wrong_basis_source, basis))).unwrap_err();
+        assert_eq!(
+            conflict.code,
+            ProtocolErrorCode::TerminalCloseSourceConflict
+        );
+    }
+    let close = reserve_terminal_close(&host, id, &handle, &source, None, Ok(None), None).unwrap();
+
+    // Another `ResumeHintChanged` update (e.g. foreground CLI exiting while
+    // shutdown settles) before `finish_terminal_close` must not abort
+    // retirement either.
+    assert!(
+        host.lock()
+            .unwrap()
+            .terminals
+            .get_mut(&id)
+            .unwrap()
+            .set_resume_hint(None)
+    );
+    handle.shutdown().unwrap();
+    finish_terminal_close(&host, close).unwrap();
+    assert!(!host.lock().unwrap().terminals.contains_key(&id));
+}
+
+#[test]
 fn republishing_a_window_writes_only_new_or_restored_claims() {
     let (host, _directory, session, _handle) = retention_client_host("republish");
     let id = session.id;
