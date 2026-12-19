@@ -346,7 +346,7 @@ pub struct State {
     choices: conversation::Choices,
     /// The text of each pane's open Work search, empty while it waits for
     /// some.
-    searches: HashMap<CardId, String>,
+    pub(super) searches: HashMap<CardId, String>,
     /// The worktree a pane's press asked to review before its changes were
     /// read, so they open once they are.
     unread_review: Option<(CardId, ActiveWorktreeKey)>,
@@ -377,6 +377,12 @@ impl State {
     }
 
     /// The latest list of pull requests an inspector holds for
+    pub(super) fn forget_card(&mut self, card: CardId) {
+        self.conversations.remove(&card);
+        self.searches.remove(&card);
+        self.unread_review.take_if(|(target, _)| *target == card);
+    }
+
     /// `conversation`, which its chats label their links from.
     pub(super) fn conversation_list(
         &self,

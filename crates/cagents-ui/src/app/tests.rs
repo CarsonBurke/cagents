@@ -18913,6 +18913,26 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     app.hidden_closes.insert(card);
     app.closed_terminal_cards.insert(card);
     app.proven_gone_cards.insert(card);
+    app.pull_request_inspector
+        .searches
+        .insert(card, "filter".into());
+    app.pull_request_inspector
+        .searches
+        .insert(other, "keep".into());
+    app.keyboard_owed = Some(card);
+    app.latency_focus = Some(card);
+    app.set_terminal_review_owner(Some(card));
+    app.workspace_resize = Some((
+        card,
+        uuid::Uuid::new_v4(),
+        app.card_state(card).unwrap().kind.clone(),
+        640.0,
+    ));
+    app.restored_agent_attaches.push_back(card);
+    app.restored_agent_attaches.push_back(other);
+    app.recent_panes.push(card);
+    app.recent_panes.push(other);
+    app.tab_history = crate::tab_history::TabHistory::from_recent([card, other]);
 
     app.teardown_removed_card(card);
 
@@ -18930,4 +18950,16 @@ fn teardown_removed_card_clears_all_per_card_side_tables() {
     assert!(!app.hidden_closes.contains(&card));
     assert!(!app.closed_terminal_cards.contains(&card));
     assert!(!app.proven_gone_cards.contains(&card));
+    assert!(!app.pull_request_inspector.searches.contains_key(&card));
+    assert!(app.pull_request_inspector.searches.contains_key(&other));
+    assert_eq!(app.keyboard_owed, None);
+    assert_eq!(app.latency_focus, None);
+    assert_eq!(app.terminal_review_card, None);
+    assert!(app.workspace_resize.is_none());
+    assert!(!app.restored_agent_attaches.contains(&card));
+    assert!(app.restored_agent_attaches.contains(&other));
+    assert!(!app.recent_panes.contains(&card));
+    assert!(app.recent_panes.contains(&other));
+    assert!(!app.tab_history.recent().contains(&card));
+    assert!(app.tab_history.recent().contains(&other));
 }

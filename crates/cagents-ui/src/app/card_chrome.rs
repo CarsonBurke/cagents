@@ -1069,6 +1069,8 @@ impl Cagents {
     pub(super) fn teardown_removed_card(&mut self, card: CardId) {
         self.retire_lsp_card(card);
         self.sidebar_state.forget_card_attention(card);
+        self.sidebar_state.clear_agent_activity(card);
+        self.pull_request_inspector.forget_card(card);
         if let Some(runtime) = self.cards.remove(&card) {
             match runtime {
                 CardRuntime::Terminal(_handle) => {
@@ -1109,6 +1111,26 @@ impl Cagents {
         self.hidden_closes.remove(&card);
         self.closed_terminal_cards.remove(&card);
         self.proven_gone_cards.remove(&card);
+        if self.keyboard_owed == Some(card) {
+            self.keyboard_owed = None;
+        }
+        if self.latency_focus == Some(card) {
+            self.latency_focus = None;
+        }
+        if self.terminal_review_card == Some(card) {
+            self.set_terminal_review_owner(None);
+        }
+        if self
+            .workspace_resize
+            .as_ref()
+            .is_some_and(|(target, ..)| *target == card)
+        {
+            self.workspace_resize = None;
+        }
+        self.restored_agent_attaches
+            .retain(|target| *target != card);
+        self.recent_panes.retain(|target| *target != card);
+        self.tab_history.retain(|target| target != card);
         if self
             .terminal_paste
             .as_ref()
