@@ -36,10 +36,21 @@ class LaneManifestTests(unittest.TestCase):
 
     def test_check_lane_isolation_and_test_lib_reference_known_manifest_lanes(self):
         lanes = lane_manifest.load_lanes(ROOT)
+        manifests = lane_manifest.workspace_package_manifests(ROOT)
         isolation = load_script("check_lane_isolation_manifest", "scripts/check-lane-isolation")
         test_lib = load_script("test_lib_manifest", "scripts/test-lib")
         self.assertLessEqual(set(isolation.FORBIDDEN), set(lanes))
+        self.assertEqual(set(test_lib.LANES), set(test_lib.CHECKED_AS))
         self.assertLessEqual(set(test_lib.CHECKED_AS.values()), set(lanes))
+        for lane_name, (package, manifest_path, _features) in test_lib.LANES.items():
+            self.assertIn(package, manifests, lane_name)
+            self.assertEqual(manifest_path.resolve(), manifests[package], lane_name)
+            checked_lane = test_lib.CHECKED_AS[lane_name]
+            self.assertIn(
+                package,
+                lanes[checked_lane].packages,
+                f"test-lib lane {lane_name!r} checks as {checked_lane!r} which omits {package!r}",
+            )
 
     def test_missing_lane_raises_clear_error(self):
         with tempfile.TemporaryDirectory(prefix="lane-manifest-") as temp:

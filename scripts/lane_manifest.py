@@ -105,6 +105,18 @@ def load_lanes(root: Path) -> dict[str, LaneSelection]:
     return {name: parse_lane(name, value) for name, value in variables.items()}
 
 
+def workspace_package_manifests(root: Path) -> dict[str, Path]:
+    """Maps each workspace package name in `<root>/Cargo.toml` to its manifest path."""
+    root_manifest = root / "Cargo.toml"
+    workspace = tomllib.loads(root_manifest.read_text())["workspace"]
+    manifests: dict[str, Path] = {}
+    for member in workspace["members"]:
+        manifest = (root / member / "Cargo.toml").resolve()
+        package = tomllib.loads(manifest.read_text())["package"]["name"]
+        manifests[package] = manifest
+    return manifests
+
+
 def lane_arguments(root: Path, required: tuple[str, ...] | set[str] | list[str]) -> dict[str, list[str]]:
     """Returns tokenized Cargo arguments for each required lane in `mise.toml`."""
     lanes = load_lanes(root)

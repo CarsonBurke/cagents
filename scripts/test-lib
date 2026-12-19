@@ -43,43 +43,45 @@ ROOT = Path(__file__).resolve().parents[1]
 # `ui-accounts` the usage probe owner; `ui-kit` the widgets and views it composes;
 # `ui-transcript` the chat pane's rendering leaves beneath it; `shared-ui` is the
 # shared library compiled for the UI.
+def _manifest(package: str) -> Path:
+    return ROOT / "Cargo.toml" if package == "cagents" else ROOT / "crates" / package / "Cargo.toml"
+
+
+def _lane(package: str, features: tuple[str, ...] = ()) -> tuple[str, Path, tuple[str, ...]]:
+    return (package, _manifest(package), features)
+
+
 LANES = {
-    "cli": ("cagents-cli", ROOT / "crates/cagents-cli/Cargo.toml", ()),
-    "shared-cli": ("cagents", ROOT / "Cargo.toml", ()),
-    "os": ("cagents-os", ROOT / "crates/cagents-os/Cargo.toml", ()),
-    "os-host": ("cagents-os", ROOT / "crates/cagents-os/Cargo.toml", ("--features", "host")),
-    "os-ui": ("cagents-os", ROOT / "crates/cagents-os/Cargo.toml", ("--features", "ui")),
-    "repository": ("cagents-repository", ROOT / "crates/cagents-repository/Cargo.toml", ()),
-    "repository-host": ("cagents-repository", ROOT / "crates/cagents-repository/Cargo.toml",
-                        ("--features", "host")),
-    "terminal-client": ("cagents-terminal-client", ROOT / "crates/cagents-terminal-client/Cargo.toml", ()),
-    "terminal-client-ui": ("cagents-terminal-client", ROOT / "crates/cagents-terminal-client/Cargo.toml", ("--features", "ui")),
-    "host": ("cagents-host", ROOT / "crates/cagents-host/Cargo.toml", ()),
-    "chat-host": ("cagents-chat-host", ROOT / "crates/cagents-chat-host/Cargo.toml", ()),
-    "terminal-host": ("cagents-terminal-host", ROOT / "crates/cagents-terminal-host/Cargo.toml", ()),
-    "source-control": ("cagents-source-control", ROOT / "crates/cagents-source-control/Cargo.toml",
-                       ("--features", "host")),
-    "source-control-ui": ("cagents-source-control", ROOT / "crates/cagents-source-control/Cargo.toml",
-                          ("--features", "ui")),
-    "conversation-history": ("cagents-conversation-history",
-                             ROOT / "crates/cagents-conversation-history/Cargo.toml", ("--features", "host")),
-    "shared-host": ("cagents", ROOT / "Cargo.toml", ("--features", "host")),
-    "shared-ui": ("cagents", ROOT / "Cargo.toml", ("--features", "ui")),
-    "storage-host": ("cagents-window-store", ROOT / "crates/cagents-window-store/Cargo.toml",
-                     ("--features", "host")),
-    "storage-ui": ("cagents-window-store", ROOT / "crates/cagents-window-store/Cargo.toml",
-                   ("--features", "ui")),
-    "ui": ("cagents-ui", ROOT / "crates/cagents-ui/Cargo.toml",
-           ("--features", "browser-protocol-fixture")),
-    "ui-accounts": ("cagents-ui-accounts", ROOT / "crates/cagents-ui-accounts/Cargo.toml", ()),
-    "ui-composer": ("cagents-ui-composer", ROOT / "crates/cagents-ui-composer/Cargo.toml", ()),
+    "cli": _lane("cagents-cli"),
+    "shared-cli": _lane("cagents"),
+    "os": _lane("cagents-os"),
+    "os-host": _lane("cagents-os", ("--features", "host")),
+    "os-ui": _lane("cagents-os", ("--features", "ui")),
+    "repository": _lane("cagents-repository"),
+    "repository-host": _lane("cagents-repository", ("--features", "host")),
+    "terminal-client": _lane("cagents-terminal-client"),
+    "terminal-client-ui": _lane("cagents-terminal-client", ("--features", "ui")),
+    "host": _lane("cagents-host"),
+    "chat-host": _lane("cagents-chat-host"),
+    "terminal-host": _lane("cagents-terminal-host"),
+    "source-control": _lane("cagents-source-control", ("--features", "host")),
+    "source-control-ui": _lane("cagents-source-control", ("--features", "ui")),
+    "conversation-history": _lane("cagents-conversation-history", ("--features", "host")),
+    "shared-host": _lane("cagents", ("--features", "host")),
+    "shared-ui": _lane("cagents", ("--features", "ui")),
+    "storage-host": _lane("cagents-window-store", ("--features", "host")),
+    "storage-ui": _lane("cagents-window-store", ("--features", "ui")),
+    "ui": _lane("cagents-ui", ("--features", "browser-protocol-fixture")),
+    "ui-accounts": _lane("cagents-ui-accounts"),
+    "ui-composer": _lane("cagents-ui-composer"),
     # Match the full UI lane's test graph for the kit and transcript harnesses.
-    "ui-kit": ("cagents-ui-kit", ROOT / "crates/cagents-ui-kit/Cargo.toml",
-               ("--features", "default,test-support,tokio/signal,cagents-window-store/test-support")),
-    "ui-settings": ("cagents-ui-settings", ROOT / "crates/cagents-ui-settings/Cargo.toml", ()),
-    "ui-transcript": ("cagents-ui-transcript", ROOT / "crates/cagents-ui-transcript/Cargo.toml",
-                      ("--features", "default,test-support")),
-    "ui-terminal": ("cagents-ui-terminal", ROOT / "crates/cagents-ui-terminal/Cargo.toml", ()),
+    "ui-kit": _lane(
+        "cagents-ui-kit",
+        ("--features", "default,test-support,tokio/signal,cagents-window-store/test-support"),
+    ),
+    "ui-settings": _lane("cagents-ui-settings"),
+    "ui-transcript": _lane("cagents-ui-transcript", ("--features", "default,test-support")),
+    "ui-terminal": _lane("cagents-ui-terminal"),
 }
 # The mise lane each is checked in with --clippy: built only under cfg(test),
 # an item only tests use looks used, so once the tests pass the lane's library,

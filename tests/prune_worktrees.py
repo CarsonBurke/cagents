@@ -347,15 +347,12 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertTrue(empty_wt.exists())
 
     def test_apply_refuses_if_worktree_or_branch_advances_after_planning(self) -> None:
-        import importlib.machinery
-        import importlib.util
+        scripts_dir = str(ROOT / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import script_loader
 
-        loader = importlib.machinery.SourceFileLoader("prune_worktrees_mod", str(SCRIPT))
-        spec = importlib.util.spec_from_loader("prune_worktrees_mod", loader)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["prune_worktrees_mod"] = mod
-        spec.loader.exec_module(mod)
+        mod = script_loader.load_script("prune_worktrees_mod", SCRIPT)
 
         wt = self.add_worktree("toctou", "-b", "feat/toctou", "origin/main")
         (wt / "shipped.txt").write_text("v1\n")
