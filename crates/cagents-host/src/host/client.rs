@@ -1363,6 +1363,30 @@ fn with_source_close_fence<T>(
     }
 }
 
+/// Withdraws a close the terminal answered with work still running: its
+/// reservation goes, and any retirement it displaced comes back.
+fn withdraw_terminal_close(host: &SharedHost, mut close: TerminalCloseRetirement) {
+    let removed = {
+        let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state
+            .terminal_retirements
+            .get(&close.terminal)
+            .is_some_and(|entry| entry.ticket == close.ticket)
+        {
+            state.inventory_changed();
+            let removed = state.terminal_retirements.remove(&close.terminal);
+            if let Some(previous) = close.previous.take() {
+                state.terminal_retirements.insert(close.terminal, previous);
+            }
+            removed
+        } else {
+            None
+        }
+    };
+    // Dropped once the lock is released, like every retirement entry.
+    drop(removed);
+}
+
 /// Joining can transfer a still-live original holder to the reaper. Check the
 /// held pidfd and exact authenticated receipt outside Host AND control locks.
 fn finish_terminal_close(

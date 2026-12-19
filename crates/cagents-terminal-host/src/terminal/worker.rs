@@ -761,6 +761,9 @@ struct PublishedState {
     archive_observer: OnceLock<Arc<ArchiveObserver>>,
     event_observer: Mutex<Option<Arc<ArchiveObserver>>>,
     completed: AtomicBool,
+    /// The worker has seen its root exit, whether or not jobs the root
+    /// started still keep the terminal open.
+    root_exited: AtomicBool,
     completion_observer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(target_os = "macos")]
     completed_screen_cached: AtomicBool,
@@ -926,6 +929,7 @@ impl PublishedState {
             archive_observer: OnceLock::new(),
             event_observer: Mutex::new(None),
             completed: AtomicBool::new(false),
+            root_exited: AtomicBool::new(false),
             completion_observer: Mutex::new(None),
             #[cfg(target_os = "macos")]
             completed_screen_cached: AtomicBool::new(false),

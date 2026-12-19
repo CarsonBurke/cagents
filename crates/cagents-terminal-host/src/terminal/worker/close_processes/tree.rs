@@ -376,6 +376,13 @@ pub(super) struct Scope {
     /// Whether a member's descendants in other sessions are family too, as
     /// they are for a capture. A cleanup check counts only the session.
     pub descent: bool,
+    /// The root has exited. Every child of the holder is then the root's,
+    /// so family whatever its session, while the session's number is held
+    /// only by a member that still exists: one the root left behind could
+    /// have been freed and reused by any process. Outside the holder's own
+    /// tree, a session match counts only once the pass has found a stopped
+    /// member of the session in that tree, which keeps the number taken.
+    pub orphaned: bool,
 }
 
 /// One relevant child, as the walk saw it.
@@ -504,6 +511,8 @@ impl<'a, P: Procfs> Walk<'a, P> {
         let mut zombies = HashSet::new();
         let mut admitted = false;
         let mut unclean = false;
+        // Whether the session's number is known to still be the root's.
+        let mut held = !self.scope.orphaned;
         loop {
             check_deadline(deadline)?;
             let (role, levels, foreign, children) = match queue.pop_front() {
@@ -569,8 +578,17 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     // other terminals it hosts, are never this one's jobs.
                     continue;
                 }
-                let family = child.session == self.scope.session
-                    || (self.scope.descent && matches!(role, Role::Stopped | Role::Exited));
+                let in_session = child.session == self.scope.session;
+                let descends = self.scope.descent && matches!(role, Role::Stopped | Role::Exited);
+                let family =
+                    in_session || descends || (self.scope.orphaned && role == Role::Holder);
+                // Only reached once the holder's own tree is walked: an
+                // impostor of a freed session number could be anywhere else.
+                if foreign && in_session && !descends && !held {
+                    return Ok(Pass::Fallback(
+                        "the exited root's session number is no longer held",
+                    ));
+                }
                 let leader =
                     !family && child.pid == child.session && child.start >= self.scope.since;
                 // Below an init too. A family process got into its namespace
@@ -611,7 +629,14 @@ impl<'a, P: Procfs> Walk<'a, P> {
                     zombies.insert((child.pid, child.start));
                 }
                 let role = if family {
-                    match member(&child)? {
+                    let verdict = member(&child)?;
+                    // The session's own leader is the exited root, which
+                    // holds nothing once it is reaped.
+                    held |= !foreign
+                        && in_session
+                        && child.pid != self.scope.session
+                        && matches!(verdict, Member::Known | Member::Admitted);
+                    match verdict {
                         Member::Known => Role::Stopped,
                         Member::Admitted => {
                             admitted = true;
@@ -939,6 +964,7 @@ fn capture_family(
         session: root.process.session,
         since: root.process.start,
         descent: true,
+        orphaned: false,
     };
     let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon());
     walk.baseline(root.process.pid, deadline)?;
@@ -961,6 +987,66 @@ fn capture_family(
             Pass::Unclean => backoff.wait(deadline)?,
             Pass::Fallback(reason) => {
                 tracing::debug!(reason, "terminal family falls back to the process census");
+                return Ok(None);
+            }
+            Pass::Live => unreachable!("a capture stops every member it reaches"),
+        }
+    }
+}
+
+/// What is left of the root's family once the root has exited, every
+/// member stopped, from its holder's tree, or `None` when the tree cannot
+/// establish it. The census cannot stand in: the root's pin no longer holds
+/// its session's number, so what the census finds there need not be family.
+pub(super) fn capture_after_root_exit(
+    root: &RootIdentity,
+    holder: &FamilyReaper,
+    deadline: Instant,
+) -> Result<Option<FrozenFamily>, String> {
+    let family = capture_orphaned_family(root, holder, deadline)?;
+    record(holder, family.is_some());
+    Ok(family)
+}
+
+fn capture_orphaned_family(
+    root: &RootIdentity,
+    holder: &FamilyReaper,
+    deadline: Instant,
+) -> Result<Option<FrozenFamily>, String> {
+    super::prepare_census(deadline)?;
+    let procfs = LinuxProcfs { holder };
+    if !procfs.supported() {
+        return Ok(None);
+    }
+    let mut family = FrozenFamily::exited_root(root)?;
+    // As for a capture: the root's session, every member's descendants, and
+    // the leaders that left the session after the root started it, with
+    // the holder's other children too now that the root is gone.
+    let scope = Scope {
+        session: root.process.session,
+        since: root.process.start,
+        descent: true,
+        orphaned: true,
+    };
+    let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon());
+    let mut admitted_passes = 0;
+    let mut backoff = Backoff::new();
+    loop {
+        check_deadline(deadline)?;
+        match walk.pass(deadline, |process| admit(&mut family, process, deadline))? {
+            Pass::Clean => {
+                family.confirm_stopped(deadline)?;
+                return Ok(Some(family));
+            }
+            Pass::Admitted => {
+                admitted_passes += 1;
+                if admitted_passes == MAX_FAMILY_PASSES {
+                    return Err(CENSUS_UNSTABLE.into());
+                }
+            }
+            Pass::Unclean => backoff.wait(deadline)?,
+            Pass::Fallback(reason) => {
+                tracing::debug!(reason, "an exited root's family cannot be established");
                 return Ok(None);
             }
             Pass::Live => unreachable!("a capture stops every member it reaches"),
@@ -1103,6 +1189,8 @@ fn session_members(
         session,
         since: holder.start,
         descent: false,
+        // A cleanup check signals nothing, and counts only the session.
+        orphaned: false,
     };
     let mut walk = Walk::new(&procfs, holder.pid, holder.start, scope, this_daemon());
     let mut backoff = Backoff::new();
@@ -1357,6 +1445,7 @@ mod tests {
             session: ROOT,
             since: ROOT_START,
             descent: true,
+            orphaned: false,
         }
     }
 
@@ -1661,6 +1750,7 @@ mod tests {
             session: ROOT,
             since: HOLDER_START,
             descent: false,
+            orphaned: false,
         };
         let mut walk = Walk::new(&fake, HOLDER, HOLDER_START, scope, DAEMON);
         let live = |process: &CloseProcess| {
@@ -1671,6 +1761,115 @@ mod tests {
             })
         };
         assert_eq!(walk.pass(deadline(), live), Ok(Pass::Live));
+    }
+
+    /// The walk of a capture after the root exited.
+    fn orphaned(fake: &Fake) -> Walk<'_, Fake> {
+        let scope = Scope {
+            orphaned: true,
+            ..capture_scope()
+        };
+        Walk::new(fake, HOLDER, HOLDER_START, scope, DAEMON)
+    }
+
+    #[test]
+    fn after_the_root_exits_its_jobs_are_stopped_beside_its_zombie() {
+        // The holder has yet to reap the root; its job was orphaned to the
+        // holder, with a child of its own.
+        let fake = Fake::terminal();
+        fake.processes
+            .borrow_mut()
+            .get_mut(&ROOT)
+            .unwrap()
+            .stat
+            .state = b'Z';
+        fake.add(300, HOLDER, ROOT, 1_020, b'S');
+        fake.add(310, 300, 310, 1_030, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = orphaned(&fake);
+
+        // A zombie first seen leaves the pass unclean: its orphans moved
+        // before it died.
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Unclean));
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
+        assert_eq!(*stopped.borrow(), [300, 310]);
+    }
+
+    #[test]
+    fn after_the_root_exits_a_job_that_left_its_session_is_still_family() {
+        // `setsid -f`: the root started it, and only the root's processes
+        // reach its holder.
+        let fake = Fake::default();
+        fake.add(HOLDER, 1, 1, HOLDER_START, b'S');
+        fake.add(400, HOLDER, 400, 1_050, b'S');
+        fake.add(410, 400, 400, 1_055, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = orphaned(&fake);
+
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Admitted)
+        );
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
+        assert_eq!(*stopped.borrow(), [400, 410]);
+
+        // While the root runs, such a leader is only walked.
+        let fake = Fake::terminal();
+        fake.add(400, HOLDER, 400, 1_050, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = capture(&fake);
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
+        assert!(stopped.borrow().is_empty());
+    }
+
+    #[test]
+    fn after_the_root_exits_a_freed_session_number_in_another_namespace_is_not_family() {
+        // The root is reaped and its only job left the session, so nothing
+        // holds the session's number: a container's process that took it
+        // for its own new session is an impostor.
+        let fake = Fake::default();
+        fake.add(HOLDER, 1, 1, HOLDER_START, b'S');
+        fake.add(400, HOLDER, 400, 1_050, b'S');
+        container(&fake);
+        fake.add(830, 800, ROOT, 1_100, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = orphaned(&fake);
+
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Admitted)
+        );
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Fallback(
+                "the exited root's session number is no longer held"
+            ))
+        );
+        assert_eq!(*stopped.borrow(), [400]);
+    }
+
+    #[test]
+    fn after_the_root_exits_a_held_session_is_still_found_in_another_namespace() {
+        // A job still in the session keeps its number the root's, so the
+        // session's member orphaned to a container's init is family.
+        let fake = Fake::default();
+        fake.add(HOLDER, 1, 1, HOLDER_START, b'S');
+        fake.add(300, HOLDER, ROOT, 1_020, b'S');
+        container(&fake);
+        fake.add(830, 800, ROOT, 1_100, b'S');
+        let stopped = RefCell::new(Vec::new());
+        let mut walk = orphaned(&fake);
+
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Admitted)
+        );
+        assert_eq!(
+            walk.pass(deadline(), stopping(&stopped)),
+            Ok(Pass::Admitted)
+        );
+        assert_eq!(walk.pass(deadline(), stopping(&stopped)), Ok(Pass::Clean));
+        assert_eq!(*stopped.borrow(), [300, 830]);
     }
 
     #[test]
@@ -1925,6 +2124,7 @@ mod tests {
             session: ROOT,
             since: HOLDER_START,
             descent: false,
+            orphaned: false,
         };
         let status = |process: &CloseProcess| {
             Ok(if matches!(process.state, b'Z' | b'X') {

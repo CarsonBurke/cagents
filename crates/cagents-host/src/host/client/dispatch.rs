@@ -1472,11 +1472,11 @@ pub(super) fn process_admitted_request(
                     false,
                 ));
             }
-            let (handle, paired, source) = {
+            let (handle, paired, source, running) = {
                 let state = host.lock().unwrap_or_else(|p| p.into_inner());
                 validate_cleanup_source(&state, cleanup_source.as_ref())?;
                 state.ensure_retention_available(&[session.id])?;
-                let handle = match state.terminals.get(&session.id) {
+                let (handle, running) = match state.terminals.get(&session.id) {
                     None => {
                         return Err(ProtocolError::new(
                             ProtocolErrorCode::TerminalUnavailable,
@@ -1494,7 +1494,19 @@ pub(super) fn process_admitted_request(
                                     && record.handle.observed_exit_without_status()
                             } =>
                     {
-                        record.handle.clone()
+                        (record.handle.clone(), false)
+                    }
+                    // Its root ended, but jobs it started still hold the
+                    // terminal open (#7761): it closes as a running one,
+                    // asking first while they run. The worker's own sight of
+                    // that exit, not the pane's report, admits it, so a stale
+                    // release never reaches a relaunched root.
+                    Some(record)
+                        if reported_end
+                            && record.handle.root_exited()
+                            && record.session.same_terminal(&session) =>
+                    {
+                        (record.handle.clone(), true)
                     }
                     Some(_) => {
                         return Err(ProtocolError::new(
@@ -1518,7 +1530,12 @@ pub(super) fn process_admitted_request(
                     }
                     Ok(record.handle())
                 }).transpose()?;
-                (handle, paired, state.terminals[&session.id].session.clone())
+                (
+                    handle,
+                    paired,
+                    state.terminals[&session.id].session.clone(),
+                    running,
+                )
             };
             let pin = retention_pin_generation(host, session.id);
             if paired.as_ref().is_some_and(|handle| handle.owns_work()) && !allow_active {
@@ -1541,6 +1558,30 @@ pub(super) fn process_admitted_request(
                 pin,
                 cleanup_capture.as_ref(),
             )?;
+            if running {
+                let outcome = handle.close_checked(allow_active);
+                match &outcome {
+                    crate::terminal_ipc::TerminalCloseResult::Closed => {
+                        host.close_terminal_attention(session.id, Some(&handle));
+                        if let Some(paired) = paired {
+                            super::super::chat::close_terminal_actor(host, session.id, &paired)?;
+                        }
+                        finish_terminal_close(host, close)?;
+                    }
+                    crate::terminal_ipc::TerminalCloseResult::Active => {
+                        withdraw_terminal_close(host, close);
+                    }
+                    crate::terminal_ipc::TerminalCloseResult::Unknown(_) => {}
+                }
+                return Ok((
+                    ServerResponse::TerminalCloseChecked {
+                        terminal_id: session.id,
+                        outcome,
+                    },
+                    Vec::new(),
+                    false,
+                ));
+            }
             // A pane can record its root's exit before terminal cleanup is
             // confirmed. Recheck that exact result before touching its actor.
             if let Err(detail) = handle.confirm_retained_cleanup(close.deadline) {
@@ -1590,7 +1631,7 @@ pub(super) fn process_admitted_request(
             let paired = terminal_close_pair(host, terminal_id, &handle)?;
             let pin = retention_pin_generation(host, terminal_id);
             drop(shared);
-            let mut close = reserve_terminal_close(
+            let close = reserve_terminal_close(
                 host,
                 terminal_id,
                 &handle,
@@ -1614,24 +1655,7 @@ pub(super) fn process_admitted_request(
                 }
                 finish_terminal_close(host, close)?;
             } else if outcome == crate::terminal_ipc::TerminalCloseResult::Active {
-                let removed = {
-                    let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-                    if state
-                        .terminal_retirements
-                        .get(&terminal_id)
-                        .is_some_and(|entry| entry.ticket == close.ticket)
-                    {
-                        state.inventory_changed();
-                        let removed = state.terminal_retirements.remove(&terminal_id);
-                        if let Some(previous) = close.previous.take() {
-                            state.terminal_retirements.insert(terminal_id, previous);
-                        }
-                        removed
-                    } else {
-                        None
-                    }
-                };
-                drop(removed);
+                withdraw_terminal_close(host, close);
             }
             Ok((
                 ServerResponse::TerminalCloseChecked {
