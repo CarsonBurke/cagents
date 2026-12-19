@@ -6,46 +6,6 @@
     "Container": "cagents::terminal::ipc::types::ServerEnvelope"
   },
   "containers": {
-    "<cagents::terminal::ipc::types::TerminalSpawnOptions as serde_core::de::Deserialize<'_>>::deserialize::Raw": {
-      "Struct": [
-        [
-          "0",
-          "U16"
-        ],
-        [
-          "1",
-          "U16"
-        ],
-        [
-          "2",
-          "U32"
-        ],
-        [
-          "3",
-          "U32"
-        ],
-        [
-          "4",
-          "U64"
-        ],
-        [
-          "5",
-          "Bool"
-        ],
-        [
-          "6",
-          {
-            "Container": "cagents::terminal::theme::TerminalTheme"
-          }
-        ],
-        [
-          "7",
-          {
-            "Container": "cagents::terminal::theme::TerminalMinimumContrast"
-          }
-        ]
-      ]
-    },
     "cagents::account::Account": {
       "Struct": [
         [
@@ -7849,6 +7809,12 @@
         [
           "compacting",
           "Bool"
+        ],
+        [
+          "plan_turn",
+          {
+            "Option": "U64"
+          }
         ]
       ]
     },
@@ -12690,7 +12656,7 @@
               [
                 "options",
                 {
-                  "Container": "<cagents::terminal::ipc::types::TerminalSpawnOptions as serde_core::de::Deserialize<'_>>::deserialize::Raw"
+                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
                 }
               ]
             ]
@@ -13603,7 +13569,7 @@
               [
                 "options",
                 {
-                  "Container": "<cagents::terminal::ipc::types::TerminalSpawnOptions as serde_core::de::Deserialize<'_>>::deserialize::Raw"
+                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
                 }
               ]
             ]
@@ -14374,7 +14340,7 @@
               [
                 "options",
                 {
-                  "Container": "<cagents::terminal::ipc::types::TerminalSpawnOptions as serde_core::de::Deserialize<'_>>::deserialize::Raw"
+                  "Container": "cagents::terminal::ipc::types::TerminalSpawnOptions"
                 }
               ]
             ]
@@ -17355,6 +17321,46 @@
           "row",
           {
             "Newtype": "U64"
+          }
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::types::TerminalSpawnOptions": {
+      "Struct": [
+        [
+          "0",
+          "U16"
+        ],
+        [
+          "1",
+          "U16"
+        ],
+        [
+          "2",
+          "U32"
+        ],
+        [
+          "3",
+          "U32"
+        ],
+        [
+          "4",
+          "U64"
+        ],
+        [
+          "5",
+          "Bool"
+        ],
+        [
+          "6",
+          {
+            "Container": "cagents::terminal::theme::TerminalTheme"
+          }
+        ],
+        [
+          "7",
+          {
+            "Container": "cagents::terminal::theme::TerminalMinimumContrast"
           }
         ]
       ]

@@ -2353,6 +2353,73 @@ fn turn_generation_retains_boundaries_across_coalesced_publications() {
 }
 
 #[test]
+fn snapshot_plan_turn_records_the_turn_that_changed_the_plan() {
+    use crate::chat::{PlanState, PlanStep};
+    let mut state = Snapshot::default();
+    let mut indices = BTreeMap::new();
+    let step = |text: &str, status| PlanStep {
+        text: text.into(),
+        status,
+    };
+
+    assert_eq!(state.plan_turn, None);
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Plan {
+            steps: vec![step("First", PlanState::Active)],
+        },
+    );
+    assert_eq!(state.turn_generation, 1);
+    assert_eq!(state.plan_turn, Some(1));
+
+    // A later turn that re-emits the unchanged plan does not move plan_turn.
+    apply_event(&mut state, &mut indices, Event::TurnSettled);
+    apply_event(&mut state, &mut indices, Event::TurnStarted);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Plan {
+            steps: vec![step("First", PlanState::Active)],
+        },
+    );
+    assert_eq!(state.turn_generation, 2);
+    assert_eq!(state.plan_turn, Some(1));
+
+    // Changing the plan moves plan_turn to the current turn.
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Plan {
+            steps: vec![step("First", PlanState::Done)],
+        },
+    );
+    assert_eq!(state.plan_turn, Some(2));
+
+    // Clearing the plan or resetting the conversation clears plan_turn.
+    apply_event(&mut state, &mut indices, Event::Plan { steps: Vec::new() });
+    assert_eq!(state.plan_turn, None);
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Plan {
+            steps: vec![step("Second", PlanState::Pending)],
+        },
+    );
+    assert_eq!(state.plan_turn, Some(2));
+    apply_event(
+        &mut state,
+        &mut indices,
+        Event::Reset {
+            reason: "reset".into(),
+        },
+    );
+    assert!(state.plan.is_empty());
+    assert_eq!(state.plan_turn, None);
+}
+
+#[test]
 fn the_provider_exiting_closes_an_agent_waiting_on_its_background_work() {
     let mut state = Snapshot::default();
     let mut indices = Default::default();

@@ -273,6 +273,15 @@ pub fn before_terminal_minimum_contrast<T>(_: &T) -> bool {
     encoding_before(TERMINAL_MINIMUM_CONTRAST)
 }
 
+/// Chat snapshots carry the turn generation in which the plan last changed
+/// (`Snapshot::plan_turn`), so reopening a pane or restarting the UI never
+/// treats an earlier turn's plan as the current turn's.
+pub const PLAN_TURN: u16 = 311;
+
+pub fn before_plan_turn<T>(_: &T) -> bool {
+    encoding_before(PLAN_TURN)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source
@@ -655,6 +664,7 @@ mod tests {
             detail: crate::chat::TURN_OUTCOME_UNKNOWN.into(),
             unknown_turn_stopped_by_reader: true,
             compacting: true,
+            plan_turn: Some(4),
             send_now: Some(SendNow::Requested),
             reasoning_observed_at: Some(std::sync::Arc::new(
                 [("model".into(), 5)].into_iter().collect(),
@@ -699,6 +709,8 @@ mod tests {
             OWNED_SCHEDULES - 1,
             OWNED_SCHEDULES,
             KEPT_SCHEDULES,
+            PLAN_TURN - 1,
+            PLAN_TURN,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -724,6 +736,9 @@ mod tests {
             }
             if protocol < COMPACTION_STATUS {
                 expected.compacting = false;
+            }
+            if protocol < PLAN_TURN {
+                expected.plan_turn = None;
             }
             // An older peer keeps offering images; the adapter refuses them
             // at Send as it did before.
@@ -753,10 +768,10 @@ mod tests {
             snapshot
         );
         json.as_object_mut().unwrap().remove("history");
-        assert_eq!(
-            serde_json::from_value::<Snapshot>(json).unwrap().history,
-            HistoryExtent::default()
-        );
+        json.as_object_mut().unwrap().remove("plan_turn");
+        let legacy: Snapshot = serde_json::from_value(json).unwrap();
+        assert_eq!(legacy.history, HistoryExtent::default());
+        assert_eq!(legacy.plan_turn, None);
     }
 
     /// A message already with the agent reaches a client that knows the
