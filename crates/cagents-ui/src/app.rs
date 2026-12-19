@@ -1063,18 +1063,8 @@ impl Cagents {
         open_cards: bool,
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
-        self.repository_load.sequence = self.repository_load.sequence.wrapping_add(1);
-        let generation = self.repository_load.sequence;
-        self.repository_load
-            .generations
-            .insert(project_id, generation);
-        if let Some(previous) = self
-            .repository_load
-            .pr_cancellations
-            .insert(project_id, CancellationToken::new())
-        {
-            previous.cancel();
-        }
+        let generation = self.repository_load.next_generation(project_id);
+        self.repository_load.reset_pr_load(project_id);
         // Liveness is not authority. A poll starting says nothing about whether
         // the user is still authorized against the same repository, so the last
         // confirmed identity rides along and the sidebar keeps its pull-request

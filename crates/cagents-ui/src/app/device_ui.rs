@@ -741,11 +741,7 @@ impl Cagents {
         project_id: ProjectId,
         kind: Option<ProjectKind>,
     ) -> Task<Message> {
-        self.repository_load.sequence = self.repository_load.sequence.wrapping_add(1);
-        let generation = self.repository_load.sequence;
-        self.repository_load
-            .generations
-            .insert(project_id, generation);
+        let generation = self.repository_load.next_generation(project_id);
         self.device_project_read_task(
             repository,
             project_id,
@@ -794,9 +790,7 @@ impl Cagents {
         };
         let (id, repository, kind) = (project.id, project.repository.clone(), project.kind);
         self.device_ui.probe.started(id, now);
-        self.repository_load.sequence = self.repository_load.sequence.wrapping_add(1);
-        let generation = self.repository_load.sequence;
-        self.repository_load.generations.insert(id, generation);
+        let generation = self.repository_load.next_generation(id);
         Some(self.device_project_read_task(repository, id, generation, Some(kind), Duration::ZERO))
     }
 

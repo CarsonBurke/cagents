@@ -1519,17 +1519,11 @@ impl Cagents {
         if let Some(cancellation) = self.refresh_ui.projects.remove(&id) {
             cancellation.cancel();
         }
-        self.repository_load.github_availability.remove(&id);
         self.device_github.forget(id);
         self.device_ui.forget_project(id);
         self.project_devices.forget(id);
-        self.repository_load.review_repositories.remove(&id);
-        self.repository_load.review_watches.remove(&id);
+        self.repository_load.forget_project(id);
         self.project_ui.release_project_avatar(id);
-        self.repository_load.generations.remove(&id);
-        if let Some(cancellation) = self.repository_load.pr_cancellations.remove(&id) {
-            cancellation.cancel();
-        }
         self.channel_ui
             .retired_worktree_projects
             .retain(|_, owner| *owner != id);
