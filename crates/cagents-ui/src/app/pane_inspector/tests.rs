@@ -1499,9 +1499,8 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
             "{other:?} beside the toggle {toggle:?}"
         );
     }
-    // The Environment section's disclosure leads the line; the grip and
-    // the quick actions close up to the toggle with no gap among them,
-    // the grip's space taken before them even while it is hidden.
+    // The Environment section's disclosure leads the line; the quick
+    // actions close up to the toggle with no gap among them.
     let mut line = line;
     line.sort_by(|a, b| a.x.total_cmp(&b.x));
     let mut edge = toggle.x;
@@ -1518,18 +1517,16 @@ fn the_open_inspectors_toggle_ends_its_toolbar() {
         line.len() - 1,
         "only the disclosure stands apart from the toggle: {line:?} {toggle:?}"
     );
-    let grip = controls
-        .iter()
-        .find(|(id, _)| {
+    assert!(
+        !controls.iter().any(|(id, _)| {
             id.as_ref()
                 == Some(&super::super::context_sections::section_grip_id(
                     card,
                     super::super::context_sections::Section::Environment,
                 ))
-        })
-        .map(|(_, bounds)| *bounds)
-        .expect("the Environment section has a grip");
-    assert_eq!(grip.x, line[1].x, "the grip leads the cluster");
+        }),
+        "Environment always heads the inspector, so it has no grip"
+    );
 }
 
 #[test]
