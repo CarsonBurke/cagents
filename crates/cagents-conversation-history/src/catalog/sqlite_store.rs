@@ -8,7 +8,7 @@ use super::{CACHE_LIMIT, Entry, FileVersion, ReadOutcome, STORE_LIMIT, read_stor
 use crate::scan::Scan;
 use rusqlite::{Connection, OpenFlags, params};
 use std::ffi::{OsStr, OsString};
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt};
@@ -31,7 +31,7 @@ pub(super) enum LoadOutcome {
     MissingOrInvalid,
 }
 
-enum FileKind {
+pub(super) enum FileKind {
     Missing,
     Sqlite,
     Oversized,
@@ -39,7 +39,7 @@ enum FileKind {
     Unsafe,
 }
 
-fn classify_file(path: &Path, limit: u64) -> FileKind {
+pub(super) fn classify_file(path: &Path, limit: u64) -> FileKind {
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return FileKind::Missing,
@@ -138,6 +138,15 @@ fn open_writable(path: &Path) -> io::Result<Connection> {
     )
     .map_err(map_sql)?;
     conn.busy_timeout(Duration::from_secs(5)).map_err(map_sql)?;
+    // Must be set before journal_mode = WAL initializes page 1 on a brand-new
+    // database, otherwise SQLite locks page 1 to auto_vacuum = NONE.
+    let page_count: i64 = conn
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .map_err(map_sql)?;
+    if page_count == 0 {
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")
+            .map_err(map_sql)?;
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -376,6 +385,124 @@ fn trim_limits(
     Ok(())
 }
 
+fn db_logical_bytes(conn: &Connection) -> io::Result<u64> {
+    let page_count: i64 = conn
+        .pragma_query_value(None, "page_count", |row| row.get(0))
+        .map_err(map_sql)?;
+    let page_size: i64 = conn
+        .pragma_query_value(None, "page_size", |row| row.get(0))
+        .map_err(map_sql)?;
+    Ok((page_count.max(0) as u64).saturating_mul(page_size.max(0) as u64))
+}
+
+fn disk_file_bytes(path: &Path) -> io::Result<u64> {
+    Ok(std::fs::symlink_metadata(path)?.len())
+}
+
+/// Runs `PRAGMA wal_checkpoint(TRUNCATE)` and returns `true` if the checkpoint
+/// completed without being blocked by an active reader (`busy == 0`).
+fn wal_checkpoint_truncate(conn: &Connection) -> io::Result<bool> {
+    let busy: i64 = conn
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |row| row.get(0))
+        .map_err(map_sql)?;
+    Ok(busy == 0)
+}
+
+fn compact_sqlite(conn: &Connection, full_vacuum: bool) -> io::Result<bool> {
+    if full_vacuum {
+        // Ensure pre-existing auto_vacuum=NONE catalogs upgrade permanently on
+        // their first full VACUUM so future deletes reclaim pages cheaply.
+        conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")
+            .map_err(map_sql)?;
+    } else {
+        conn.execute_batch("PRAGMA incremental_vacuum;")
+            .map_err(map_sql)?;
+    }
+    wal_checkpoint_truncate(conn)
+}
+
+fn checkpoint_blocked_error() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "Catalog WAL checkpoint blocked by an active reader",
+    )
+}
+
+/// Ensures the actual SQLite database file size (including B-tree, index, and
+/// freelist pages) stays at or below `max_file_bytes` so a subsequent `load`
+/// will never classify the catalog as `Oversized` and wipe it.
+fn enforce_file_size_limit(
+    conn: &mut Connection,
+    path: &Path,
+    max_file_bytes: u64,
+) -> io::Result<()> {
+    let mut logical = db_logical_bytes(conn)?;
+    let mut disk = disk_file_bytes(path)?;
+    if logical <= max_file_bytes && disk <= max_file_bytes {
+        return Ok(());
+    }
+    // First reclaim free pages cheaply; if still over budget (for example on
+    // a pre-existing DB with auto_vacuum=NONE or heavy fragmentation), fall
+    // back to a full VACUUM before evicting live rows.
+    let checkpointed = compact_sqlite(conn, false)?;
+    logical = db_logical_bytes(conn)?;
+    disk = disk_file_bytes(path)?;
+    if logical <= max_file_bytes && disk <= max_file_bytes {
+        return Ok(());
+    }
+    if logical <= max_file_bytes && !checkpointed {
+        return Err(checkpoint_blocked_error());
+    }
+    let checkpointed = compact_sqlite(conn, true)?;
+    logical = db_logical_bytes(conn)?;
+    disk = disk_file_bytes(path)?;
+    if logical <= max_file_bytes && disk <= max_file_bytes {
+        return Ok(());
+    }
+    if logical <= max_file_bytes && !checkpointed {
+        return Err(checkpoint_blocked_error());
+    }
+    // Drive eviction strictly from `logical` so a reader-blocked WAL truncation
+    // never blames and wipes live rows.
+    while logical > max_file_bytes {
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .map_err(map_sql)?;
+        if count <= 0 {
+            break;
+        }
+        // Scale eviction proportionally to the overshoot (with a 10% floor) so
+        // large index/B-tree overheads converge in 1-2 vacuums.
+        let excess = logical.saturating_sub(max_file_bytes);
+        let proportional = ((count as u128)
+            .saturating_mul(excess as u128)
+            .div_ceil(logical as u128))
+        .min(count as u128) as i64;
+        let evict = proportional.max(count / 10).max(1).min(count);
+        let tx = conn.transaction().map_err(map_sql)?;
+        tx.execute(
+            "DELETE FROM entries WHERE path IN (
+                 SELECT path FROM entries
+                 ORDER BY mtime_sec ASC, mtime_nsec ASC, path DESC
+                 LIMIT ?1
+             )",
+            params![evict],
+        )
+        .map_err(map_sql)?;
+        tx.commit().map_err(map_sql)?;
+        let checkpointed = compact_sqlite(conn, true)?;
+        logical = db_logical_bytes(conn)?;
+        disk = disk_file_bytes(path)?;
+        if logical <= max_file_bytes && !checkpointed {
+            return Err(checkpoint_blocked_error());
+        }
+    }
+    if disk > max_file_bytes && logical <= max_file_bytes && !wal_checkpoint_truncate(conn)? {
+        return Err(checkpoint_blocked_error());
+    }
+    Ok(())
+}
+
 /// Applies `upserts` and `deletes` incrementally to the SQLite catalog at
 /// `path`. The caller holds `CatalogLock(LOCK_EX)`.
 pub(super) fn save_incremental(
@@ -384,6 +511,7 @@ pub(super) fn save_incremental(
     deletes: &[PathBuf],
     max_entries: usize,
     max_payload_bytes: u64,
+    max_file_bytes: u64,
 ) -> io::Result<()> {
     let mut legacy_entries = Vec::new();
     match classify_file(path, STORE_LIMIT) {
@@ -457,10 +585,15 @@ pub(super) fn save_incremental(
     }
     trim_limits(&tx, max_entries, max_payload_bytes)?;
     tx.commit().map_err(map_sql)?;
+    let enforce = enforce_file_size_limit(&mut conn, path, max_file_bytes);
     restrict_sidecars(path);
-    // Keep the main database file private even if SQLite recreated it.
-    if let Ok(file) = File::open(path) {
+    // Keep the main database file private without following symlinks.
+    if let Ok(file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
         let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
     }
-    Ok(())
+    enforce
 }

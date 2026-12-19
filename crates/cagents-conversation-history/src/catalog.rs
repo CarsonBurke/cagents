@@ -537,7 +537,14 @@ impl Cache {
         };
         let result = (|| -> io::Result<()> {
             let _lock = CatalogLock::acquire(path, libc::LOCK_EX)?;
-            sqlite_store::save_incremental(path, &upserts, &pruned, CACHE_LIMIT, STORE_LIMIT)
+            sqlite_store::save_incremental(
+                path,
+                &upserts,
+                &pruned,
+                CACHE_LIMIT,
+                STORE_LIMIT * 3 / 4,
+                STORE_LIMIT,
+            )
         })();
         if let Err(error) = result {
             if needs_rewrite {
@@ -1718,7 +1725,7 @@ mod tests {
             )
         };
         let rows = vec![entry("oldest", 1), entry("middle", 2), entry("newest", 3)];
-        sqlite_store::save_incremental(&path, &rows, &[], 2, STORE_LIMIT).unwrap();
+        sqlite_store::save_incremental(&path, &rows, &[], 2, STORE_LIMIT, STORE_LIMIT).unwrap();
         let reloaded = Cache::default();
         reloaded.restore(&path);
         let entries = reloaded.entries.lock().unwrap();
@@ -1730,12 +1737,228 @@ mod tests {
         // Enforce a tight payload byte budget that fits only the single newest row.
         let one_row_bytes =
             "newest".len() as u64 + postcard::to_stdvec(&Scan::default()).unwrap().len() as u64;
-        sqlite_store::save_incremental(&path, &[], &[], CACHE_LIMIT, one_row_bytes).unwrap();
+        sqlite_store::save_incremental(&path, &[], &[], CACHE_LIMIT, one_row_bytes, STORE_LIMIT)
+            .unwrap();
         let trimmed = Cache::default();
         trimmed.restore(&path);
         let entries = trimmed.entries.lock().unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries.contains_key(Path::new("newest")));
+    }
+
+    #[test]
+    fn sqlite_catalog_compacts_and_evicts_to_stay_under_file_size_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("resume-catalog");
+        let file_limit = 64 * 1024_u64;
+        // Build rows whose raw payload fits inside file_limit, while SQLite's
+        // B-tree, secondary index, and freelist pages exceed file_limit unless
+        // save_incremental enforces the actual file size and compacts.
+        let make_row = |idx: i64| {
+            let scan =
+                Scan::for_test_with_title(format!("conversation-{idx:04}-{}", "x".repeat(400)));
+            (
+                PathBuf::from(format!("/sessions/project/sub/transcript-{idx:04}.jsonl")),
+                Entry {
+                    version: FileVersion {
+                        device: 1,
+                        inode: idx as u64,
+                        len: 1024,
+                        modified: (idx, 0),
+                        changed: (idx, 0),
+                    },
+                    scan: Arc::new(scan),
+                },
+            )
+        };
+        let batch1: Vec<_> = (1..=140).map(make_row).collect();
+        sqlite_store::save_incremental(&path, &batch1, &[], CACHE_LIMIT, file_limit, file_limit)
+            .unwrap();
+        let size_after_batch1 = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            size_after_batch1 <= file_limit,
+            "SQLite catalog grew to {size_after_batch1} bytes > limit {file_limit}"
+        );
+        assert!(matches!(
+            sqlite_store::classify_file(&path, file_limit),
+            sqlite_store::FileKind::Sqlite
+        ));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let auto_vacuum: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            auto_vacuum, 2,
+            "new SQLite catalog must use auto_vacuum=INCREMENTAL"
+        );
+        drop(conn);
+
+        // Delete surviving older rows and insert fresh ones to exercise
+        // freelist reclamation + vacuum under the same file-size ceiling.
+        let deletes: Vec<_> = (50..=120)
+            .map(|idx| PathBuf::from(format!("/sessions/project/sub/transcript-{idx:04}.jsonl")))
+            .collect();
+        let batch2: Vec<_> = (141..=220).map(make_row).collect();
+        sqlite_store::save_incremental(
+            &path,
+            &batch2,
+            &deletes,
+            CACHE_LIMIT,
+            file_limit,
+            file_limit,
+        )
+        .unwrap();
+        let size_after_batch2 = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            size_after_batch2 <= file_limit,
+            "SQLite catalog grew to {size_after_batch2} bytes > limit {file_limit} after churn"
+        );
+        assert!(matches!(
+            sqlite_store::classify_file(&path, file_limit),
+            sqlite_store::FileKind::Sqlite
+        ));
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Newest entries must survive and load cleanly without hitting Oversized.
+        let reloaded = Cache::default();
+        reloaded.restore(&path);
+        let entries = reloaded.entries.lock().unwrap();
+        assert!(!entries.is_empty());
+        assert!(entries.contains_key(Path::new("/sessions/project/sub/transcript-0220.jsonl")));
+    }
+
+    #[test]
+    fn sqlite_catalog_upgrades_preexisting_auto_vacuum_none_and_handles_tiny_limit() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy-auto-vacuum");
+        // Seed a pre-existing v2 SQLite catalog with auto_vacuum = NONE (0).
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "PRAGMA auto_vacuum = NONE;
+                 PRAGMA journal_mode = WAL;
+                 CREATE TABLE entries (
+                     path BLOB PRIMARY KEY,
+                     device INTEGER NOT NULL,
+                     inode INTEGER NOT NULL,
+                     len INTEGER NOT NULL,
+                     mtime_sec INTEGER NOT NULL,
+                     mtime_nsec INTEGER NOT NULL,
+                     ctime_sec INTEGER NOT NULL,
+                     ctime_nsec INTEGER NOT NULL,
+                     scan BLOB NOT NULL
+                 ) WITHOUT ROWID;
+                 CREATE INDEX entries_mtime
+                     ON entries (mtime_sec DESC, mtime_nsec DESC, path ASC);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let file_limit = 48 * 1024_u64;
+        let rows: Vec<_> = (1..=120)
+            .map(|idx| {
+                (
+                    PathBuf::from(format!("/legacy/transcript-{idx:04}.jsonl")),
+                    Entry {
+                        version: FileVersion {
+                            device: 1,
+                            inode: idx as u64,
+                            len: 1024,
+                            modified: (idx, 0),
+                            changed: (idx, 0),
+                        },
+                        scan: Arc::new(Scan::for_test_with_title(format!(
+                            "legacy-{idx:04}-{}",
+                            "y".repeat(380)
+                        ))),
+                    },
+                )
+            })
+            .collect();
+        sqlite_store::save_incremental(&path, &rows, &[], CACHE_LIMIT, file_limit, file_limit)
+            .unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= file_limit);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let auto_vacuum: i64 = conn
+            .pragma_query_value(None, "auto_vacuum", |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            auto_vacuum, 2,
+            "full VACUUM should permanently upgrade pre-existing DBs to INCREMENTAL"
+        );
+        drop(conn);
+
+        // Even an impossible limit smaller than an empty SQLite header must
+        // terminate cleanly without looping.
+        sqlite_store::save_incremental(&path, &[], &[], CACHE_LIMIT, 1024, 1024).unwrap();
+    }
+
+    #[test]
+    fn sqlite_catalog_reader_blocked_checkpoint_does_not_wipe_live_rows() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("reader-blocked");
+        let file_limit = 48 * 1024_u64;
+        let make_row = |idx: i64| {
+            (
+                PathBuf::from(format!("/blocked/transcript-{idx:04}.jsonl")),
+                Entry {
+                    version: FileVersion {
+                        device: 1,
+                        inode: idx as u64,
+                        len: 1024,
+                        modified: (idx, 0),
+                        changed: (idx, 0),
+                    },
+                    scan: Arc::new(Scan::for_test_with_title(format!(
+                        "blocked-{idx:04}-{}",
+                        "z".repeat(380)
+                    ))),
+                },
+            )
+        };
+        // First grow the main DB file above `file_limit` using a generous limit.
+        let initial: Vec<_> = (1..=140).map(make_row).collect();
+        sqlite_store::save_incremental(&path, &initial, &[], CACHE_LIMIT, STORE_LIMIT, STORE_LIMIT)
+            .unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > file_limit);
+
+        // Hold an active read transaction so PRAGMA wal_checkpoint(TRUNCATE)
+        // reports busy=1 and cannot truncate the main DB file on disk.
+        let reader = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        reader
+            .execute_batch("BEGIN DEFERRED; SELECT COUNT(*) FROM entries;")
+            .unwrap();
+
+        // Delete most rows so logical_bytes fits within file_limit, while
+        // disk_bytes remains oversized due to the active reader.
+        let deletes: Vec<_> = (1..=130)
+            .map(|idx| PathBuf::from(format!("/blocked/transcript-{idx:04}.jsonl")))
+            .collect();
+        let err = sqlite_store::save_incremental(
+            &path,
+            &[],
+            &deletes,
+            CACHE_LIMIT,
+            file_limit,
+            file_limit,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        drop(reader);
+
+        // The 10 newest live rows must NOT have been wiped by the blocked checkpoint.
+        let reloaded = Cache::default();
+        reloaded.restore(&path);
+        let entries = reloaded.entries.lock().unwrap();
+        assert_eq!(entries.len(), 10);
+        assert!(entries.contains_key(Path::new("/blocked/transcript-0140.jsonl")));
     }
 
     #[test]
