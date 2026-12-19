@@ -310,10 +310,15 @@ pub(super) struct State {
 /// step of the turn. A failed call is a step: it fails at its own place and
 /// the turn goes on, so only a known provider failure carried by a failed
 /// agent call, such as the account limit its agent hit, becomes a notice.
+/// The runtime's record of a command stopped for memory is one too, drawn
+/// where it happened.
 fn provider_item_text(provider: Provider, item: &chat::Item) -> Option<&str> {
     match &item.content {
         _ if chat::failure::provider_error_text(provider, item).is_some() => {
             chat::failure::provider_error_text(provider, item)
+        }
+        _ if chat::failure::command_stop_text(item).is_some() => {
+            chat::failure::command_stop_text(item)
         }
         ItemContent::Tool {
             name,
@@ -1929,9 +1934,11 @@ impl Runtime {
         // What to do next is advice for now. Once the conversation no longer
         // reports the failure, the notice is a record of what happened, and
         // advice such as "Try again in a moment" no longer holds.
+        // A stopped command's next step is what already happened, so it
+        // holds for as long as the notice does.
         let advice = (line == Line::Incident
             && !cleared
-            && incident.current()
+            && (incident.current() || incident.kind == Some(FailureKind::CommandOutOfMemory))
             && !incident.guidance.is_empty())
         .then_some(incident.guidance);
         if let Some(advice) = advice {

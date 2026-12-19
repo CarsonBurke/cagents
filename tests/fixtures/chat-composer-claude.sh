@@ -346,8 +346,33 @@ stop_agent() {
 # reports the block as a permission_denied advisory, as auto mode's
 # classifier does, naming the call but not its input, and the call fails
 # with REASON in place of any "result", so the composer offers to
-# resolve blocked permissions.
+# resolve blocked permissions. A spec with "out_of_memory": true runs, after
+# its call, a real command that the system stops for exceeding memory, as a
+# build or test can: it waits to be moved to a command cgroup of its own,
+# limits that cgroup to 32 MiB and allocates past it, so the kernel ends it
+# and cagents reports the stop while the turn goes on. Outside a cagents
+# process scope it ends at once and nothing is reported.
 tools_file=$config/fixture-tools.jsonl
+out_of_memory_command() {
+    python3 -I -c '
+import os, sys, time
+deadline = time.monotonic() + 10
+while True:
+    leaf = open("/proc/self/cgroup").read().strip().rpartition("::")[2]
+    if os.path.basename(leaf).startswith("command-"):
+        break
+    if time.monotonic() > deadline:
+        sys.exit(0)
+    time.sleep(0.05)
+for name, value in (("memory.swap.max", "0"), ("memory.max", "32M")):
+    try:
+        with open(os.path.join("/sys/fs/cgroup" + leaf, name), "w") as limit:
+            limit.write(value)
+    except OSError:
+        pass
+held = b"x" * (64 << 20)  # written, so charged to the cgroup
+' >/dev/null 2>&1 || true
+}
 tools_turn() {
     call=0
     while IFS= read -r spec; do
@@ -367,6 +392,9 @@ tools_turn() {
             jq -cn '{type:"stream_event",event:{type:"message_stop"}}'
         fi
         emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '{type:"assistant",uuid:("fixture-"+$id),message:{id:("fixture-"+$id),role:"assistant",content:[{type:"tool_use",id:$id,name:.name,input:.input}]}}')"
+        if [ "$(printf '%s' "$spec" | jq -r '.out_of_memory // false')" = true ]; then
+            out_of_memory_command
+        fi
         printf '%s' "$spec" | jq -c --arg id "$id" --arg session "$session" \
             'select(.denied | type == "string") | {type:"system",subtype:"permission_denied",uuid:("fixture-"+$id+"-denied"),tool_use_id:$id,tool_name:.name,decision_reason_type:"classifier",decision_reason:.denied,message:.denied,session_id:$session}'
         emit_record "$(printf '%s' "$spec" | jq -c --arg id "$id" '(.denied | type == "string") as $denied | {type:"user",uuid:("fixture-"+$id+"-result"),message:{role:"user",content:[{type:"tool_result",tool_use_id:$id,is_error:(if $denied then true else .is_error // false end),content:(if $denied then .denied else .result // "" end)}]}}')"

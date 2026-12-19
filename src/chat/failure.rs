@@ -123,6 +123,58 @@ const LEGACY_COMMAND_OUT_OF_MEMORY: &str =
 fn reports_command_out_of_memory(report: &str) -> bool {
     report.starts_with(COMMAND_OUT_OF_MEMORY) || report.starts_with(LEGACY_COMMAND_OUT_OF_MEMORY)
 }
+
+/// Who a notice the runtime writes into the transcript itself is from, in
+/// place of a provider's or a teammate's name.
+const RUNTIME_NOTICE_FROM: &str = "runtime-notice:cagents";
+/// What a client that doesn't recognize [`command_stop_notice`] heads it
+/// with: the same words the recognized notice reads as.
+const COMMAND_STOP_SUMMARY: &str = "A command failed because the computer ran out of memory";
+
+/// The runtime's record, at its place in the transcript, of commands that
+/// memory exhaustion stopped while the agent carried on: `report` is what
+/// [`Failure::parse`] reads as [`FailureKind::CommandOutOfMemory`]. It is a
+/// moment of the conversation, not its state, so it never becomes the
+/// conversation's error.
+pub fn command_stop_notice(id: String, report: String, at: Option<u64>) -> super::Item {
+    debug_assert!(reports_command_out_of_memory(&report));
+    super::Item {
+        id,
+        role: super::Role::System,
+        content: super::ItemContent::Delivery {
+            kind: super::DeliveryKind::Notice,
+            from: RUNTIME_NOTICE_FROM.into(),
+            sender: String::new(),
+            summary: COMMAND_STOP_SUMMARY.into(),
+            body: report,
+        },
+        started_at: at,
+        at,
+    }
+}
+
+/// The report a [`command_stop_notice`] carries. Requires the whole tuple, as
+/// [`provider_error_text`] does: a delivery from a teammate can carry any
+/// name.
+pub fn command_stop_text(item: &super::Item) -> Option<&str> {
+    match &item.content {
+        super::ItemContent::Delivery {
+            kind: super::DeliveryKind::Notice,
+            from,
+            sender,
+            summary,
+            body,
+        } if item.role == super::Role::System
+            && from == RUNTIME_NOTICE_FROM
+            && sender.is_empty()
+            && summary == COMMAND_STOP_SUMMARY
+            && reports_command_out_of_memory(body) =>
+        {
+            Some(body)
+        }
+        _ => None,
+    }
+}
 /// Opens the runtime's report of a provider process that exited on its own.
 pub const PROVIDER_EXITED: &str = "Provider exited with ";
 
@@ -450,7 +502,7 @@ impl<'a> Failure<'a> {
             FailureKind::CommandOutOfMemory => (
                 // Its step reads "failed", as the agent reported it: this
                 // says why, in the same word.
-                "A command failed because the computer ran out of memory".to_owned(),
+                COMMAND_STOP_SUMMARY.to_owned(),
                 // Shown for as long as the notice is, so it must stay true
                 // after the agent finishes.
                 "The agent was told the command failed.",
@@ -1201,6 +1253,46 @@ mod tests {
         // The other notice is not a delivery outcome.
         let stopped = format!("{COMMAND_OUT_OF_MEMORY} It was retried.");
         assert!(is_notice(&stopped) && !answers_one_send(&stopped));
+    }
+
+    /// The runtime's record of a stopped command is recognized by its whole
+    /// tuple, and reads as the failure its report describes.
+    #[test]
+    fn a_command_stop_notice_is_recognized_only_as_the_runtime_wrote_it() {
+        let report =
+            format!("{COMMAND_OUT_OF_MEMORY} systemd-oomd ended it; the agent carried on.");
+        let notice = command_stop_notice("stop".into(), report.clone(), Some(7));
+        assert_eq!(command_stop_text(&notice), Some(report.as_str()));
+        assert_eq!(notice.at, Some(7));
+        let failure =
+            Failure::parse(Provider::Claude, command_stop_text(&notice).unwrap()).unwrap();
+        assert_eq!(failure.kind, FailureKind::CommandOutOfMemory);
+        // An older client heads it with the words a recognized one shows.
+        let super::super::ItemContent::Delivery {
+            kind,
+            from,
+            sender,
+            summary,
+            ..
+        } = &notice.content
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            super::super::delivery_heading(*kind, from, sender, summary),
+            failure.summary
+        );
+        // A teammate's delivery with the same words, or any other report, is
+        // not the runtime's.
+        let mut spoofed = notice.clone();
+        spoofed.role = super::super::Role::User;
+        assert_eq!(command_stop_text(&spoofed), None);
+        let mut other = notice.clone();
+        if let super::super::ItemContent::Delivery { body, .. } = &mut other.content {
+            *body = "Something else".into();
+        }
+        assert_eq!(command_stop_text(&other), None);
+        assert!(!mark_provider_error(Provider::Claude, &mut notice.clone()));
     }
 
     #[test]

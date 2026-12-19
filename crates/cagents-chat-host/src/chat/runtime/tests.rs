@@ -1248,6 +1248,85 @@ fn each_check_that_finds_stopped_commands_gives_a_new_notice() {
     }
 }
 
+/// A stopped command is a moment of the conversation: its notice stays
+/// after the work under way when it happened, whatever comes later or is
+/// read again from the provider's history, and the conversation's state
+/// reports no error.
+#[test]
+fn a_stopped_command_is_a_notice_at_its_place_not_the_conversations_error() {
+    use crate::daemon::process_scope::{CommandStop, Killer};
+    let text = |id: &str, role, body: &str| Item {
+        id: id.into(),
+        role,
+        content: ItemContent::Text {
+            text: body.into(),
+            thinking: false,
+            phase: Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    };
+    let command = |status| Item {
+        id: "build".into(),
+        role: Role::Assistant,
+        content: ItemContent::Tool {
+            name: "Bash".into(),
+            input: "cargo build".into(),
+            output: String::new(),
+            status,
+        },
+        at: None,
+        started_at: None,
+    };
+    let prompt = text("prompt", Role::User, "Build it");
+    let mut store = Store::new().unwrap();
+    store.apply(Event::Item(prompt.clone())).unwrap();
+    store
+        .apply(Event::Item(command(ToolStatus::Running)))
+        .unwrap();
+
+    let stop = CommandStop {
+        killer: Killer::Oomd,
+        processes: Some(3),
+    };
+    let report = command_stop_report(&[stop.clone()], 0);
+    let notice = command_stop_notice(report.clone());
+    let again = command_stop_notice(command_stop_report(&[stop], 1));
+    assert_ne!(notice.id, again.id, "a repeat is a notice of its own");
+    assert!(notice.at.is_some());
+    let published = store.apply(Event::Item(notice.clone())).unwrap();
+
+    // The agent carries on: its command fails, it answers, and the
+    // provider's history is read again without the runtime's notice.
+    store
+        .apply(Event::Item(command(ToolStatus::Failed)))
+        .unwrap();
+    let answer = text("answer", Role::Assistant, "Built it on the second try.");
+    store.apply(Event::Item(answer.clone())).unwrap();
+    store
+        .apply(Event::LatestHistory {
+            items: vec![prompt, command(ToolStatus::Failed), answer],
+            has_earlier: false,
+            unfetched: None,
+        })
+        .unwrap();
+    let window = store.window().unwrap();
+    let ids: Vec<_> = window.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["prompt", "build", notice.id.as_str(), "answer"]);
+    assert_eq!(
+        super::super::failure::command_stop_text(&window.items[2]),
+        Some(report.as_str())
+    );
+
+    let mut state = Snapshot::default();
+    let mut indices = BTreeMap::new();
+    for event in published {
+        apply_event(&mut state, &mut indices, event);
+    }
+    apply_event(&mut state, &mut indices, Event::Item(notice));
+    assert_eq!(state.error, None, "the conversation did not fail");
+}
+
 #[test]
 fn steps_left_running_by_an_ended_provider_read_as_stopped() {
     let mut state = Snapshot::default();

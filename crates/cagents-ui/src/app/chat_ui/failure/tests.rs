@@ -656,6 +656,73 @@ fn a_notice_mid_exchange_stays_where_it_happened() {
     assert_eq!(notice_rows(&runtime), (vec![2], 3));
 }
 
+/// The daemon records a stopped command in the transcript itself, so a
+/// window that attaches after it happened, with nothing of its own to place
+/// it, draws the notice where it happened, and the conversation reports no
+/// error while the agent works on.
+#[test]
+fn a_recorded_command_stop_is_drawn_where_it_happened_in_any_window() {
+    let provider = Provider::Claude;
+    let report = format!(
+        "{} systemd-oomd ended it (3 processes); the agent carried on.",
+        chat::failure::COMMAND_OUT_OF_MEMORY
+    );
+    let notice = chat::failure::command_stop_notice("stop".into(), report.clone(), Some(1));
+    let (mut runtime, handle) = live_runtime(
+        provider,
+        vec![
+            text("ask:0", chat::Role::User, "Build it"),
+            tool("first-tool"),
+            notice,
+        ],
+    );
+    publish_runtime(&mut runtime, &handle, |next| {
+        next.busy = true;
+        next.items.push(Arc::new(tool("second-tool")));
+        next.items.push(Arc::new(text(
+            "answer",
+            chat::Role::Assistant,
+            "Built it on the second try.",
+        )));
+    });
+    assert_eq!(runtime.reported_errors().count(), 0);
+    assert_eq!(runtime.failure_ui.incidents.len(), 1);
+    let incident = &runtime.failure_ui.incidents[0];
+    assert_eq!(
+        incident.anchor.as_deref(),
+        Some(runtime.turns[0].key.as_str())
+    );
+    assert_eq!(incident.at, Some(2), "at its own place");
+    assert_eq!(incident.kind, Some(FailureKind::CommandOutOfMemory));
+    assert!(
+        !incident.current(),
+        "a record, not the conversation's state"
+    );
+    assert_eq!(
+        incident.summary,
+        "A command failed because the computer ran out of memory"
+    );
+    // One compact line: its report is behind the disclosure.
+    assert!(runtime.notice_has_details(incident, &incident.summary));
+    let key = incident.key.clone();
+    // It ends the work under way when it happened; the retry and the
+    // answer that followed are drawn after it.
+    assert_eq!(runtime.turns.len(), 2);
+    let placed = |turn: &turn::Turn| -> Vec<usize> {
+        runtime
+            .placed_turn_notices(turn)
+            .into_iter()
+            .map(|(before, _)| before)
+            .collect()
+    };
+    assert_eq!(
+        placed(&runtime.turns[0]),
+        [runtime.turn_row_count(&runtime.turns[0])]
+    );
+    assert!(placed(&runtime.turns[1]).is_empty());
+    assert!(notice_visible(&mut runtime, &key));
+}
+
 /// Selecting the conversation reads a notice where it is drawn. A
 /// subagent's provider failure among the steps is drawn before the strip,
 /// which starts at the first step that is not a notice, so its details

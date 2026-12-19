@@ -868,12 +868,19 @@ impl Actor {
         if stops.is_empty() {
             return;
         }
-        let message = command_stop_report(stops, self.command_stops);
+        let report = command_stop_report(stops, self.command_stops);
+        let notice = command_stop_notice(report.clone());
         self.command_stops += stops.len();
-        self.apply(Event::Error {
-            message,
-            fatal: false,
-        });
+        // A notice at its place in the transcript, after the work under way
+        // when the command was stopped. The conversation goes on, so this is
+        // not its error, unless the transcript can't take the notice.
+        if let Err(error) = self.record_note(notice) {
+            tracing::warn!(%error, "cannot record a command stopped for memory in the transcript");
+            self.apply(Event::Error {
+                message: report,
+                fatal: false,
+            });
+        }
     }
 
     /// Whether an answer given outside the conversation may go to the
