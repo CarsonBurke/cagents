@@ -800,7 +800,7 @@ fn prepared_resume_transfers_a_manual_title_before_publication() {
         .user_titles
         .insert(entry.card, entry.title.clone());
     let prepared = successor(&entry.session);
-    let before_settings = app.settings_save_generation;
+    let before_settings = app.settings_persistence.save_generation;
     drop(app.resume_saved_conversation(entry.clone()));
     let (card, attempt) = reopening(&app);
     // The pane carries its manual name while it waits.
@@ -815,7 +815,7 @@ fn prepared_resume_transfers_a_manual_title_before_publication() {
     assert_eq!(card.kind, CardKind::Chat(prepared));
     assert_eq!(card.title, "Parser recovery");
     assert_eq!(app.chrome_ui.user_titles[&card.id], "Parser recovery");
-    assert!(app.settings_save_generation > before_settings);
+    assert!(app.settings_persistence.save_generation > before_settings);
     app.apply_reported_title(card.id, "Original provider prompt".into());
     assert_eq!(
         app.card_display_title(app.card_state(card.id).unwrap()),

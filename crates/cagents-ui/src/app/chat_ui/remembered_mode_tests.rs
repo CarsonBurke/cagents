@@ -378,12 +378,16 @@ fn a_remembered_mode_is_saved_and_shared() {
     app.settings_path = Some(path.clone());
     app.settings_write_blocked = false;
     let card = draft_chat_for_provider(&mut app, Provider::Claude);
-    let saves = app.settings_save_generation;
+    let saves = app.settings_persistence.save_generation;
     choose_mode(&mut app, card, "dontAsk");
-    assert_eq!(app.settings_save_generation, saves + 1, "choosing saves");
+    assert_eq!(
+        app.settings_persistence.save_generation,
+        saves + 1,
+        "choosing saves"
+    );
     // An explicit reselection owns the preference even while a peer edit is unseen.
     choose_mode(&mut app, card, "dontAsk");
-    assert_eq!(app.settings_save_generation, saves + 2);
+    assert_eq!(app.settings_persistence.save_generation, saves + 2);
 
     crate::settings::save(&path, &app.settings).unwrap();
     let mut restarted = crate::app::tests::context_inspector_test_app(false);
@@ -395,7 +399,7 @@ fn a_remembered_mode_is_saved_and_shared() {
     // Another window chose for Codex; this one starts there too.
     let mut shared = restarted.settings.clone();
     shared.set_chat_permission_mode(Provider::Codex, "readOnly");
-    let generation = restarted.settings_ack_generation;
+    let generation = restarted.settings_persistence.ack_generation;
     drop(restarted.update(Message::SharedPreferencesObserved {
         generation,
         settings: Box::new(shared),
@@ -422,7 +426,7 @@ fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
         crate::settings::save(&path, &app.settings).unwrap();
         app.settings_path = Some(path.clone());
         app.settings_write_blocked = false;
-        app.settings_base = Arc::new(app.settings.clone());
+        app.settings_persistence.base = Arc::new(app.settings.clone());
 
         let mut peer = app.settings.clone();
         peer.set_chat_model_preference(provider, Some("peer-model".into()), Some("high".into()));
@@ -477,7 +481,7 @@ fn explicit_chat_reselection_overrides_an_unobserved_peer_save() {
             Some("bypassPermissions")
         );
         assert_eq!(merged.terminal_font_size, 20.0);
-        assert!(app.pending_chat_preferences.is_empty());
+        assert!(app.settings_persistence.pending_chat_preferences.is_empty());
     }
 }
 
@@ -492,7 +496,7 @@ fn explicit_chat_reselection_does_not_repeat_an_unacknowledged_reset() {
     crate::settings::save(&path, &app.settings).unwrap();
     app.settings_path = Some(path.clone());
     app.settings_write_blocked = false;
-    app.settings_base = Arc::new(app.settings.clone());
+    app.settings_persistence.base = Arc::new(app.settings.clone());
 
     app.settings = AppSettings::default();
     drop(app.save_settings_task(true));
@@ -513,7 +517,7 @@ fn explicit_chat_reselection_does_not_repeat_an_unacknowledged_reset() {
     let saved = crate::settings::load(&path).unwrap();
     assert_eq!(saved.chat_model_preference(provider), None);
     assert_eq!(saved.terminal_font_size, 22.0);
-    assert!(app.settings_reset_generation.is_none());
+    assert!(app.settings_persistence.reset_generation.is_none());
 }
 
 #[tokio::test]

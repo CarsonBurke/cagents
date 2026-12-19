@@ -537,7 +537,7 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
             // Keep the workspace connection open: a seed sent into a closed one
             // is refused until an explicit retry, and the successor must seed.
             let _requests = fixture.retire();
-            let before_settings = fixture.app.settings_save_generation;
+            let before_settings = fixture.app.settings_persistence.save_generation;
             if picker {
                 drop(fixture.app.resume_saved_conversation(saved));
             } else {
@@ -576,7 +576,7 @@ fn shortcut_and_picker_preserve_manual_pane_names_after_retirement() {
             if manual {
                 // The name is published beside the conversation's own title.
                 assert_eq!(inserted.title, "Explain the parser");
-                assert!(fixture.app.settings_save_generation > before_settings);
+                assert!(fixture.app.settings_persistence.save_generation > before_settings);
                 assert_eq!(
                     fixture
                         .app

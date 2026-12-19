@@ -2367,7 +2367,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
     let settings = tempfile::tempdir().unwrap();
     app.settings_path = Some(settings.path().join("settings.toml"));
     app.settings_write_blocked = false;
-    let saved = app.settings_save_generation;
+    let saved = app.settings_persistence.save_generation;
     drop(app.reconcile_workspace_model());
     assert!(
         app.durable
@@ -2384,7 +2384,7 @@ fn first_model_read_uses_moved_native_pane_instead_of_stale_managed_placement() 
         app.chrome_ui.user_titles.get(&card).map(String::as_str),
         Some("Mailbox lead")
     );
-    assert!(app.settings_save_generation > saved);
+    assert!(app.settings_persistence.save_generation > saved);
     assert!(
         !app.durable
             .channels

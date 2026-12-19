@@ -898,7 +898,7 @@ fn turning_the_experiment_on_shows_its_shortcut_bound_again_and_saves_where_it_w
     .unwrap();
     app.session = Some(session);
     app.slots.set_active(true);
-    app.window_view_save_pending = false;
+    app.settings_persistence.window_view_save_pending = false;
     drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
     assert!(app.slots_shown());
     assert_eq!(
@@ -908,16 +908,16 @@ fn turning_the_experiment_on_shows_its_shortcut_bound_again_and_saves_where_it_w
             .and_then(|from| from.channel),
         Some(first)
     );
-    assert!(app.window_view_save_pending);
+    assert!(app.settings_persistence.window_view_save_pending);
 
     // Turned off again, it saves that the entry point is forgotten.
-    app.window_view_save_pending = false;
+    app.settings_persistence.window_view_save_pending = false;
     app.settings
         .set_experiment(Experiment::WorkspaceView, false);
     drop(app.update(Message::Sidebar(SidebarAction::ToggleControls)));
     assert!(!app.slots_shown());
     assert!(app.slots.entered_from.is_none());
-    assert!(app.window_view_save_pending);
+    assert!(app.settings_persistence.window_view_save_pending);
 }
 
 #[test]

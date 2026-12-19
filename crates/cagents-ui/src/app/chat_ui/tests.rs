@@ -25986,20 +25986,20 @@ fn new_chats_use_the_model_and_effort_saved_by_another_window() {
     let mut peer = crate::app::tests::context_inspector_test_app(false);
     let open = draft_chat_for_provider(&mut peer, Provider::Claude);
 
-    let generation = app.settings_save_generation;
+    let generation = app.settings_persistence.save_generation;
     drop(app.update(Message::ChatUi(Action::Reasoning(
         target,
         "fixture-model".into(),
         Some("low".into()),
     ))));
-    assert_eq!(app.settings_save_generation, generation + 1);
+    assert_eq!(app.settings_persistence.save_generation, generation + 1);
     app.save_settings_now().unwrap();
     let saved = crate::settings::load(&path).unwrap();
 
     let mut restarted = crate::app::tests::context_inspector_test_app(false);
     restarted.settings = saved.clone();
     drop(peer.update(Message::SharedPreferencesObserved {
-        generation: peer.settings_ack_generation,
+        generation: peer.settings_persistence.ack_generation,
         settings: Box::new(saved),
     }));
     assert!(chat_runtime(&peer, open).snapshot.selected_model.is_none());

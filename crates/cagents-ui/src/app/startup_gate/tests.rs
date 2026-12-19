@@ -613,14 +613,14 @@ fn delayed_retained_cannot_override_current_readiness_or_save_completion() {
         assert!(store.load_window_view().unwrap().is_some());
         drop(app.startup_panes_saved(Ok(settings), workspace));
         assert!(app.startup_gate.reported && !app.startup_gate.saving);
-        assert_eq!(app.settings_ack_generation, generation);
+        assert_eq!(app.settings_persistence.ack_generation, generation);
         assert_eq!(app.settings_path, Some(path));
         assert!(app.status.as_ref().is_none_or(|status| {
             !status.message.contains(DETAIL) && status.details.as_deref() != Some(DETAIL)
         }));
         drop(app.startup_state_inspected(duplicate));
         assert!(app.startup_gate.daemon.is_none());
-        assert_eq!(app.settings_ack_generation, generation);
+        assert_eq!(app.settings_persistence.ack_generation, generation);
         assert_eq!(app.startup_pane_check(), Ok(true));
         assert_eq!(
             app.durable

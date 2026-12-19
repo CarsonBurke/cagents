@@ -1229,12 +1229,12 @@ impl Cagents {
                 // A local edit owns these fields until its save is acknowledged.
                 // A read queued by an earlier subscription can arrive after that
                 // acknowledgment; only the current save generation may apply.
-                if generation == self.settings_ack_generation
-                    && self.settings_save_generation == self.settings_ack_generation
-                {
+                if self.settings_persistence.is_settled_at(generation) {
                     // Never wait for a disk save on the event loop. An in-flight
                     // save's acknowledgment restarts this observation.
-                    let Ok(mut lane) = self.settings_save_lane.try_lock() else { return Task::none(); };
+                    let Ok(mut lane) = self.settings_persistence.save_lane.try_lock() else {
+                        return Task::none();
+                    };
                     let adopt = |into: &mut AppSettings| {
                         into.sidebar_worktrees = settings.sidebar_worktrees;
                         into.sidebar_worktree_overrides = settings.sidebar_worktree_overrides.clone();
@@ -1257,7 +1257,7 @@ impl Cagents {
                     self.observe_chat_model_preferences(&settings);
                     let previous = self.settings.clone();
                     adopt(&mut self.settings);
-                    adopt(Arc::make_mut(&mut self.settings_base));
+                    adopt(Arc::make_mut(&mut self.settings_persistence.base));
                     self.settings_draft.adopt_shared_preferences(&settings);
                     // An experiment another window turned on gives its
                     // shortcuts here their defaults too.
@@ -1274,12 +1274,12 @@ impl Cagents {
             Message::SettingsSaved { generation, result } => {
                 match result {
                     Ok(saved) => {
-                        if saved.generation >= self.settings_ack_generation {
+                        if saved.generation >= self.settings_persistence.ack_generation {
                             self.settings_save_error = None;
                         }
                         self.acknowledge_settings_save(saved);
                     }
-                    Err(error) if generation >= self.settings_ack_generation => {
+                    Err(error) if generation >= self.settings_persistence.ack_generation => {
                         self.status = Some(TransientNotice::warning(format!(
                             "Could not save settings: {error}"
                         )));

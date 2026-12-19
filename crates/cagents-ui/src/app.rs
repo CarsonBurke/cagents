@@ -518,16 +518,7 @@ pub struct Cagents {
     save_health: Option<SaveHealthState>,
     session_recovery: session_recovery::State,
     settings: AppSettings,
-    /// The settings last saved or adopted, shared with the save lane rather
-    /// than copied into every save.
-    settings_base: Arc<AppSettings>,
-    settings_save_generation: u64,
-    pending_chat_preferences: HashMap<settings::ChatPreference, u64>,
-    settings_ack_generation: u64,
-    settings_reset_generation: Option<u64>,
-    settings_save_lane: Arc<std::sync::Mutex<Option<SettingsSaved>>>,
-    window_view_save_lane: Arc<std::sync::Mutex<u64>>,
-    window_view_save_pending: bool,
+    settings_persistence: settings_persistence::State,
     update_prepared: bool,
     update_flush_pending: bool,
     update_generation: u64,
@@ -1723,14 +1714,7 @@ impl Application for Cagents {
             session,
             save_health,
             session_recovery: session_recovery::State::default(),
-            settings_base: Arc::new(settings.clone()),
-            settings_save_generation: 0,
-            pending_chat_preferences: HashMap::new(),
-            settings_ack_generation: 0,
-            settings_reset_generation: None,
-            settings_save_lane: Arc::new(std::sync::Mutex::new(None)),
-            window_view_save_lane: Default::default(),
-            window_view_save_pending: false,
+            settings_persistence: settings_persistence::State::new(&settings),
             update_prepared: false,
             update_flush_pending: false,
             update_generation: 0,
@@ -2242,7 +2226,10 @@ impl Application for Cagents {
                 }),
         );
         subscriptions.push(Subscription::run_with(
-            (self.settings_path.clone(), self.settings_ack_generation),
+            (
+                self.settings_path.clone(),
+                self.settings_persistence.ack_generation,
+            ),
             |(path, generation)| {
                 use cosmic::iced::futures::StreamExt;
                 let generation = *generation;

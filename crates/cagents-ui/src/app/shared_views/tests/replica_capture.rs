@@ -15,7 +15,7 @@ fn install_writer(app: &mut Cagents, directory: &tempfile::TempDir) {
     let settings_path = directory.path().join("settings.toml");
     settings::save(&settings_path, &app.settings).unwrap();
     app.settings = settings::load(&settings_path).unwrap();
-    app.settings_base = Arc::new(app.settings.clone());
+    app.settings_persistence.base = Arc::new(app.settings.clone());
     app.settings_path = Some(settings_path);
     app.settings_write_blocked = false;
     app.session = Some(writer);
