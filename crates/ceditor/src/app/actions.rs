@@ -421,7 +421,7 @@ impl Editor {
     /// settings writer, which read and *migrated* settings.toml on the way —
     /// so expanding a folder silently rewrote the user's preferences file.
     pub(super) fn capture_session_save(&mut self) -> Option<PreferenceSave> {
-        if self.exiting || self.restoring_session || !self.settings_writable {
+        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
             return None;
         }
         let session = self.session();
@@ -442,7 +442,7 @@ impl Editor {
     /// Shutdown has no later frame to deliver an acknowledgment on, so the
     /// final navigation write is the one place this blocks.
     pub(super) fn save_session_now(&mut self) {
-        if self.exiting || self.restoring_session || !self.settings_writable {
+        if self.exiting || self.restoring_session || !self.settings_writable || !self.owns_session {
             return;
         }
         // A matching captured snapshot may still be waiting in the blocking

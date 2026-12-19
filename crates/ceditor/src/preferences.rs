@@ -65,12 +65,13 @@ pub struct StartupPath {
 
 // UTF-8 paths retain the legacy JSON string representation. Unix filenames
 // that cannot be represented as text carry their original bytes explicitly.
-mod session_paths {
+// A second launch hands its paths to the running editor the same way.
+pub(crate) mod session_paths {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeSeq};
     use std::{
         ffi::OsString,
         os::unix::ffi::{OsStrExt, OsStringExt},
-        path::PathBuf,
+        path::{Path, PathBuf},
     };
 
     #[derive(Serialize, Deserialize)]
@@ -86,20 +87,39 @@ mod session_paths {
         Unix(UnixPath<Vec<u8>>),
     }
 
-    pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(paths.len()))?;
-        for path in paths {
-            let bytes = path.as_os_str().as_bytes();
+    /// One path, as text when it is UTF-8.
+    struct Encoded<'a>(&'a Path);
+
+    impl Serialize for Encoded<'_> {
+        fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            let bytes = self.0.as_os_str().as_bytes();
             if bytes.contains(&0) {
                 return Err(serde::ser::Error::custom(
                     "session path contains a NUL byte",
                 ));
             }
-            if let Some(text) = path.to_str() {
-                sequence.serialize_element(text)?;
-            } else {
-                sequence.serialize_element(&UnixPath { unix_bytes: bytes })?;
+            match self.0.to_str() {
+                Some(text) => serializer.serialize_str(text),
+                None => UnixPath { unix_bytes: bytes }.serialize(serializer),
             }
+        }
+    }
+
+    fn decode<E: serde::de::Error>(path: SavedPath) -> Result<PathBuf, E> {
+        let bytes = match path {
+            SavedPath::Text(text) => text.into_bytes(),
+            SavedPath::Unix(path) => path.unix_bytes,
+        };
+        if bytes.contains(&0) {
+            return Err(E::custom("session path contains a NUL byte"));
+        }
+        Ok(PathBuf::from(OsString::from_vec(bytes)))
+    }
+
+    pub fn serialize<S: Serializer>(paths: &[PathBuf], serializer: S) -> Result<S::Ok, S::Error> {
+        let mut sequence = serializer.serialize_seq(Some(paths.len()))?;
+        for path in paths {
+            sequence.serialize_element(&Encoded(path))?;
         }
         sequence.end()
     }
@@ -109,17 +129,20 @@ mod session_paths {
     ) -> Result<Vec<PathBuf>, D::Error> {
         Vec::<SavedPath>::deserialize(deserializer)?
             .into_iter()
-            .map(|path| {
-                let bytes = match path {
-                    SavedPath::Text(text) => text.into_bytes(),
-                    SavedPath::Unix(path) => path.unix_bytes,
-                };
-                if bytes.contains(&0) {
-                    return Err(serde::de::Error::custom("session path contains a NUL byte"));
-                }
-                Ok(PathBuf::from(OsString::from_vec(bytes)))
-            })
+            .map(decode)
             .collect()
+    }
+
+    /// [`serialize`] for a single path.
+    pub fn serialize_one<S: Serializer>(path: &Path, serializer: S) -> Result<S::Ok, S::Error> {
+        Encoded(path).serialize(serializer)
+    }
+
+    /// [`deserialize`] for a single path.
+    pub fn deserialize_one<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PathBuf, D::Error> {
+        decode(SavedPath::deserialize(deserializer)?)
     }
 }
 
@@ -136,8 +159,9 @@ impl Default for Session {
 }
 
 impl Session {
-    pub fn startup_paths(&self, explicit: Vec<PathBuf>) -> Vec<StartupPath> {
-        let restore_focus = explicit.is_empty();
+    /// The saved tabs to reopen, the saved active one focused unless
+    /// `restore_focus` is false because the launch names files of its own.
+    pub fn startup_paths(&self, restore_focus: bool) -> Vec<StartupPath> {
         self.paths
             .iter()
             .enumerate()
@@ -146,11 +170,6 @@ impl Session {
                 focus: restore_focus && self.active == Some(index),
                 language: self.languages.get(index).copied().flatten(),
             })
-            .chain(explicit.into_iter().map(|path| StartupPath {
-                path,
-                focus: true,
-                language: None,
-            }))
             .collect()
     }
 }
@@ -532,12 +551,7 @@ mod tests {
             encoded["paths"],
             serde_json::from_str::<serde_json::Value>(document).unwrap()["paths"]
         );
-        assert!(
-            session
-                .startup_paths(Vec::new())
-                .iter()
-                .all(|start| !start.focus)
-        );
+        assert!(session.startup_paths(true).iter().all(|start| !start.focus));
     }
 
     #[test]
@@ -623,7 +637,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_files_follow_restored_tabs_and_own_startup_focus() {
+    fn explicit_files_take_startup_focus_from_the_restored_tabs() {
         let session = Session {
             paths: vec!["/project/b".into(), "/project/a.txt".into()],
             active: Some(0),
@@ -637,18 +651,17 @@ mod tests {
             language,
         };
         assert_eq!(
-            session.startup_paths(Vec::new()),
+            session.startup_paths(true),
             vec![
                 start("/project/b", true, Some(DocumentLanguage::Markdown)),
                 start("/project/a.txt", false, None),
             ],
         );
         assert_eq!(
-            session.startup_paths(vec!["/requested.txt".into()]),
+            session.startup_paths(false),
             vec![
                 start("/project/b", false, Some(DocumentLanguage::Markdown)),
                 start("/project/a.txt", false, None),
-                start("/requested.txt", true, None),
             ],
         );
     }

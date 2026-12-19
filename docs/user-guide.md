@@ -1867,7 +1867,12 @@ scripts/run-ceditor-development /path/to/project   # isolated development identi
 
 - Open tabs, their order, and the active tab restore on launch; explicit paths
   are also opened, and a new session with no paths browses the current
-  directory.
+  directory. `ceditor FILE:LINE` or `FILE:LINE:COLUMN` puts the caret there.
+- While ceditor is open, running `ceditor` again, from a terminal or a file
+  manager, opens its paths in that window and raises it instead of starting
+  a second editor. A file or folder already open comes forward in its tab.
+  `ceditor --new-instance` starts a separate editor; while the first one is
+  open, the separate editor's tabs aren't reopened next time.
 - Drag a tab title to change its saved order. Scroll the wheel while dragging
   to reach offscreen tabs; **Escape** cancels the drag.
 - **Ctrl+T** or the plus control creates an untitled note in a scratch folder

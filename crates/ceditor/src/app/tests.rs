@@ -1345,6 +1345,8 @@ fn editor() -> Editor {
         operation_recovery: Default::default(),
         restoring_session: false,
         saved_session: crate::preferences::Session::default(),
+        owns_session: true,
+        launch_requests: None,
         sidebar_open: true,
         pending_save_as: HashMap::new(),
         opening_saved_notes: HashMap::new(),
@@ -4843,7 +4845,7 @@ fn restoring_git_tabs_shares_worktree_snapshots() {
         active: Some(2),
         ..Default::default()
     }
-    .startup_paths(Vec::new());
+    .startup_paths(true);
     let executor = Arc::new(CountingGit::default());
     let opened =
         OpenBatch::new(RepositoryService::new("git", Arc::clone(&executor))).restore(paths);
@@ -4926,7 +4928,7 @@ fn restoring_tabs_skips_missing_files_without_losing_order_or_selection() {
         expanded_directories: Default::default(),
         languages: Default::default(),
     };
-    let opened = Editor::resolve_startup(session.startup_paths(Vec::new()));
+    let opened = Editor::resolve_startup(session.startup_paths(true));
     let mut app = editor();
     app.restoring_session = true;
     drop(app.update(Message::SessionOpened(0, opened)));
@@ -4969,7 +4971,7 @@ fn opened_raw_byte_tabs_persist_and_restore_real_session_files() {
     let saved = crate::preferences::load_session(&app.settings_path).unwrap();
     assert_eq!(saved.paths, vec![normal, raw]);
     assert_eq!(saved.active, Some(1));
-    let opened = Editor::resolve_startup(saved.startup_paths(Vec::new()));
+    let opened = Editor::resolve_startup(saved.startup_paths(true));
     let mut restored = configured(&directory);
     restored.restoring_session = true;
     drop(restored.update(Message::SessionOpened(0, opened)));
@@ -5016,6 +5018,97 @@ fn explicit_startup_file_is_selected_without_duplicating_a_restored_tab() {
             languages: Default::default(),
         }
     );
+}
+
+#[test]
+fn a_later_launch_brings_forward_what_is_open_and_adds_what_is_not() {
+    let mut app = editor();
+    let a = add(&mut app, "/workspace", Some("a.rs"));
+    let folder = add(&mut app, "/other", None);
+    let b = add(&mut app, "/workspace", Some("b.rs"));
+    let opened = |root: &str, file: Option<&str>| {
+        Ok(Opened {
+            root: root.into(),
+            file: file.map(PathBuf::from),
+            snapshot: None,
+            language: None,
+        })
+    };
+    let at = |line| {
+        Some(LineTarget {
+            line,
+            column: Some(2),
+        })
+    };
+    // As a request does, each launch starts a selection of its own.
+    let launch = |app: &mut Editor, opened| {
+        app.selection_epoch += 1;
+        let epoch = app.selection_epoch;
+        drop(app.update(Message::LaunchOpened(epoch, opened)));
+        epoch
+    };
+
+    // The file already open: its tab comes forward, caret at the place.
+    launch(&mut app, vec![(at(12), opened("/workspace", Some("a.rs")))]);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, Some(a));
+    assert_eq!(
+        app.tab(a).unwrap().pending_file.as_ref().unwrap().line,
+        at(12)
+    );
+
+    // A folder already open as a tab: that tab, not another.
+    launch(&mut app, vec![(None, opened("/other", None))]);
+    assert_eq!(app.tabs.len(), 3);
+    assert_eq!(app.active, Some(folder));
+
+    // Something new joins the end of the strip, in front, at its place;
+    // everything that failed is listed.
+    let stale = launch(
+        &mut app,
+        vec![
+            (None, Err("/gone/one.rs: No such file or directory".into())),
+            (at(3), opened("/workspace", Some("c.rs"))),
+            (None, Err("/gone/two.rs: No such file or directory".into())),
+        ],
+    );
+    assert_eq!(app.tabs.len(), 4);
+    let c = app.tabs[3].id;
+    assert!(![a, folder, b].contains(&c));
+    assert_eq!(app.active, Some(c));
+    let pending = app.tab(c).unwrap().pending_file.as_ref().unwrap();
+    assert_eq!(pending.path, Path::new("c.rs"));
+    assert_eq!(pending.line, at(3));
+    let notice = app.notice.as_deref().unwrap();
+    assert!(
+        notice.contains("2 files or folders couldn't be opened")
+            && notice.contains("/gone/one.rs")
+            && notice.contains("/gone/two.rs"),
+        "{notice}"
+    );
+
+    // A tab chosen while the launch was opening stays in front.
+    drop(app.update(Message::Select(b)));
+    assert_ne!(app.selection_epoch, stale);
+    drop(app.update(Message::LaunchOpened(
+        stale,
+        vec![(None, opened("/workspace", Some("d.rs")))],
+    )));
+    assert_eq!(app.tabs.len(), 5);
+    assert_eq!(app.active, Some(b));
+}
+
+#[test]
+fn an_editor_that_does_not_keep_the_saved_tabs_never_writes_them() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = editor();
+    app.settings_path = directory.path().join("settings.toml");
+    app.settings_writable = true;
+    app.owns_session = false;
+    let _ = add(&mut app, "/workspace", Some("a.rs"));
+    assert!(app.capture_session_save().is_none());
+    drop(app.update(Message::CloseWindow));
+    assert!(!app.settings_path.with_file_name("session.json").exists());
 }
 
 #[test]
@@ -6349,7 +6442,7 @@ fn an_untitled_note_keeps_its_chosen_language_across_sessions() {
 
     // The next session reopens the note with the choice, and a new note
     // beside it starts without one.
-    let opened = Editor::resolve_startup(session.startup_paths(Vec::new()));
+    let opened = Editor::resolve_startup(session.startup_paths(true));
     let mut restored = configured(&directory);
     restored.restoring_session = true;
     drop(restored.update(Message::SessionOpened(0, opened)));

@@ -59,6 +59,7 @@ const SETTINGS_UNWRITABLE: &str =
 mod checkout;
 mod chrome;
 mod language;
+mod launched;
 mod navigation;
 mod tabs;
 use navigation::{Direction, History};
@@ -70,8 +71,16 @@ use quick_open::{LineTarget, Palette};
 #[derive(Clone)]
 pub struct Flags {
     pub notification_window: Option<String>,
-    pub paths: Vec<PathBuf>,
+    /// What the command line named, opened after the saved tabs.
+    pub targets: Vec<crate::launch::Target>,
     pub settings_path: PathBuf,
+    /// Whether this editor reopens and saves the saved tabs, which only one
+    /// editor at a time does.
+    pub owns_session: bool,
+    /// What later launches hand over; see [`crate::launch`].
+    pub launch_requests: Option<async_channel::Receiver<crate::launch::Request>>,
+    /// Why this editor runs apart from the one that keeps the saved tabs.
+    pub launch_notice: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -308,6 +317,10 @@ pub enum Message {
     GoToTab(usize),
     DocumentOpened(u64, Option<String>, Result<Opened, String>),
     SessionOpened(u64, Vec<(bool, Result<Opened, String>)>),
+    /// A later launch handed its paths to this editor.
+    LaunchRequested(crate::launch::Request),
+    /// What a launch named, resolved in order, with where to put the caret.
+    LaunchOpened(u64, Vec<(Option<LineTarget>, Result<Opened, String>)>),
     FileResolved(CardId, u64, Result<PathBuf, String>),
     Select(CardId),
     TabStrip(chrome::TabStripEvent),
@@ -857,6 +870,10 @@ pub struct Editor {
     operation_recovery: cagents_ui_kit::operation_recovery::Shared,
     restoring_session: bool,
     saved_session: crate::preferences::Session,
+    /// Whether this editor reopens and saves the saved tabs; see
+    /// [`Flags::owns_session`].
+    owns_session: bool,
+    launch_requests: Option<async_channel::Receiver<crate::launch::Request>>,
     sidebar_open: bool,
     pending_save_as: HashMap<CardId, PendingSaveAs>,
     /// Notes written to their new file, whose tabs have yet to open it, and

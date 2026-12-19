@@ -1631,6 +1631,7 @@ dependencies = [
 name = "ceditor"
 version = "0.2.19"
 dependencies = [
+ "async-channel",
  "cagents",
  "cagents-source-control",
  "cagents-ui-kit",
@@ -1638,6 +1639,7 @@ dependencies = [
  "clap",
  "directories",
  "image",
+ "libc",
  "libcosmic",
  "serde",
  "serde_json",
