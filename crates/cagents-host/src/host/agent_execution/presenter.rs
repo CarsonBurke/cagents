@@ -60,7 +60,10 @@ pub(in crate::host) fn observe(
             if index == last_index {
                 root_is_agent = true;
             }
-            agents.push(launch);
+            agents.push(crate::agent_execution::PresentedAgent {
+                launch,
+                process: Some((process.pid, process.start)),
+            });
         }
     }
     let person = agents.is_empty() && opened_by_person(host, terminal, &launch);

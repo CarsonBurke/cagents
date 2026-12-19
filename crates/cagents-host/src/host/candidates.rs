@@ -1114,6 +1114,11 @@ fn actor(host: &SharedHost, authority: &Authority) -> Result<Actor, ProtocolErro
             }
         })?;
     match identity {
+        (Origin::Child { .. }, Some(session))
+            if agent_execution::presenter::person_in(authority, session) =>
+        {
+            Ok(Actor::User)
+        }
         (Origin::Child { parent }, Some(session)) => Ok(Actor::Session {
             lineage: parent,
             session,

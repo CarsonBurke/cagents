@@ -75,7 +75,8 @@ pub use session_launch::antigravity_bypasses;
 use session_launch::*;
 #[cfg(feature = "host")]
 pub(crate) use session_launch::{
-    ClaudeSandbox, claude_settings_default_mode, claude_settings_sandbox,
+    ClaudeSandbox, claude_launch_homes, claude_permission_settings_files,
+    claude_settings_default_mode, claude_settings_sandbox,
 };
 #[cfg(feature = "host")]
 pub use session_launch::{antigravity_account_settings, managed_claude_attribution};
