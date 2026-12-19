@@ -142,6 +142,14 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         launch::Launch::Run(instance) => instance,
     };
     cagents::worktree_cleanup::prepare_standalone_editor_protection();
+    // The editor that keeps the saved tabs reopens at the size it closed at.
+    // The editor reads the rest of the session as it starts; an unreadable
+    // one is reported there.
+    let saved_window = instance
+        .owns_session
+        .then(|| preferences::load_session(&settings_path).ok()?.window)
+        .flatten();
+    let (window_size, window_maximized) = app::opening_window(saved_window);
     let flags = app::Flags {
         notification_window: arguments.notification_window,
         targets: request.targets,
@@ -149,6 +157,7 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         owns_session: instance.owns_session,
         launch_requests: instance.requests.clone(),
         launch_notice: instance.notice.clone(),
+        window: (window_size, window_maximized),
     };
     type Shell = Cosmic<app::Editor>;
     cosmic::icon_theme::set_default(cosmic::config::icon_theme());
@@ -156,8 +165,9 @@ fn run(arguments: Arguments) -> Result<(), Box<dyn std::error::Error>> {
         move || {
             let mut window_settings = iced::window::Settings {
                 icon: Some(cagents_ui_kit::ui_controls::ceditor_window_icon()),
-                size: iced::Size::new(1280.0, 860.0),
-                min_size: Some(iced::Size::new(720.0, 480.0)),
+                size: window_size,
+                maximized: window_maximized,
+                min_size: Some(app::MINIMUM_WINDOW_SIZE),
                 decorations: false,
                 transparent: true,
                 resize_border: 8,

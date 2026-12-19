@@ -67,6 +67,7 @@ impl Application for Editor {
                     path,
                     focus: true,
                     language: None,
+                    view: None,
                 }),
                 Err(error) => {
                     let error = format!("Could not open the current directory: {error}");
@@ -92,6 +93,8 @@ impl Application for Editor {
         let lsp = LspManager::from_settings(&settings);
         let line_height_draft = settings.terminal_line_height.to_string();
         let sidebar_open = saved_session.sidebar_open;
+        // As main opened the window, until the window reports otherwise.
+        let (window_normal_size, window_maximized) = flags.window;
         let mut app = Self {
             core,
             tabs: Vec::new(),
@@ -106,6 +109,9 @@ impl Application for Editor {
             settings_search: String::new(),
             line_height_draft,
             window_size: iced::Size::new(1200.0, 900.0),
+            window_normal_size,
+            window_maximized,
+            session_settling: false,
             chrome: Default::default(),
             history: History::default(),
             tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
@@ -250,6 +256,10 @@ impl Application for Editor {
                 | Message::NoteSaved(..)
                 | Message::Repository(RepositoryAction::ChooseLanguage { .. })
         );
+        let view_changed = matches!(
+            &message,
+            Message::Repository(_) | Message::WindowState(..) | Message::Key(..)
+        );
         let task = (|| {
             if self.settings_open
                 && let Message::Key(keyboard::Event::KeyPressed { key, modifiers, .. }, _) =
@@ -370,15 +380,70 @@ impl Application for Editor {
                         Err("the editor activation listener could not be opened".to_owned())
                     };
                     let _ = cagents::instance::report_ui_startup(&ready);
-                    Task::none()
+                    // A size saved on a larger display would put the
+                    // window's own title bar and edges off this one.
+                    self.core
+                        .main_window_id()
+                        .map_or_else(Task::none, |window| {
+                            window::monitor_size(window)
+                                .map(|size| cosmic::Action::App(Message::MonitorSize(size)))
+                        })
+                }
+                Message::MonitorSize(monitor) => {
+                    let Some((window, monitor)) = self.core.main_window_id().zip(monitor) else {
+                        return Task::none();
+                    };
+                    if self.window_maximized {
+                        return Task::none();
+                    }
+                    let monitor = monitor * self.settings.ui_scale;
+                    let size = self.window_normal_size;
+                    if size.width <= monitor.width && size.height <= monitor.height {
+                        return Task::none();
+                    }
+                    let fit = iced::Size::new(
+                        size.width
+                            .min(monitor.width * 0.9)
+                            .max(MINIMUM_WINDOW_SIZE.width),
+                        size.height
+                            .min(monitor.height * 0.9)
+                            .max(MINIMUM_WINDOW_SIZE.height),
+                    );
+                    self.window_normal_size = fit;
+                    window::resize(window, fit)
                 }
                 Message::Checkout(action) => self.checkout_action(action),
                 Message::TabStrip(event) => self.tab_strip_event(event),
-                Message::WindowResized(window, size) => {
-                    if self.core.main_window_id() == Some(window) {
-                        self.window_size = size;
+                Message::WindowResized(window, size, resized) => {
+                    if self.core.main_window_id() != Some(window) {
+                        return Task::none();
+                    }
+                    self.window_size = size;
+                    // The window opened at the size main asked for, which
+                    // is already the one to reopen at.
+                    if !resized {
+                        return Task::none();
+                    }
+                    // No event says the window was maximized, so each size
+                    // asks. A maximized size is not the one to reopen at.
+                    window::is_maximized(window).map(move |maximized| {
+                        cosmic::Action::App(Message::WindowState(size, maximized))
+                    })
+                }
+                Message::WindowState(size, maximized) => {
+                    // An answer about a size the window has since left is
+                    // not about the window as it is.
+                    if size == self.window_size {
+                        self.window_maximized = maximized;
+                        if !maximized {
+                            self.window_normal_size = size * self.settings.ui_scale;
+                        }
                     }
                     Task::none()
+                }
+                Message::SessionSettled => {
+                    self.session_settling = false;
+                    self.save_session()
                 }
                 Message::WindowFocused(window, focused) => {
                     let mut review_requests = Task::none();
@@ -491,11 +556,13 @@ impl Application for Editor {
                     }
                     let mut tasks = Vec::new();
                     let mut failures = Vec::new();
-                    for (focus, result) in opened {
-                        match result {
-                            Ok(opened) => {
-                                tasks.push(self.add(opened, focus && epoch == self.selection_epoch))
-                            }
+                    for restored in opened {
+                        match restored.opened {
+                            Ok(opened) => tasks.push(self.add_restored(
+                                opened,
+                                restored.focus && epoch == self.selection_epoch,
+                                restored.view.unwrap_or_default(),
+                            )),
                             Err(error) => failures.push(error),
                         }
                     }
@@ -1953,6 +2020,14 @@ impl Application for Editor {
         }
         let session = if navigation_changed || previous_tabs != (self.active, self.tabs.len()) {
             self.save_session()
+        } else if view_changed && !self.session_settling && self.owns_session {
+            // At most one write per settle period while the reader moves
+            // around a file; one that changed nothing writes nothing.
+            self.session_settling = true;
+            cosmic::task::future(async {
+                tokio::time::sleep(SESSION_SETTLE).await;
+                Message::SessionSettled
+            })
         } else {
             Task::none()
         };
@@ -2021,9 +2096,8 @@ impl Application for Editor {
             iced::Event::Window(window::Event::Unfocused) => {
                 Some(Message::WindowFocused(window, false))
             }
-            iced::Event::Window(event) => {
-                window_geometry(&event).map(|size| Message::WindowResized(window, size))
-            }
+            iced::Event::Window(event) => window_geometry(&event)
+                .map(|(size, resized)| Message::WindowResized(window, size, resized)),
             _ => None,
         });
         let refresh = if self.can_refresh_visible() {

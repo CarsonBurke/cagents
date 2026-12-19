@@ -1315,6 +1315,8 @@ fn editor() -> Editor {
         settings_search: String::new(),
         line_height_draft: AppSettings::default().terminal_line_height.to_string(),
         window_size: iced::Size::new(1200.0, 900.0),
+        window_normal_size: DEFAULT_WINDOW_SIZE,
+        window_maximized: false,
         chrome: Default::default(),
         history: History::default(),
         tab_history: cagents_ui_kit::tab_history::TabHistory::default(),
@@ -1347,6 +1349,7 @@ fn editor() -> Editor {
         saved_session: crate::preferences::Session::default(),
         owns_session: true,
         launch_requests: None,
+        session_settling: false,
         deferred_launches: Vec::new(),
         notes_created: HashSet::new(),
         sidebar_open: true,
@@ -1430,16 +1433,19 @@ fn only_the_main_window_sizes_the_editor() {
         position: None,
     };
     // The first size comes as Opened, later ones as Resized.
-    assert_eq!(window_geometry(&opened(size)), Some(size));
-    assert_eq!(window_geometry(&window::Event::Resized(size)), Some(size));
+    assert_eq!(window_geometry(&opened(size)), Some((size, false)));
+    assert_eq!(
+        window_geometry(&window::Event::Resized(size)),
+        Some((size, true))
+    );
     assert_eq!(window_geometry(&window::Event::Focused), None);
-    drop(app.update(Message::WindowResized(main, size)));
+    drop(app.update(Message::WindowResized(main, size, true)));
     // A text field's context menu is a popup surface with its own size.
     let popup = window::Id::unique();
     let menu = iced::Size::new(240.0, 72.0);
     for event in [opened(menu), window::Event::Resized(menu)] {
-        let size = window_geometry(&event).expect("popup geometry");
-        drop(app.update(Message::WindowResized(popup, size)));
+        let (size, resized) = window_geometry(&event).expect("popup geometry");
+        drop(app.update(Message::WindowResized(popup, size, resized)));
     }
     assert_eq!(app.window_size, size);
 }
@@ -4854,7 +4860,7 @@ fn restoring_git_tabs_shares_worktree_snapshots() {
         OpenBatch::new(RepositoryService::new("git", Arc::clone(&executor))).restore(paths);
     let opened: Vec<_> = opened
         .into_iter()
-        .map(|(focus, opened)| (focus, opened.unwrap()))
+        .map(|restored| (restored.focus, restored.opened.unwrap()))
         .collect();
 
     // One root lookup per file and seven snapshot calls per worktree, the
@@ -4930,6 +4936,7 @@ fn restoring_tabs_skips_missing_files_without_losing_order_or_selection() {
         sidebar_open: true,
         expanded_directories: Default::default(),
         languages: Default::default(),
+        ..Default::default()
     };
     let opened = Editor::resolve_startup(session.startup_paths(true));
     let mut app = editor();
@@ -4943,6 +4950,8 @@ fn restoring_tabs_skips_missing_files_without_losing_order_or_selection() {
             sidebar_open: true,
             expanded_directories: Default::default(),
             languages: Default::default(),
+            views: Default::default(),
+            window: app.session().window,
         }
     );
 }
@@ -5005,7 +5014,10 @@ fn explicit_startup_file_is_selected_without_duplicating_a_restored_tab() {
     };
     drop(app.update(Message::SessionOpened(
         0,
-        vec![(false, opened("a.rs")), (false, opened("b.rs"))],
+        vec![
+            restored_tab(false, opened("a.rs")),
+            restored_tab(false, opened("b.rs")),
+        ],
         vec![(None, opened("a.rs"))],
     )));
     assert_eq!(
@@ -5016,6 +5028,8 @@ fn explicit_startup_file_is_selected_without_duplicating_a_restored_tab() {
             sidebar_open: true,
             expanded_directories: Default::default(),
             languages: Default::default(),
+            views: Default::default(),
+            window: app.session().window,
         }
     );
 }
@@ -7517,12 +7531,21 @@ fn page_keys_step_through_the_strip_and_alt_digits_jump_to_a_place() {
     );
 }
 
+/// A saved tab with no view, reopened with `focus`.
+fn restored_tab(focus: bool, opened: Result<Opened, String>) -> RestoredTab {
+    RestoredTab {
+        focus,
+        view: None,
+        opened,
+    }
+}
+
 #[test]
 fn every_failed_session_entry_is_reported() {
     let mut app = editor();
     drop(app.update(Message::SessionOpened(
         0,
-        vec![(false, Err("/gone/one: missing".into()))],
+        vec![restored_tab(false, Err("/gone/one: missing".into()))],
         vec![(None, Err("/gone/two: missing".into()))],
     )));
     let notice = app.notice.as_deref().unwrap();
@@ -7665,4 +7688,161 @@ fn escape_then_tab_moves_on_from_the_buffer() {
         assert!(expected.is_some(), "{modifiers:?}: the next stop has an id");
         assert_eq!(after.focused, expected, "{modifiers:?}");
     }
+}
+
+#[test]
+fn a_restored_session_reopens_each_file_where_and_how_it_was_left() {
+    use cagents::model::EditorPosition;
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let code = root.join("code.rs");
+    let notes = root.join("notes.md");
+    let lines: String = (1..=200).map(|line| format!("line {line}\n")).collect();
+    std::fs::write(&code, &lines).unwrap();
+    std::fs::write(&notes, "# Notes\n\nbody\n").unwrap();
+    let mut app = configured(&directory);
+    let mut ids = Vec::new();
+    for path in [&code, &notes] {
+        drop(app.update(Message::DocumentOpened(
+            0,
+            None,
+            Editor::resolve_open(path.clone()),
+        )));
+        let id = app.active.unwrap();
+        load_selected(&mut app, id);
+        ids.push(id);
+    }
+    drop(app.go_to_line_here(
+        ids[0],
+        LineTarget {
+            line: 120,
+            column: Some(3),
+        },
+    ));
+    drop(
+        app.tab_mut(ids[1])
+            .unwrap()
+            .runtime
+            .update(RepositoryAction::ApplyMarkdownMode {
+                card: ids[1],
+                preview: true,
+            }),
+    );
+    let session = app.session();
+    let views: Vec<_> = session.views.iter().map(|view| view.unwrap()).collect();
+    assert_eq!(views.len(), 2);
+    assert_eq!(
+        views[0].editor.unwrap().caret,
+        EditorPosition {
+            line: 119,
+            column: 2
+        }
+    );
+    assert!(!views[0].preview);
+    assert!(views[1].preview);
+
+    // Before either file has loaded, the session still records where they
+    // were left: a tab never visited keeps its place.
+    let opened = Editor::resolve_startup(session.startup_paths(true));
+    let mut restored = configured(&directory);
+    restored.restoring_session = true;
+    drop(restored.update(Message::SessionOpened(0, opened, Vec::new())));
+    assert_eq!(restored.session().views, session.views);
+
+    let restored_ids: Vec<_> = restored.tabs.iter().map(|tab| tab.id).collect();
+    for &id in &restored_ids {
+        drop(restored.select_tab(id));
+        load_selected(&mut restored, id);
+    }
+    let code_tab = &restored.tab(restored_ids[0]).unwrap().runtime;
+    assert_eq!(
+        code_tab
+            .navigation()
+            .and_then(|navigation| navigation.editor)
+            .map(|editor| editor.caret),
+        Some(EditorPosition {
+            line: 119,
+            column: 2
+        })
+    );
+    assert!(code_tab.editable_surface_visible());
+    let notes_tab = &restored.tab(restored_ids[1]).unwrap().runtime;
+    assert!(
+        notes_tab.editor_text().is_some() && !notes_tab.editable_surface_visible(),
+        "the Markdown file is previewed as it was left"
+    );
+    assert_eq!(restored.session().views, session.views);
+}
+
+#[test]
+fn the_window_reopens_at_the_size_it_was_left_unless_that_size_is_unusable() {
+    use crate::preferences::WindowGeometry;
+    let mut app = editor();
+    app.settings.ui_scale = 1.5;
+    let size = iced::Size::new(800.0, 600.0);
+    app.window_size = size;
+    drop(app.update(Message::WindowState(size, false)));
+    let normal = WindowGeometry {
+        width: 1200.0,
+        height: 900.0,
+        maximized: false,
+    };
+    assert_eq!(app.session().window, Some(normal));
+
+    // Maximizing keeps the size to return to; an answer about a size the
+    // window has since left changes nothing.
+    let maximized = iced::Size::new(1700.0, 1000.0);
+    app.window_size = maximized;
+    drop(app.update(Message::WindowState(maximized, true)));
+    drop(app.update(Message::WindowState(size, false)));
+    assert_eq!(
+        app.session().window,
+        Some(WindowGeometry {
+            maximized: true,
+            ..normal
+        })
+    );
+
+    assert_eq!(
+        opening_window(Some(WindowGeometry {
+            maximized: true,
+            ..normal
+        })),
+        (iced::Size::new(1200.0, 900.0), true)
+    );
+    assert_eq!(opening_window(None), (DEFAULT_WINDOW_SIZE, false));
+
+    // A size from a larger display shrinks to fit the one the window opened
+    // on, which reports its size in the window's units.
+    let mut fitted = editor();
+    fitted.core.set_main_window_id(Some(window::Id::unique()));
+    fitted.settings.ui_scale = 2.0;
+    fitted.window_normal_size = iced::Size::new(3000.0, 1000.0);
+    drop(fitted.update(Message::MonitorSize(Some(iced::Size::new(960.0, 540.0)))));
+    let fit = fitted.window_normal_size;
+    assert!((fit.width - 1728.0).abs() < 0.01 && (fit.height - 972.0).abs() < 0.01);
+    drop(fitted.update(Message::MonitorSize(Some(iced::Size::new(960.0, 540.0)))));
+    assert_eq!(fitted.window_normal_size, fit);
+    assert_eq!(
+        opening_window(Some(WindowGeometry {
+            width: 10.0,
+            height: f32::MAX,
+            maximized: false
+        })),
+        (
+            iced::Size::new(
+                MINIMUM_WINDOW_SIZE.width,
+                crate::preferences::WindowGeometry::LARGEST
+            ),
+            false
+        )
+    );
+    assert_eq!(
+        opening_window(Some(WindowGeometry {
+            width: f32::NAN,
+            height: 600.0,
+            maximized: true
+        })),
+        (DEFAULT_WINDOW_SIZE, false)
+    );
 }

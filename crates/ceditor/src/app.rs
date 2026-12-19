@@ -81,6 +81,9 @@ pub struct Flags {
     pub launch_requests: Option<async_channel::Receiver<crate::launch::Handoff>>,
     /// Why this editor runs apart from the one that keeps the saved tabs.
     pub launch_notice: Option<String>,
+    /// The size, in logical pixels, and maximized state main opened the
+    /// window with; see [`opening_window`].
+    pub window: (iced::Size, bool),
 }
 
 #[derive(Debug, Clone)]
@@ -159,21 +162,45 @@ impl<E: ProcessExecutor> OpenBatch<E> {
         })
     }
 
-    fn restore(
-        &mut self,
-        paths: Vec<crate::preferences::StartupPath>,
-    ) -> Vec<(bool, Result<Opened, String>)> {
+    fn restore(&mut self, paths: Vec<crate::preferences::StartupPath>) -> Vec<RestoredTab> {
         paths
             .into_iter()
-            .map(|start| {
-                let opened = self.resolve(start.path).map(|opened| Opened {
+            .map(|start| RestoredTab {
+                focus: start.focus,
+                view: start.view,
+                opened: self.resolve(start.path).map(|opened| Opened {
                     language: start.language,
                     ..opened
-                });
-                (start.focus, opened)
+                }),
             })
             .collect()
     }
+}
+
+/// A saved tab, reopened at startup.
+#[derive(Debug, Clone)]
+pub struct RestoredTab {
+    focus: bool,
+    /// Where its file was left.
+    view: Option<crate::preferences::TabView>,
+    opened: Result<Opened, String>,
+}
+
+/// The window's size the first time ceditor opens, and the smallest it can
+/// be made.
+pub const DEFAULT_WINDOW_SIZE: iced::Size = iced::Size::new(1280.0, 860.0);
+pub const MINIMUM_WINDOW_SIZE: iced::Size = iced::Size::new(720.0, 480.0);
+
+/// The size and maximized state the window opens with: as it was left, or
+/// the default.
+pub fn opening_window(geometry: Option<crate::preferences::WindowGeometry>) -> (iced::Size, bool) {
+    geometry
+        .and_then(|geometry| {
+            let (width, height) =
+                geometry.size((MINIMUM_WINDOW_SIZE.width, MINIMUM_WINDOW_SIZE.height))?;
+            Some((iced::Size::new(width, height), geometry.maximized))
+        })
+        .unwrap_or((DEFAULT_WINDOW_SIZE, false))
 }
 
 /// An untitled note whose Save As chooser is open.
@@ -320,7 +347,7 @@ pub enum Message {
     GoToTab(usize),
     DocumentOpened(u64, Option<String>, Result<Opened, String>),
     /// The saved tabs, then what the command line named.
-    SessionOpened(u64, Vec<(bool, Result<Opened, String>)>, Launched),
+    SessionOpened(u64, Vec<RestoredTab>, Launched),
     /// A later launch handed its paths to this editor.
     LaunchRequested(crate::launch::Handoff),
     /// What a launch named, resolved in order, with where to put the caret.
@@ -343,7 +370,18 @@ pub enum Message {
     WindowFocused(window::Id, bool),
     /// A surface's logical size. On Wayland a popup, such as a text field's
     /// context menu, reports one too; only the main window's sizes the editor.
-    WindowResized(window::Id, iced::Size),
+    /// A window's size, and whether it was resized rather than opened: the
+    /// size it opens with comes from before the UI scale applies.
+    WindowResized(window::Id, iced::Size, bool),
+    /// Whether the window was maximized at the size it reported, which a
+    /// resize asks after.
+    WindowState(iced::Size, bool),
+    /// A while after the view of a file or the window last changed: time to
+    /// save the session, so a session that ends without closing the window
+    /// still reopens close to where it was left.
+    SessionSettled,
+    /// The display the window opened on, in the window's units, if known.
+    MonitorSize(Option<iced::Size>),
     RefreshVisible,
     /// The shell's light or dark mode changed, so a rendered document page no
     /// longer matches the surface it sits on.
@@ -859,6 +897,12 @@ pub struct Editor {
     settings_search: String,
     line_height_draft: String,
     window_size: iced::Size,
+    /// The window's logical size when not maximized, and whether it is: what
+    /// the session reopens it with.
+    window_normal_size: iced::Size,
+    window_maximized: bool,
+    /// Whether a [`Message::SessionSettled`] is on its way.
+    session_settling: bool,
     /// The tab strip's scroll and width, and the window title.
     chrome: chrome::WindowChrome,
     history: History,
@@ -1069,13 +1113,19 @@ impl PreferenceSave {
 
 const SIDEBAR_TRANSITION_DURATION: Duration = Duration::from_millis(160);
 
-/// The logical size a surface reports: first as Opened, then as Resized.
-fn window_geometry(event: &window::Event) -> Option<iced::Size> {
+/// The logical size a surface reports: first as Opened, then as Resized,
+/// and whether it was resized.
+fn window_geometry(event: &window::Event) -> Option<(iced::Size, bool)> {
     match event {
-        window::Event::Opened { size, .. } | window::Event::Resized(size) => Some(*size),
+        window::Event::Opened { size, .. } => Some((*size, false)),
+        window::Event::Resized(size) => Some((*size, true)),
         _ => None,
     }
 }
+
+/// How long the session waits after a caret, scroll, preview or window
+/// change before it is saved, so a burst of them is one write.
+const SESSION_SETTLE: Duration = Duration::from_millis(1500);
 
 /// Hands one captured preference write to the blocking pool and reports the
 /// outcome on a later frame.
