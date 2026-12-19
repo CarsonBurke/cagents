@@ -14136,6 +14136,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         slots_ui: slots::State::default(),
         worktree_operations: HashMap::new(),
         preparing_pr_checkouts: HashMap::new(),
+        tab_moves_focus: false,
         pending_panel_open: None,
         deferred_navigation: VecDeque::new(),
         owed_projection: None,

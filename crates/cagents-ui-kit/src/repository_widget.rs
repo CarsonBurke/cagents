@@ -606,6 +606,43 @@ impl EditorLanguageState {
     }
 }
 
+/// What Tab does in the editors, which the shell decides for all of them,
+/// and the chord it binds to switching that, so the editor can say how.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TabFocus<'a> {
+    /// Tab and Shift+Tab move focus to the next and previous control rather
+    /// than indenting.
+    pub moves: bool,
+    /// The first chord bound to [`RepositoryAction::ToggleTabFocus`], if any.
+    pub toggle: Option<&'a str>,
+}
+
+impl TabFocus<'_> {
+    /// What assistive technology says about an editable buffer after its
+    /// name: what Tab does there and how the keyboard leaves it.
+    pub fn description(self) -> String {
+        let toggle = self.toggle.map(|chord| {
+            crate::interaction::KeyChord::new(chord)
+                .label()
+                .into_owned()
+        });
+        if self.moves {
+            let mut description = "Tab moves focus instead of indenting.".to_owned();
+            if let Some(chord) = toggle {
+                description.push_str(&format!(" Press {chord} to indent with Tab again."));
+            }
+            description
+        } else {
+            let mut description =
+                "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.".to_owned();
+            if let Some(chord) = toggle {
+                description.push_str(&format!(" Press {chord} to make Tab move focus instead."));
+            }
+            description
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum RepositoryAction {
     Review {
@@ -1059,6 +1096,17 @@ pub enum RepositoryAction {
         card: CardId,
         delta: i8,
     },
+    /// The buffer took the keyboard, or lost it.
+    EditorFocus {
+        card: CardId,
+        change: text_editor::FocusChange,
+    },
+    /// Switches whether Tab moves focus out of the editors rather than
+    /// indenting. The shell holds that choice for all of them, and answers
+    /// this itself.
+    ToggleTabFocus {
+        card: CardId,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1153,6 +1201,8 @@ impl RepositoryAction {
             | Self::CloseToolbarOverflow { card }
             | Self::DismissToolbarOverflow { card, .. }
             | Self::ZoomFont { card, .. }
+            | Self::EditorFocus { card, .. }
+            | Self::ToggleTabFocus { card }
             | Self::PdfPage { card, .. }
             | Self::PdfTone { card, .. }
             | Self::PdfZoom { card, .. }
@@ -2818,6 +2868,9 @@ pub struct RepositoryRuntime {
     replace_open: bool,
     replace_query: String,
     toolbar_overflow_open: bool,
+    /// Whether the buffer holds the keyboard, reached from the keyboard, so
+    /// the view says how Tab leaves it.
+    keyboard_focus: bool,
     find_matches: text_editor::MatchIndex,
     find_cache: Option<FindKey>,
     find_snapshot: Option<(u64, u64, Arc<text_editor::SearchSnapshot>)>,

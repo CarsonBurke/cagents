@@ -253,6 +253,9 @@ impl Cagents {
             Some(CardRuntime::Repository(runtime)) if runtime.shows_diff() => {
                 workspace_widget::FocusedPane::Review
             }
+            Some(CardRuntime::Repository(_)) => workspace_widget::FocusedPane::Editor {
+                inspector: self.pane_has_inspector(card),
+            },
             #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(_)) => workspace_widget::FocusedPane::Browser {
                 inspector: self.pane_has_inspector(card),

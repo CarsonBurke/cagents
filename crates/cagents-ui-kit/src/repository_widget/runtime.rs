@@ -96,6 +96,7 @@ impl RepositoryRuntime {
             replace_open: false,
             replace_query: String::new(),
             toolbar_overflow_open: false,
+            keyboard_focus: false,
             find_matches: text_editor::MatchIndex::default(),
             find_cache: None,
             find_snapshot: None,

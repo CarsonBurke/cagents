@@ -138,6 +138,9 @@ pub enum GlobalShortcut {
     ReviewNextUnviewed,
     ReviewNextChange,
     ReviewPreviousChange,
+    /// Makes Tab move focus out of a file editor rather than indent, or
+    /// indent again.
+    ToggleTabFocus,
 }
 
 /// Where a shortcut applies, which decides when its chord is withheld from
@@ -163,6 +166,9 @@ pub enum ShortcutScope {
     /// Settings, nor a browser outside a worktree's workspace, nor with no
     /// pane focused.
     Inspector,
+    /// Only in a pane that shows a file to edit: an editor, or a pull
+    /// request review, whose files open in one.
+    Editor,
 }
 
 impl ShortcutScope {
@@ -174,11 +180,13 @@ impl ShortcutScope {
             Self::OutsideTerminal => focused != FocusedPane::Terminal,
             Self::Review => focused == FocusedPane::Review,
             Self::Chat => focused == FocusedPane::Chat,
+            Self::Editor => matches!(focused, FocusedPane::Editor { .. } | FocusedPane::Review),
             Self::Inspector => !matches!(
                 focused,
                 FocusedPane::NoInspector
                     | FocusedPane::None
                     | FocusedPane::Browser { inspector: false }
+                    | FocusedPane::Editor { inspector: false }
             ),
         }
     }
@@ -188,8 +196,12 @@ impl ShortcutScope {
         match (self, other) {
             (Self::Workspace | Self::OutsideTerminal | Self::Inspector, _)
             | (_, Self::Workspace | Self::OutsideTerminal | Self::Inspector) => true,
-            (Self::Chat, Self::Chat) | (Self::Review, Self::Review) => true,
-            (Self::Chat, Self::Review) | (Self::Review, Self::Chat) => false,
+            (Self::Chat, Self::Chat)
+            | (Self::Review, Self::Review)
+            | (Self::Editor, Self::Editor | Self::Review)
+            | (Self::Review, Self::Editor) => true,
+            (Self::Chat, Self::Review | Self::Editor)
+            | (Self::Review | Self::Editor, Self::Chat) => false,
         }
     }
 }
@@ -211,6 +223,9 @@ pub enum FocusedPane {
     /// page; `inspector` is whether the pane offers one, as a browser outside
     /// a worktree's workspace does not.
     Browser { inspector: bool },
+    /// A file editor; `inspector` is whether the pane offers one, as a
+    /// standalone editor does not.
+    Editor { inspector: bool },
     /// Any other pane.
     Other,
     /// No pane has focus.
@@ -599,6 +614,12 @@ pub const GLOBAL_SHORTCUT_DESCRIPTORS: &[ShortcutDescriptor] = &[
         repeatable: true,
         scope: ShortcutScope::Review,
     },
+    ShortcutDescriptor {
+        action: GlobalShortcut::ToggleTabFocus,
+        label: "Toggle Tab moves focus",
+        repeatable: false,
+        scope: ShortcutScope::Editor,
+    },
 ];
 
 /// A set of global shortcuts, such as those the owner does not offer now:
@@ -704,6 +725,7 @@ pub fn shortcut_keys(action: GlobalShortcut, shortcuts: &KeyboardShortcuts) -> &
         GlobalShortcut::FocusPane9 => &shortcuts.focus_pane_9,
         GlobalShortcut::NewTerminal => &shortcuts.new_terminal,
         GlobalShortcut::NewEditor => &shortcuts.new_editor,
+        GlobalShortcut::ToggleTabFocus => &shortcuts.toggle_tab_focus,
         GlobalShortcut::NewChannel => &shortcuts.new_channel,
         GlobalShortcut::ClonePane => &shortcuts.clone_pane,
         GlobalShortcut::CloseFocusedCard => &shortcuts.close_focused_column,

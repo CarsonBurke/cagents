@@ -2184,7 +2184,13 @@ impl RepositoryRuntime {
                 }
                 crate::ui_controls::return_focus(opener)
             }
-            RepositoryAction::ZoomFont { .. } => Task::none(),
+            RepositoryAction::EditorFocus { change, .. } => {
+                self.keyboard_focus = change == text_editor::FocusChange::Keyboard;
+                Task::none()
+            }
+            RepositoryAction::ZoomFont { .. } | RepositoryAction::ToggleTabFocus { .. } => {
+                Task::none()
+            }
         }
     }
 }

@@ -693,6 +693,7 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
         Command::FitPanes | Command::CyclePaneWidth => Icon::ZoomFit,
         Command::CycleWorkspace(_) => Icon::Repeat,
         Command::ReviewToggleViewed => Icon::Check,
+        Command::ToggleTabFocus => Icon::Keyboard,
         command if command.assigned_slot().is_some() => Icon::Grid,
         Command::ToggleWorkspace => Icon::Grid,
         _ => Icon::Jump,
@@ -2179,6 +2180,8 @@ impl Cagents {
                     Command::OpenCandidates if !self.candidates_enabled() => return None,
                     Command::ToggleWorkspace if self.slots_shown() => "Leave workspace",
                     Command::ToggleWorkspace => "Enter workspace",
+                    Command::ToggleTabFocus if self.tab_moves_focus => "Turn off Tab moves focus",
+                    Command::ToggleTabFocus => "Turn on Tab moves focus",
                     command if command.assigned_slot().is_some() && !self.slots_shown() => {
                         return None;
                     }
@@ -3062,6 +3065,7 @@ impl Cagents {
                 self.dispatch(Message::Slots(super::slots::Action::Toggle))
             }
             Command::ToggleWorkspace => Task::none(),
+            Command::ToggleTabFocus => self.toggle_tab_focus(),
             Command::AssignSlot1
             | Command::AssignSlot2
             | Command::AssignSlot3

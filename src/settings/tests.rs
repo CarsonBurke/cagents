@@ -1560,8 +1560,14 @@ fn revision_6_moves_chat_pickers_still_on_their_default_off_shift() {
         let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
         document.insert("shortcut_defaults_revision".into(), 5.into());
         let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
-        // A revision-5 table predates the sidebar's actions.
-        for action in ["filter_attention", "open_project", "toggle_checkouts"] {
+        // A revision-5 table predates the sidebar's actions, and Tab
+        // moving focus out of an editor.
+        for action in [
+            "filter_attention",
+            "open_project",
+            "toggle_checkouts",
+            "toggle_tab_focus",
+        ] {
             shortcuts.remove(action);
         }
         shortcuts.insert("chat_model".into(), model.into());
@@ -1792,6 +1798,37 @@ fn a_table_without_the_fit_panes_shortcut_gains_it_where_free() {
     let loaded = load_without(&[("cycle_pane_width", &["Alt+Shift+W"])]);
     assert_eq!(loaded.keyboard_shortcuts.cycle_pane_width, ["Alt+Shift+W"]);
     assert!(loaded.keyboard_shortcuts.fit_panes.is_empty());
+}
+
+/// A table written before Tab could be made to move focus out of a file
+/// editor gains `Ctrl+Shift+M` for it, unless an action the user bound
+/// already holds it (#7841).
+#[cfg(target_os = "linux")] // Linux's default chord
+#[test]
+fn a_table_without_the_tab_focus_shortcut_gains_it_where_free() {
+    let load_without = |listed: &[(&str, &[&str])]| {
+        let directory = tempfile::tempdir().unwrap();
+        let path = path_in(&directory);
+        let mut document = toml::Table::try_from(AppSettings::default()).unwrap();
+        let shortcuts = document["keyboard_shortcuts"].as_table_mut().unwrap();
+        shortcuts.remove("toggle_tab_focus");
+        for (action, chords) in listed {
+            shortcuts.insert((*action).into(), chords.to_vec().into());
+        }
+        fs::write(&path, toml::to_string(&document).unwrap()).unwrap();
+        let loaded = load(&path).unwrap();
+        save(&path, &loaded).unwrap();
+        assert_eq!(load(&path).unwrap(), loaded);
+        loaded
+    };
+
+    let loaded = load_without(&[]);
+    assert_eq!(loaded.keyboard_shortcuts, KeyboardShortcuts::default());
+    assert_eq!(loaded.keyboard_shortcuts.toggle_tab_focus, ["Ctrl+Shift+M"]);
+
+    let loaded = load_without(&[("new_editor", &["Ctrl+Shift+M"])]);
+    assert_eq!(loaded.keyboard_shortcuts.new_editor, ["Ctrl+Shift+M"]);
+    assert!(loaded.keyboard_shortcuts.toggle_tab_focus.is_empty());
 }
 
 /// A table written before commands could be run from a shortcut gains

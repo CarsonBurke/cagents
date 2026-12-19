@@ -452,7 +452,7 @@ fn tab_in_the_focused_file_editor_indents_and_is_kept_from_focus_traversal() {
             let DocumentState::Editable(document) = &runtime.document else {
                 panic!("the fixture opens an editable buffer");
             };
-            let mut element = editable_document_view(card, &runtime, document);
+            let mut element = editable_document_view(card, &runtime, document, TabFocus::default());
             let mut tree = Tree::new(&element);
             let bounds = Rectangle::with_size(Size::new(600.0, 400.0));
             let node = element.as_widget_mut().layout(
@@ -503,10 +503,16 @@ fn tab_in_the_focused_file_editor_indents_and_is_kept_from_focus_traversal() {
         }
         assert!(matches!(
             published.as_slice(),
-            [RepositoryAction::EditorAction {
-                action: Action::Edit(Edit::Indent),
-                ..
-            }]
+            [
+                RepositoryAction::EditorFocus {
+                    change: text_editor::FocusChange::Keyboard,
+                    ..
+                },
+                RepositoryAction::EditorAction {
+                    action: Action::Edit(Edit::Indent),
+                    ..
+                }
+            ]
         ));
         for action in published {
             drop(runtime.update(action));
@@ -516,4 +522,295 @@ fn tab_in_the_focused_file_editor_indents_and_is_kept_from_focus_traversal() {
             Some(&*format!("    {NESTED}"))
         );
     }
+}
+
+/// The file editor, between a control before it and one after, as the
+/// window lays them out, with the window's own handling of Tab.
+fn editor_between_controls<'a>(
+    card: CardId,
+    runtime: &'a RepositoryRuntime,
+    tab: TabFocus<'_>,
+) -> Element<'a, RepositoryAction> {
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the fixture opens an editable buffer");
+    };
+    let control = |name: &'static str| {
+        widget::button::custom(crate::design::caption(name))
+            .id(widget::Id::new(name))
+            .on_press(RepositoryAction::ToggleTabFocus { card })
+    };
+    crate::interaction::window_input(
+        widget::column::with_children(vec![
+            control("before").into(),
+            widget::container(editable_document_view(card, runtime, document, tab))
+                .height(300)
+                .into(),
+            control("after").into(),
+        ]),
+        true,
+    )
+}
+
+fn key_press(named: keyboard::key::Named, modifiers: keyboard::Modifiers) -> cosmic::iced::Event {
+    let key = keyboard::Key::Named(named);
+    cosmic::iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers,
+        text: None,
+        repeat: false,
+    })
+}
+
+/// Escape gives up the keyboard without losing the editor's place in the
+/// Tab order: Tab then moves to the control after it, and Shift+Tab to the
+/// one before, rather than to the window's first or last control. The
+/// editor reports reaching the keyboard from it, and losing it.
+#[test]
+fn escape_then_tab_moves_on_from_the_file_editor() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::advanced::widget::{Id, Operation, operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Point, Rectangle, Size, mouse};
+
+    #[derive(Default)]
+    struct Focused(Option<Id>);
+    impl Operation for Focused {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _: Rectangle,
+            state: &mut dyn focusable::Focusable,
+        ) {
+            if state.is_focused() {
+                self.0 = id.cloned();
+            }
+        }
+    }
+
+    let card = CardId::new();
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", NESTED);
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    for (modifiers, expected) in [
+        (keyboard::Modifiers::empty(), "after"),
+        (keyboard::Modifiers::SHIFT, "before"),
+    ] {
+        let mut ui = UserInterface::build(
+            editor_between_controls(card, &runtime, TabFocus::default()),
+            Size::new(600.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut focusable::focus::<()>(editor_focus_id(card)),
+        );
+        let mut published = Vec::new();
+        for event in [
+            key_press(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+            key_press(keyboard::key::Named::Tab, modifiers),
+        ] {
+            let _ = ui.update(
+                std::slice::from_ref(&event),
+                mouse::Cursor::Available(Point::new(590.0, 390.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut published,
+            );
+        }
+        let mut found = Focused::default();
+        ui.operate(&renderer, &mut found);
+        assert_eq!(found.0, Some(Id::new(expected)), "{modifiers:?}");
+        let focus = published
+            .iter()
+            .filter_map(|action| match action {
+                RepositoryAction::EditorFocus { change, .. } => Some(*change),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            focus,
+            [
+                text_editor::FocusChange::Keyboard,
+                text_editor::FocusChange::Lost
+            ]
+        );
+    }
+}
+
+/// With Tab moving focus, the focused editor leaves Tab and Shift+Tab to
+/// the window's focus traversal rather than indenting.
+#[test]
+fn tab_moving_focus_leaves_tab_to_focus_traversal() {
+    use cosmic::iced::advanced::{
+        Layout, Shell, clipboard, layout,
+        widget::{Tree, operation},
+    };
+    use cosmic::iced::{Rectangle, Size, mouse};
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let card = CardId::new();
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", NESTED);
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the fixture opens an editable buffer");
+    };
+    let tab = TabFocus {
+        moves: true,
+        toggle: Some("Ctrl+M"),
+    };
+    let mut element = editable_document_view(card, &runtime, document, tab);
+    let mut tree = Tree::new(&element);
+    let bounds = Rectangle::with_size(Size::new(600.0, 400.0));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, bounds.size()),
+    );
+    element.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        &mut operation::focusable::focus::<()>(editor_focus_id(card)),
+    );
+    for modifiers in [keyboard::Modifiers::empty(), keyboard::Modifiers::SHIFT] {
+        let mut published = Vec::new();
+        let mut shell = Shell::new(&mut published);
+        element.as_widget_mut().update(
+            &mut tree,
+            &key_press(keyboard::key::Named::Tab, modifiers),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        assert!(!shell.is_event_captured(), "{modifiers:?}");
+        drop(shell);
+        assert!(
+            !published
+                .iter()
+                .any(|action| matches!(action, RepositoryAction::EditorAction { .. })),
+            "{modifiers:?} edits nothing: {published:?}"
+        );
+    }
+}
+
+/// Assistive technology announces the editor by its file's name, as a
+/// multi-line text field, and says how the keyboard leaves it.
+#[test]
+fn file_editor_is_named_and_says_how_to_leave_it() {
+    use cosmic::iced::advanced::{Layout, layout, widget::Tree};
+    use cosmic::iced::{Size, mouse};
+    use iced_accessibility::accesskit::Role;
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let card = CardId::new();
+    let (runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", NESTED);
+    let DocumentState::Editable(document) = &runtime.document else {
+        panic!("the fixture opens an editable buffer");
+    };
+    for (tab, description) in [
+        (
+            TabFocus {
+                moves: false,
+                toggle: Some("Ctrl+Shift+M"),
+            },
+            "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab. \
+             Press Ctrl+Shift+M to make Tab move focus instead.",
+        ),
+        (
+            TabFocus::default(),
+            "Tab indents. To leave the editor, press Escape, then Tab or Shift+Tab.",
+        ),
+        (
+            TabFocus {
+                moves: true,
+                toggle: Some("Ctrl+Shift+M"),
+            },
+            "Tab moves focus instead of indenting. Press Ctrl+Shift+M to indent with Tab again.",
+        ),
+    ] {
+        let mut element = editable_document_view(card, &runtime, document, tab);
+        let mut tree = Tree::new(&element);
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0)),
+        );
+        let accessible =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let editor = accessible
+            .root()
+            .iter()
+            .chain(accessible.children())
+            .map(|node| node.node())
+            .find(|node| node.role() == Role::MultilineTextInput)
+            .expect("the editor is published to assistive technology");
+        assert_eq!(editor.label(), Some("a.rs"));
+        assert_eq!(editor.description(), Some(description));
+        assert!(!editor.is_read_only());
+    }
+}
+
+/// An editor mounted again, as after a diff or another tab was shown in
+/// its place, tells its document where focus is on its first event, so a
+/// document told it held the keyboard before does not keep saying how to
+/// leave an editor that no longer has it.
+#[test]
+fn a_remounted_editor_reports_where_focus_is() {
+    use cosmic::iced::advanced::{Layout, Shell, clipboard, layout, widget::Tree};
+    use cosmic::iced::{Rectangle, Size, mouse};
+    let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let card = CardId::new();
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "a.rs", NESTED);
+    drop(runtime.update(RepositoryAction::EditorFocus {
+        card,
+        change: text_editor::FocusChange::Keyboard,
+    }));
+    let published = {
+        let DocumentState::Editable(document) = &runtime.document else {
+            panic!("the fixture opens an editable buffer");
+        };
+        let mut element = editable_document_view(card, &runtime, document, TabFocus::default());
+        let mut tree = Tree::new(&element);
+        let bounds = Rectangle::with_size(Size::new(600.0, 400.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut published = Vec::new();
+        let mut shell = Shell::new(&mut published);
+        element.as_widget_mut().update(
+            &mut tree,
+            &cosmic::iced::Event::Mouse(mouse::Event::CursorLeft),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &bounds,
+        );
+        drop(shell);
+        published
+    };
+    assert!(matches!(
+        published.as_slice(),
+        [RepositoryAction::EditorFocus {
+            change: text_editor::FocusChange::Lost,
+            ..
+        }]
+    ));
+    for action in published {
+        drop(runtime.update(action));
+    }
+    assert!(!runtime.keyboard_focus);
 }

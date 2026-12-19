@@ -1,20 +1,21 @@
 use super::*;
 
 pub fn view(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
-    view_with_review(card, runtime, None)
+    view_with_review(card, runtime, None, TabFocus::default())
 }
 
 pub fn view_with_review<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     review: Option<&'a crate::pull_request_review::State>,
+    tab: TabFocus<'_>,
 ) -> Element<'a, RepositoryAction> {
     // File browsing lives in the sidebar tree, and the flat list exists only
     // for diff/change review. With nothing selected the card reports its
     // file-listing state instead of duplicating the tree as a second flat
     // browser: a loading or failed list must stay visible with its retry.
     let body = if runtime.selected.is_some() {
-        selected_file_view(card, runtime, review)
+        selected_file_view(card, runtime, review, tab)
     } else {
         match &runtime.files {
             FileListState::Loading => loading(),
@@ -210,6 +211,7 @@ pub fn selected_file_toolbar(
         runtime,
         None,
         &crate::shortcut_hints::EditorChords::default(),
+        TabFocus::default(),
     )
 }
 
@@ -220,8 +222,9 @@ pub fn selected_file_toolbar_with<'a>(
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, RepositoryAction>>,
     chords: &crate::shortcut_hints::EditorChords,
+    tab: TabFocus<'_>,
 ) -> Option<Element<'a, RepositoryAction>> {
-    selected_file_toolbar_mapped_with(card, runtime, trailing, chords, std::convert::identity)
+    selected_file_toolbar_mapped_with(card, runtime, trailing, chords, tab, std::convert::identity)
 }
 
 /// Compose shell actions into the file header while retaining the find strip
@@ -232,6 +235,7 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     runtime: &'a RepositoryRuntime,
     trailing: Option<Element<'a, M>>,
     chords: &crate::shortcut_hints::EditorChords,
+    tab: TabFocus<'_>,
     map: impl Fn(RepositoryAction) -> M + Clone + 'a,
 ) -> Option<Element<'a, M>> {
     let selected = runtime.selected.as_ref()?;
@@ -553,6 +557,22 @@ pub fn selected_file_toolbar_mapped_with<'a, M: 'a>(
     overflow.extend(controls.drain(primary_count..));
     overflow.extend(secondary);
     overflow.extend(language_choice(card, runtime));
+    // Tab doing something other than indenting is a mode the reader turned
+    // on, so it stays in sight while it lasts, out of the overflow, and
+    // pressing it turns it off.
+    if editing && editable && tab.moves {
+        controls.push(crate::interaction::tooltip(
+            widget::button::custom(crate::design::caption("Tab moves focus"))
+                .name("Tab moves focus")
+                .description("Press to make Tab indent again")
+                .class(crate::ui_controls::control_style(true, None))
+                .on_press(RepositoryAction::ToggleTabFocus { card }),
+            crate::interaction::TipBody::from("Make Tab indent again").shortcut(
+                tab.toggle
+                    .map(|chord| crate::interaction::KeyChord::new(chord.to_owned())),
+            ),
+        ));
+    }
     // A More that opens onto nothing would only look broken.
     if !overflow.is_empty() {
         let more = icon_button(Icon::More, "More file actions")
@@ -954,9 +974,10 @@ fn selected_file_view<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     review: Option<&'a crate::pull_request_review::State>,
+    tab: TabFocus<'_>,
 ) -> Element<'a, RepositoryAction> {
     match runtime.source_surface {
-        SourceSurface::Editor => editor_surface(card, runtime),
+        SourceSurface::Editor => editor_surface(card, runtime, tab),
         SourceSurface::Diff => diff_surface(card, runtime, review),
     }
 }
@@ -965,10 +986,11 @@ pub(super) fn local_file_error_detail(path: &Path, error: impl std::fmt::Display
     format!("{} on this device: {error}", path.display())
 }
 
-pub(super) fn editor_surface(
+pub(super) fn editor_surface<'a>(
     card: CardId,
-    runtime: &RepositoryRuntime,
-) -> Element<'_, RepositoryAction> {
+    runtime: &'a RepositoryRuntime,
+    tab: TabFocus<'_>,
+) -> Element<'a, RepositoryAction> {
     let content = match &runtime.document {
         DocumentState::None => information_state("No file selected", empty_file_hint(runtime)),
         // A Reload keeps the buffer it may replace on screen, as it was,
@@ -976,7 +998,7 @@ pub(super) fn editor_surface(
         // layout stay put rather than flashing through a spinner.
         DocumentState::Loading {
             predecessor: Some(document),
-        } => editable_document_view(card, runtime, document),
+        } => editable_document_view(card, runtime, document, tab),
         DocumentState::Loading { predecessor: None } => loading(),
         DocumentState::Failed { path, message } => {
             let name = path.file_name().unwrap_or(path.as_os_str());
@@ -986,7 +1008,7 @@ pub(super) fn editor_surface(
             )
         }
         DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
-        DocumentState::Editable(document) => editable_document_view(card, runtime, document),
+        DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
             image,
             file_bytes,
@@ -1762,13 +1784,60 @@ fn disk_comparison_view<'a>(
     widget::column::with_children([legend.into(), rows.into()]).into()
 }
 
+/// The line under a buffer the keyboard reached, saying how the keyboard
+/// leaves it, as a list's footer of key hints does: Tab indents here, so
+/// Escape comes first.
+fn tab_exit_hint<'a>(tab: TabFocus<'_>) -> Element<'a, RepositoryAction> {
+    use crate::interaction::{KeyChord, key_caps};
+    let hint = |parts: Vec<Element<'a, RepositoryAction>>| -> Element<'a, RepositoryAction> {
+        widget::row::with_children(parts)
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into()
+    };
+    let mut hints = vec![
+        hint(vec![
+            key_caps(&KeyChord::new("Tab")),
+            crate::design::caption("indents").into(),
+        ]),
+        hint(vec![
+            key_caps(&KeyChord::new("Escape")),
+            crate::design::caption("then").into(),
+            key_caps(&KeyChord::new("Tab")),
+            crate::design::caption("leaves the editor").into(),
+        ]),
+    ];
+    if let Some(chord) = tab.toggle {
+        hints.push(hint(vec![
+            key_caps(&KeyChord::new(chord).into_owned()),
+            crate::design::caption("makes Tab move focus").into(),
+        ]));
+    }
+    widget::container(
+        iced::widget::Row::with_children(hints)
+            .spacing(space::M)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(space::XS),
+    )
+    .padding([space::XXS, space::M])
+    .width(Length::Fill)
+    .into()
+}
+
 pub(super) fn editable_document_view<'a>(
     card: CardId,
     runtime: &'a RepositoryRuntime,
     document: &'a EditorDocument,
+    tab: TabFocus<'_>,
 ) -> Element<'a, RepositoryAction> {
-    let error_rows: Vec<Element<'a, RepositoryAction>> =
+    let mut error_rows: Vec<Element<'a, RepositoryAction>> =
         disk_notice(card, runtime, document).into_iter().collect();
+    // Tab indents here, so a reader who arrived by Tab learns how to go on.
+    if runtime.keyboard_focus && !tab.moves && !runtime.retains_reload_buffer() {
+        error_rows.push(tab_exit_hint(tab));
+    }
+    let tab_moves = tab.moves;
     let reading = runtime.retains_reload_buffer();
     let comparison = runtime.current_disk_comparison();
     let content: Element<'a, RepositoryAction> = if let Some(comparison) = comparison {
@@ -1973,6 +2042,16 @@ pub(super) fn editable_document_view<'a>(
             // Before `highlight_with`: `id` is only offered by the
             // not-yet-highlighted builder.
             .id(editor_focus_id(card))
+            .name(
+                document
+                    .path
+                    .file_name()
+                    .unwrap_or(document.path.as_os_str())
+                    .to_string_lossy(),
+            )
+            .description(tab.description())
+            .on_focus(move |change| RepositoryAction::EditorFocus { card, change })
+            .assumed_focus(runtime.keyboard_focus)
             .highlight_with::<crate::editor_highlight::Highlighter>(
                 crate::editor_highlight::Settings {
                     code: document.highlighter(runtime.syntax_theme, cosmic::theme::is_dark()),
@@ -2095,14 +2174,17 @@ pub(super) fn editable_document_view<'a>(
                         text_editor::Binding::Custom(RepositoryAction::Language { card, action })
                     })
                     // Tab indents rather than moving focus out of the
-                    // buffer, once a completion has not claimed it.
+                    // buffer, once a completion has not claimed it, unless
+                    // the reader asked for Tab to move focus.
                     .or_else(|| {
-                        text_editor::indentation_edit(&press).map(|edit| {
-                            text_editor::Binding::Custom(RepositoryAction::EditorAction {
-                                card,
-                                action: text_editor::Action::Edit(edit),
+                        text_editor::indentation_edit(&press)
+                            .filter(|_| !tab_moves)
+                            .map(|edit| {
+                                text_editor::Binding::Custom(RepositoryAction::EditorAction {
+                                    card,
+                                    action: text_editor::Action::Edit(edit),
+                                })
                             })
-                        })
                     })
                     .or_else(|| text_editor::default_bindings(press))
                     // The edit half of a Cut is refused during a Reload's

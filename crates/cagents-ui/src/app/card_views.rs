@@ -119,6 +119,7 @@ impl Cagents {
             &pane.runtime,
             Some(crate::ui_controls::toolbar_actions(review_controls)),
             &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
+            self.tab_focus(),
             Message::Repository,
         ) {
             main.push(toolbar);
@@ -140,8 +141,13 @@ impl Cagents {
         main.push(design::horizontal_rule());
         if review.selected().is_some() {
             main.push(
-                repository_widget::view_with_review(id, &pane.runtime, Some(review))
-                    .map(Message::Repository),
+                repository_widget::view_with_review(
+                    id,
+                    &pane.runtime,
+                    Some(review),
+                    self.tab_focus(),
+                )
+                .map(Message::Repository),
             );
         } else {
             let explain = self.review_explained_in_main_area(id, collapsed);
@@ -607,7 +613,9 @@ impl Cagents {
                 } else {
                     0.0
                 };
-                widget::container(repository_widget::view(id, runtime).map(Message::Repository))
+                let body = repository_widget::view_with_review(id, runtime, None, self.tab_focus())
+                    .map(Message::Repository);
+                widget::container(body)
                     .padding(Padding::ZERO.top(top))
                     .width(Length::Fill)
                     .height(Length::Fill)
@@ -1010,6 +1018,7 @@ impl Cagents {
                 runtime,
                 trailing,
                 &crate::shortcut_hints::EditorChords::workspace(&self.settings.keyboard_shortcuts),
+                self.tab_focus(),
                 Message::Repository,
             ) {
                 rows.push(toolbar);

@@ -1977,6 +1977,7 @@ fn shortcut_group(field: SettingsField) -> &'static str {
         | Action::OpenSettings
         | Action::OpenWorktrees
         | Action::OpenCandidates => "Navigation",
+        Action::ToggleTabFocus => "Editor",
         _ => "Panes",
     }
 }

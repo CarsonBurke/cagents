@@ -1346,6 +1346,7 @@ fn editor() -> Editor {
         restoring_session: false,
         saved_session: crate::preferences::Session::default(),
         sidebar_open: true,
+        tab_moves_focus: false,
         pending_save_as: HashMap::new(),
         opening_saved_notes: HashMap::new(),
         sidebar_transition: None,
@@ -7359,4 +7360,93 @@ fn external_links_route_through_shared_system_url_opener() {
     run_tasks_observing(&mut app, task, |_| {});
     assert_eq!(*opened.lock().unwrap(), vec![url]);
     assert_eq!(app.notice, None);
+}
+
+/// #7841: Escape gives up the keyboard in the standalone editor's buffer
+/// without losing its place in the Tab order, so Tab moves to the control
+/// after the buffer and Shift+Tab to the one before it, as in the
+/// workspace, rather than to either end of the window.
+#[test]
+fn escape_then_tab_moves_on_from_the_buffer() {
+    use cosmic::iced::advanced::clipboard;
+    use cosmic::iced::advanced::widget::{Id, Operation, operation::focusable};
+    use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+    use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
+
+    /// The Tab stops in order, and the focused one.
+    #[derive(Default)]
+    struct Stops {
+        order: Vec<Option<Id>>,
+        focused: Option<Id>,
+    }
+    impl Operation for Stops {
+        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+            operate(self);
+        }
+        fn focusable(
+            &mut self,
+            id: Option<&Id>,
+            _: Rectangle,
+            state: &mut dyn focusable::Focusable,
+        ) {
+            if state.is_focus_stop() || state.is_focused() {
+                self.order.push(id.cloned());
+            }
+            if state.is_focused() {
+                self.focused = id.cloned();
+            }
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    std::fs::write(root.join("notes.txt"), "alpha\n").unwrap();
+    let mut app = editor();
+    let id = open_git(&mut app, root, Some("notes.txt"), Vec::new());
+    file_loaded(&mut app, id, root, "notes.txt");
+    let buffer = cagents_ui_kit::repository_widget::editor_focus_id(id);
+    let mut renderer = cagents_ui_kit::ui_controls::accessibility_probe::headless_renderer();
+    for (modifiers, step) in [
+        (keyboard::Modifiers::empty(), 1),
+        (keyboard::Modifiers::SHIFT, -1),
+    ] {
+        let mut ui = UserInterface::build(
+            app.view(),
+            Size::new(1200.0, 800.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut focusable::focus::<()>(buffer.clone()));
+        let mut stops = Stops::default();
+        ui.operate(&renderer, &mut stops);
+        assert_eq!(
+            stops.focused.as_ref(),
+            Some(&buffer),
+            "the buffer took focus"
+        );
+        let at = stops
+            .order
+            .iter()
+            .position(|stop| stop.as_ref() == Some(&buffer))
+            .expect("the buffer is a Tab stop");
+        // Either end wraps, as the window's own traversal does.
+        let count = stops.order.len() as isize;
+        let expected = stops.order[(at as isize + step).rem_euclid(count) as usize].clone();
+        for event in [
+            named_key(keyboard::key::Named::Escape, keyboard::Modifiers::empty()),
+            named_key(keyboard::key::Named::Tab, modifiers),
+        ] {
+            let _ = ui.update(
+                &[Event::Keyboard(event)],
+                mouse::Cursor::Available(Point::new(1.0, 1.0)),
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+        }
+        let mut after = Stops::default();
+        ui.operate(&renderer, &mut after);
+        assert!(expected.is_some(), "{modifiers:?}: the next stop has an id");
+        assert_eq!(after.focused, expected, "{modifiers:?}");
+    }
 }
