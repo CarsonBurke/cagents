@@ -3025,9 +3025,11 @@ impl Cagents {
             return self.remove_chat_card(card, None).unwrap_or_else(Task::none);
         }
         if self.pane_transfer_pending(card) {
-            self.status = Some(TransientNotice::warning(
-                "This pane is moving to a channel. Wait for the move to finish before closing it.",
+            let notice = TransientNotice::warning(format!(
+                "{} is moving to a channel. Wait for the move to finish before closing it.",
+                self.pane_name(card)
             ));
+            self.report_close_kept(card, notice);
             return Task::none();
         }
         if matches!(

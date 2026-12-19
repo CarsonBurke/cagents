@@ -1967,7 +1967,11 @@ fn rejected_paste_keeps_the_actual_app_surface_proof_output_and_next_control() {
     assert!(app.ended_terminal(card).is_none());
     assert!(app.notices.entries.iter().any(|entry| {
         entry.notice.severity == NoticeSeverity::Warning
-            && entry.notice.message.contains("input queue is full")
+            && entry
+                .notice
+                .details
+                .as_deref()
+                .is_some_and(|details| details.contains("input queue is full"))
             && entry.notice.message.contains("try again")
     }));
     // New output is delivered by this same open socket after the refused
@@ -2055,28 +2059,29 @@ fn delayed_input_rejection_cannot_replace_a_newer_fatal_or_completed_terminal_ou
         drop(app.update(Message::TerminalWake { card, generation }));
         if completed {
             assert!(app.ended_terminal(card).is_some());
-            assert!(
-                app.notices
-                    .entries
-                    .iter()
-                    .any(|entry| entry.notice.severity == NoticeSeverity::Error
-                        && entry.notice.message == "terminal exited with status 7")
-            );
+            assert!(app.notices.entries.iter().any(|entry| {
+                entry.notice.severity == NoticeSeverity::Error
+                    && entry
+                        .notice
+                        .message
+                        .contains("exited with an error (status 7)")
+            }));
         } else {
             assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
-            assert!(
-                app.notices
-                    .entries
-                    .iter()
-                    .any(|entry| entry.notice.severity == NoticeSeverity::Error
-                        && entry.notice.message.contains("fixture fatal outcome"))
-            );
+            assert!(app.notices.entries.iter().any(|entry| {
+                entry.notice.severity == NoticeSeverity::Error
+                    && entry
+                        .notice
+                        .details
+                        .as_deref()
+                        .is_some_and(|details| details.contains("fixture fatal outcome"))
+            }));
         }
         assert!(
             !app.notices
                 .entries
                 .iter()
-                .any(|entry| entry.notice.message.starts_with("Terminal input rejected"))
+                .any(|entry| entry.notice.message.contains("couldn't take that input"))
         );
     }
 }
@@ -2123,8 +2128,13 @@ fn input_notice_preserves_the_actual_live_app_original_and_next_input() {
                 && surface.host_proof() == Some(proof.clone())
     ));
     assert!(app.ended_terminal(card).is_none());
+    // Said in plain words, naming the pane, with the terminal's own report as
+    // the details.
     assert!(app.notices.entries.iter().any(|entry| {
-        entry.notice.severity == NoticeSeverity::Warning && entry.notice.message == MESSAGE
+        entry.notice.severity == NoticeSeverity::Warning
+            && entry.notice.message.starts_with("Ctrl+C discarded input ")
+            && entry.notice.details.as_deref() == Some(MESSAGE)
+            && entry.notice.key == Some(NoticeKey::Terminal(card))
     }));
     // A different output generation and a new user interrupt still use the
     // original open connection; the accepted prefix must never be replayed.
@@ -2229,23 +2239,27 @@ fn late_input_notice_cannot_replace_a_fatal_or_completed_original() {
             assert!(app.ended_terminal(card).is_some());
             assert!(app.notices.entries.iter().any(|entry| {
                 entry.notice.severity == NoticeSeverity::Error
-                    && entry.notice.message == "terminal exited with status 7"
+                    && entry
+                        .notice
+                        .message
+                        .contains("exited with an error (status 7)")
             }));
         } else {
             assert!(matches!(app.cards.get(&card), Some(CardRuntime::Failed(_))));
             assert!(app.notices.entries.iter().any(|entry| {
                 entry.notice.severity == NoticeSeverity::Error
-                    && entry
-                        .notice
-                        .message
-                        .contains("Previously sent input was preserved")
+                    && entry.notice.details.as_deref().is_some_and(|details| {
+                        details.contains("Previously sent input was preserved")
+                    })
             }));
         }
         assert!(!app.notices.entries.iter().any(|entry| {
             entry
                 .notice
-                .message
-                .contains("late notice must not replace")
+                .details
+                .as_deref()
+                .is_some_and(|details| details.contains("late notice must not replace"))
+                || entry.notice.message.starts_with("Ctrl+C discarded")
         }));
     }
 }
@@ -2446,13 +2460,14 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
         );
         assert_eq!(app.terminal_recovery.recovery_attempts, recovery_attempts);
         assert_eq!(app.terminal_close_state.uncertain_proofs, uncertain);
-        assert!(
-            app.notices
-                .entries
-                .iter()
-                .any(|entry| entry.notice.severity == NoticeSeverity::Warning
-                    && entry.notice.message.contains("this input was not sent"))
-        );
+        assert!(app.notices.entries.iter().any(|entry| {
+            entry.notice.severity == NoticeSeverity::Warning
+                && entry
+                    .notice
+                    .details
+                    .as_deref()
+                    .is_some_and(|details| details.contains("this input was not sent"))
+        }));
         apply(
             &mut app,
             card,
@@ -2473,13 +2488,13 @@ fn refused_key_before_completion_keeps_the_actual_app_surface_and_exit_status() 
             if surface.terminal_id() == peer.handle.terminal_id() && surface.host_proof() == Some(proof.clone()))
         );
         assert_eq!(*app.residency(card), Residency::Hibernated);
-        assert!(
-            app.notices
-                .entries
-                .iter()
-                .any(|entry| entry.notice.severity == NoticeSeverity::Error
-                    && entry.notice.message == "terminal exited with status 23")
-        );
+        assert!(app.notices.entries.iter().any(|entry| {
+            entry.notice.severity == NoticeSeverity::Error
+                && entry
+                    .notice
+                    .message
+                    .contains("exited with an error (status 23)")
+        }));
         observed.extend(peer.observed.try_iter());
         assert_eq!(
             observed
@@ -2518,14 +2533,15 @@ fn worker_closed_wording_in_a_real_wire_error_remains_fatal() {
         entry.notice.severity == NoticeSeverity::Error
             && entry
                 .notice
-                .message
-                .contains("the terminal worker has closed")
+                .details
+                .as_deref()
+                .is_some_and(|details| details.contains("the terminal worker has closed"))
     }));
     assert!(
         !app.notices
             .entries
             .iter()
-            .any(|entry| entry.notice.message.contains("Terminal input rejected"))
+            .any(|entry| entry.notice.message.contains("couldn't take that input"))
     );
 }
 

@@ -417,7 +417,7 @@ impl Cagents {
         let mut tasks = Vec::new();
         match result {
             Ok(started) => {
-                self.resolve_notice(NoticeKey::TerminalStart(card));
+                self.resolve_terminal_notices(card);
                 let unsaved = started.save_failure.is_some();
                 if let Some(failure) = started.save_failure {
                     self.record_terminal_save_failure(card, failure);

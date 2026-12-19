@@ -95,6 +95,13 @@ pub(super) enum NoticeKey {
     ChatReturn(CardId),
     /// Closing this chat, which the daemon refused.
     ChatClose(CardId),
+    /// Closing this pane, which kept it open. A later Close replaces the
+    /// report, and the pane closing withdraws it.
+    CloseKept(CardId),
+    /// What the terminal running in this pane reported, or a command sent to
+    /// it that it refused. The pane closing, or its terminal starting or
+    /// reconnecting, withdraws it.
+    Terminal(CardId),
     /// Finding the integrated browser, which the last check could not.
     #[cfg(target_os = "linux")]
     BrowserUnavailable,

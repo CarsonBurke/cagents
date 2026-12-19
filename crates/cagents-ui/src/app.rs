@@ -116,6 +116,7 @@ use streams::*;
 use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
+use terminal_notices::TerminalRequest;
 pub(crate) use window_state::Bootstrap;
 use window_state::*;
 pub use window_state::{PullRequestDialog, SettingsSaved, Startup};
@@ -170,6 +171,7 @@ mod terminal_close;
 mod terminal_end_ui;
 mod terminal_failure;
 mod terminal_ids;
+mod terminal_notices;
 #[cfg(test)]
 mod terminal_output_tests;
 mod terminal_rejoin;

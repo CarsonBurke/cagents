@@ -707,9 +707,9 @@ mod tests {
                     "x".repeat(crate::terminal_ipc::MAX_INPUT_BYTES) + "\n"
                 };
                 let expected = if full {
-                    crate::terminal::TerminalSendError::Full.to_string()
+                    crate::terminal::TerminalSendError::Full
                 } else {
-                    crate::terminal::TerminalSendError::PasteTooLarge(text.len()).to_string()
+                    crate::terminal::TerminalSendError::PasteTooLarge(text.len())
                 };
                 let task = app.handle_terminal_find(Action::Paste(card, text));
                 let task = if confirmed {
@@ -729,15 +729,18 @@ mod tests {
                             iced::runtime::Action::Output(cosmic::Action::App(
                                 Message::TerminalError {
                                     card: target,
-                                    message,
+                                    request,
+                                    error,
                                 },
                             )) => {
                                 assert_eq!(target, card);
-                                assert_eq!(message, expected);
+                                assert_eq!(request, TerminalRequest::Paste);
+                                assert_eq!(error, expected);
                                 notices += 1;
                                 drop(app.update(Message::TerminalError {
                                     card: target,
-                                    message,
+                                    request,
+                                    error,
                                 }));
                             }
                             iced::runtime::Action::Widget(operation) => {
@@ -769,12 +772,12 @@ mod tests {
                     matches!(app.cards.get(&card), Some(CardRuntime::Terminal(current))
                     if current.terminal_id() == terminal)
                 );
-                assert!(
-                    app.notices
-                        .entries
-                        .iter()
-                        .any(|entry| entry.notice.message == expected)
-                );
+                // Named for its pane, with the refusal itself as details.
+                assert!(app.notices.entries.iter().any(|entry| {
+                    entry.notice.key == Some(NoticeKey::Terminal(card))
+                        && entry.notice.message.starts_with("Couldn't paste into ")
+                        && entry.notice.details == Some(expected.to_string())
+                }));
                 assert!(app.ended_terminal(card).is_none());
                 surface.stop_for_test();
             }
@@ -1185,7 +1188,8 @@ impl Cagents {
             Ok(()) => Task::none(),
             Err(error) => cosmic::task::message(Message::TerminalError {
                 card,
-                message: error.to_string(),
+                request: TerminalRequest::Paste,
+                error,
             }),
         }
     }
@@ -1226,7 +1230,8 @@ impl Cagents {
                 if let Err(error) = result {
                     error_notice = cosmic::task::message(Message::TerminalError {
                         card: *card,
-                        message: error.to_string(),
+                        request: TerminalRequest::Paste,
+                        error,
                     });
                 }
             }
@@ -1326,7 +1331,8 @@ impl Cagents {
                     find.pending_copy = None;
                     return cosmic::task::message(Message::TerminalError {
                         card,
-                        message: error.to_string(),
+                        request: TerminalRequest::CopySelection,
+                        error,
                     });
                 }
                 find.pending_copy = Some(PendingCopy { request, intent });
@@ -1410,7 +1416,8 @@ impl Cagents {
                 focus,
                 cosmic::task::message(Message::TerminalError {
                     card,
-                    message: error.to_string(),
+                    request: TerminalRequest::Search,
+                    error,
                 }),
             ]);
         }

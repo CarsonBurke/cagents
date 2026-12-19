@@ -134,9 +134,11 @@ pub enum Message {
         card: CardId,
         generation: u64,
     },
+    /// A command for `card`'s terminal that it refused before it took effect.
     TerminalError {
         card: CardId,
-        message: String,
+        request: terminal_notices::TerminalRequest,
+        error: crate::terminal::TerminalSendError,
     },
     /// Files or text dropped on a terminal pane.
     TerminalDropped {

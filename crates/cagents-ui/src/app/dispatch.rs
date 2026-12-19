@@ -513,8 +513,12 @@ impl Cagents {
                 }
                 task
             }
-            Message::TerminalError { card: _, message } => {
-                self.status = Some(TransientNotice::error(message));
+            Message::TerminalError {
+                card,
+                request,
+                error,
+            } => {
+                self.report_terminal_request_failure(card, request, error);
                 Task::none()
             }
             Message::TerminalDropped { card, payload, input } => {

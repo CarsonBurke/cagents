@@ -1086,11 +1086,22 @@ fn a_pane_that_refuses_its_turn_does_not_strand_the_queue() {
     assert!(!app.pane_close_owned(moving));
     assert!(app.pane_close_owned(next), "the next pane got its turn");
     assert!(app.terminal_close_state.queued.is_empty());
-    assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|notice| notice.message.starts_with("A pane was kept"))
-    );
+    // Its own reason stands, under its key, in place of a generic report.
+    let reasons = app
+        .status
+        .iter()
+        .chain(app.notices.entries.iter().map(|entry| &entry.notice))
+        .filter(|notice| notice.key == Some(NoticeKey::CloseKept(moving)))
+        .collect::<Vec<_>>();
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].message.contains("is moving to a channel"));
+    // Closing it withdraws the report.
+    app.report_status_notice();
+    Arc::make_mut(&mut app.durable)
+        .cards
+        .retain(|state| state.id != moving);
+    app.resolve_card_notices();
+    assert!(!app.notice_stands(NoticeKey::CloseKept(moving)));
 }
 
 /// Not every owner reports back: a retained chat's close can fail, or find
