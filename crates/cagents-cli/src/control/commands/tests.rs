@@ -526,7 +526,7 @@ fn a_hosted_command_wait_returns_the_childs_message_and_acknowledges_it() {
     });
     let context = ServiceRequestContext {
         authority,
-        person_in_shell: false,
+        person_in_shell: Some(false),
     };
     let mut client = Connection {
         client: Some(ControlClient::from_stream(stream).unwrap()),

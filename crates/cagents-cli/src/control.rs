@@ -2662,22 +2662,26 @@ fn limit_reached(
 
 /// Asks the local daemon (without autostarting it) whether this CLI process
 /// runs directly inside an interactive shell the person opened (#7871). Any
-/// connection or handshake failure fails closed (`false`).
+/// missing/malformed authority, absent daemon lease, or connection/handshake
+/// failure fails closed (`false`) without touching an unserved socket.
 fn caller_is_person_in_shell() -> bool {
-    static STANDING: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STANDING.get_or_init(|| {
-        if std::env::var_os(cagents::agent_execution::AUTHORITY_ENV).is_none() {
-            return false;
-        }
-        let Ok(paths) = cagents::daemon::RuntimePaths::discover() else {
-            return false;
-        };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let Ok(client) = ControlClient::connect_before(&paths.socket, deadline) else {
-            return false;
-        };
-        client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
-    })
+    let valid_authority = std::env::var_os(cagents::agent_execution::AUTHORITY_ENV)
+        .and_then(|value| value.into_string().ok())
+        .is_some_and(|value| !value.is_empty());
+    if !valid_authority {
+        return false;
+    }
+    let Ok(paths) = cagents::daemon::RuntimePaths::discover() else {
+        return false;
+    };
+    if !cagents::daemon::HostLease::is_held(&paths).unwrap_or(false) {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let Ok(client) = ControlClient::connect_before(&paths.socket, deadline) else {
+        return false;
+    };
+    client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding)
 }
 
 /// The authority to present to the active daemon: when a command runs from the
@@ -2696,13 +2700,17 @@ fn effective_authority() -> Authority {
 #[derive(Clone)]
 struct ServiceRequestContext {
     authority: Authority,
-    person_in_shell: bool,
+    person_in_shell: Option<bool>,
 }
 
 impl ServiceRequestContext {
     fn capture() -> Self {
-        let person_in_shell = caller_is_person_in_shell();
-        let authority = if cagents::device::is_remote() && person_in_shell {
+        let person_in_shell = if cagents::device::is_remote() {
+            Some(caller_is_person_in_shell())
+        } else {
+            None
+        };
+        let authority = if person_in_shell == Some(true) {
             Authority::default()
         } else {
             Authority::from_environment()
@@ -2719,8 +2727,13 @@ impl ServiceRequestContext {
 
     /// True when the caller carries a hosted session token and is NOT confirmed
     /// by the local daemon as the person typing in their own interactive shell.
+    /// Probes standing lazily only when a command actually hits a user-only
+    /// CLI gate so ordinary requests never open an extra connection.
     fn hosted_agent(&self) -> bool {
-        self.scoped() && !self.person_in_shell
+        self.scoped()
+            && !self
+                .person_in_shell
+                .unwrap_or_else(caller_is_person_in_shell)
     }
 
     fn connect(&self) -> Result<ControlClient, AppError> {

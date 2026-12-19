@@ -793,14 +793,14 @@ fn init_setup_repo(root: &Path) -> (PathBuf, PathBuf) {
 fn local_user_context() -> ServiceRequestContext {
     ServiceRequestContext {
         authority: Authority::default(),
-        person_in_shell: false,
+        person_in_shell: Some(false),
     }
 }
 
 fn hosted_agent_context() -> ServiceRequestContext {
     ServiceRequestContext {
         authority: Authority::session("test-token".into()),
-        person_in_shell: false,
+        person_in_shell: Some(false),
     }
 }
 

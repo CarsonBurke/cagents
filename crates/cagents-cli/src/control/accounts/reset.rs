@@ -52,10 +52,10 @@ pub(super) fn execute(
     let now = i64::try_from(report.sampled_at / 1000).unwrap_or(i64::MAX);
     let selection =
         prepare_selection(resets, scope.as_deref(), reset_id.as_deref(), recovery, now)?;
-    require_verified_hosted_scope(
-        &selection,
-        authority.token().is_some() && !caller_is_person_in_shell(),
-    )?;
+    let hosted_agent = authority.token().is_some()
+        && (cagents::device::is_remote()
+            || !client.supports(cagents::terminal_ipc::capabilities::Capability::PersonStanding));
+    require_verified_hosted_scope(&selection, hosted_agent)?;
     let name = super::display_name(info);
     let shown = format!(
         "{} {}",
