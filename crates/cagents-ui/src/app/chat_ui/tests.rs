@@ -39124,3 +39124,78 @@ fn stale_pagination_edge_error_from_older_daemon_clears_state_without_showing_an
     );
     assert_eq!(runtime.page_request, None);
 }
+
+#[test]
+fn chat_discard_clears_all_per_card_side_tables_without_touching_siblings() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let gone = CardId::new();
+    let keep = CardId::new();
+    let gone_target = Target {
+        card: gone,
+        generation: 1,
+    };
+    let keep_target = Target {
+        card: keep,
+        generation: 2,
+    };
+
+    for (card, target) in [(gone, gone_target), (keep, keep_target)] {
+        app.chat_ui
+            .channel_names
+            .insert(target, ChannelNameObservation::default());
+        app.chat_ui.opening_names.insert(
+            (card, "session-1".into()),
+            opening_name::ReadState::Settled(Some("Title".into())),
+        );
+        app.chat_ui.folded_queues.insert(target);
+        app.chat_ui.admission_holds.insert(card);
+        app.chat_ui.view_refusals.insert(card);
+        app.chat_ui.default_chats.insert(card);
+        app.chat_ui.peer_started.insert(card, TerminalId::new());
+        app.chat_ui.fresh_offers.insert(card);
+        app.chat_ui.capacity_offers.insert(card);
+        app.chat_ui.removed_accounts.insert(card);
+        app.chat_ui.resuming_on_attach.insert(card, 1);
+        app.chat_ui.drafts.insert(card, "unsent".into());
+        app.chat_ui.started_elsewhere.insert(card);
+    }
+
+    app.chat_discard(gone);
+
+    assert!(!app.chat_ui.channel_names.contains_key(&gone_target));
+    assert!(
+        !app.chat_ui
+            .opening_names
+            .contains_key(&(gone, "session-1".into()))
+    );
+    assert!(!app.chat_ui.folded_queues.contains(&gone_target));
+    assert!(!app.chat_ui.admission_holds.contains(&gone));
+    assert!(!app.chat_ui.view_refusals.contains(&gone));
+    assert!(!app.chat_ui.default_chats.contains(&gone));
+    assert!(!app.chat_ui.peer_started.contains_key(&gone));
+    assert!(!app.chat_ui.fresh_offers.contains(&gone));
+    assert!(!app.chat_ui.capacity_offers.contains(&gone));
+    assert!(!app.chat_ui.removed_accounts.contains(&gone));
+    assert!(!app.chat_ui.resuming_on_attach.contains_key(&gone));
+    assert!(!app.chat_ui.drafts.contains_key(&gone));
+    assert!(!app.chat_ui.started_elsewhere.contains(&gone));
+
+    // Sibling card entries remain untouched.
+    assert!(app.chat_ui.channel_names.contains_key(&keep_target));
+    assert!(
+        app.chat_ui
+            .opening_names
+            .contains_key(&(keep, "session-1".into()))
+    );
+    assert!(app.chat_ui.folded_queues.contains(&keep_target));
+    assert!(app.chat_ui.admission_holds.contains(&keep));
+    assert!(app.chat_ui.view_refusals.contains(&keep));
+    assert!(app.chat_ui.default_chats.contains(&keep));
+    assert!(app.chat_ui.peer_started.contains_key(&keep));
+    assert!(app.chat_ui.fresh_offers.contains(&keep));
+    assert!(app.chat_ui.capacity_offers.contains(&keep));
+    assert!(app.chat_ui.removed_accounts.contains(&keep));
+    assert!(app.chat_ui.resuming_on_attach.contains_key(&keep));
+    assert!(app.chat_ui.drafts.contains_key(&keep));
+    assert!(app.chat_ui.started_elsewhere.contains(&keep));
+}

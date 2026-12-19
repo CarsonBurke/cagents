@@ -2123,19 +2123,7 @@ impl Cagents {
         }
         self.chat_forget(card);
         self.forget_saved_chat_draft(card);
-        self.chat_ui.draft_models.remove(&card);
-        self.chat_ui.held_for_start.remove(&card);
-        self.chat_ui.held_for_update.remove(&card);
-        self.chat_ui.resuming_on_attach.remove(&card);
-        self.chat_ui.waiting.remove(&card);
-        self.chat_ui.restored_queues.remove(&card);
-        self.chat_ui.restored_draft_queues.remove(&card);
-        self.chat_ui.confirmed_losses.remove(&card);
-        self.chat_ui.parked.remove(&card);
-        self.chat_ui.fresh_offers.remove(&card);
-        self.chat_ui.blocked_starts.remove(&card);
-        self.chat_ui.blocked_details.remove(&card);
-        self.clear_chat_account_recovery(card);
+        self.chat_ui.discard_card_entries(card);
     }
     pub(in crate::app) fn chat_capacity_guidance(&self, card: CardId) -> Option<&'static str> {
         (self.chat_ui.capacity_offers.contains(&card)

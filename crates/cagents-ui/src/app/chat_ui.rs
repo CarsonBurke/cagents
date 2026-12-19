@@ -1255,6 +1255,105 @@ impl State {
         state
     }
 
+    /// Clears every per-card side table owned directly by `State` when `card`
+    /// is tombstoned via [`Cagents::chat_discard`].
+    ///
+    /// Destructuring `self` exhaustively forces any new field added to
+    /// `chat_ui::State` to make an explicit teardown decision instead of
+    /// silently leaking entries for closed cards.
+    pub(super) fn discard_card_entries(&mut self, card: CardId) {
+        let Self {
+            channel_names,
+            opening_names,
+            admission_holds,
+            view_refusals,
+            default_chats,
+            peer_started,
+            draft_models,
+            held_for_start,
+            held_for_update,
+            resuming_on_attach,
+            waiting,
+            restored_queues,
+            restored_draft_queues,
+            confirmed_losses,
+            parked,
+            fresh_offers,
+            blocked_starts,
+            blocked_details,
+            folded_queues,
+            removed_accounts,
+            restorable_accounts,
+            // Handled by `chat_forget`, `forget_saved_chat_draft`, and the
+            // phase/abandonment transition in `chat_discard`:
+            phases: _,
+            reopening_checkpoints: _,
+            draft_checkpoints: _,
+            routing_sends: _,
+            explicit_starts: _,
+            first_send_rollbacks: _,
+            drafts: _,
+            draft_attachments: _,
+            recovered_draft_selections: _,
+            completed_queues: _,
+            sending_on_close: _,
+            draft_deliveries: _,
+            started_elsewhere: _,
+            capacity_offers: _,
+            fresh_starts: _,
+            deferred_pane_resumes: _,
+            // Intentionally outlive card tombstoning (in-flight stops, return
+            // guards, cross-card queue recovery checkpoints, or window-wide state):
+            image_dialog: _,
+            sender: _,
+            receiver: _,
+            generation: _,
+            reopening_deadline: _,
+            abandoned: _,
+            retiring: _,
+            background_closes: _,
+            stops_resumed: _,
+            chat_close_acknowledgements_pending: _,
+            close_refused: _,
+            refusals_to_show: _,
+            stopped_closes: _,
+            returns_to_remove: _,
+            returns_await_removal: _,
+            hidden_returns: _,
+            pending_queue_checkpoints: _,
+            update_recovery: _,
+            reattach: _,
+            held_workspace_transitions: _,
+            held_workspace_forks: _,
+            held_background_reopens: _,
+            rejected_draft_models: _,
+            copied_images: _,
+            dictation: _,
+        } = self;
+
+        channel_names.retain(|target, _| target.card != card);
+        opening_names.retain(|(entry_card, _), _| *entry_card != card);
+        folded_queues.retain(|target| target.card != card);
+        admission_holds.remove(&card);
+        view_refusals.remove(&card);
+        default_chats.remove(&card);
+        peer_started.remove(&card);
+        draft_models.remove(&card);
+        held_for_start.remove(&card);
+        held_for_update.remove(&card);
+        resuming_on_attach.remove(&card);
+        waiting.remove(&card);
+        restored_queues.remove(&card);
+        restored_draft_queues.remove(&card);
+        confirmed_losses.remove(&card);
+        parked.remove(&card);
+        fresh_offers.remove(&card);
+        blocked_starts.remove(&card);
+        blocked_details.remove(&card);
+        removed_accounts.remove(&card);
+        restorable_accounts.remove(&card);
+    }
+
     #[cfg(test)]
     pub(super) fn with_drafts(drafts: HashMap<CardId, String>) -> Self {
         Self {
