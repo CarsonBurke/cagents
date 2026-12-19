@@ -422,37 +422,61 @@ impl Cagents {
         self.palette.is_open() || self.chrome_ui.is_renaming()
     }
 
+    /// Focus target for the highest-precedence currently open modal in
+    /// [`ModalLayer::ALL`], used when closing a stacked modal to restore
+    /// keyboard focus to whichever modal is actually painted on top beneath it.
     pub(super) fn nested_modal_focus_target(&self) -> Option<widget::Id> {
-        if self.automation_ui.draft_dialog_open() {
-            return Some(crate::automation_ui::draft_dialog_focus_id());
-        }
-        if self.resume_ui.open {
-            return Some(resume_ui::focus_id());
-        }
-        if let Some(dialog) = &self.sidebar_selection_ui.dialog {
-            Some(dialog.focus_target())
-        } else if let Some(dialog) = &self.candidates_selection_ui.dialog {
-            Some(dialog.focus_target())
-        } else if self.sidebar_state.pending_discard().is_some() {
-            Some(
+        let top = self.top_modal()?;
+        self.modal_focus_target(top)
+    }
+
+    fn modal_focus_target(&self, layer: ModalLayer) -> Option<widget::Id> {
+        match layer {
+            ModalLayer::AutomationApproval
+            | ModalLayer::TransientWorkClose
+            | ModalLayer::Device
+            | ModalLayer::ChatImageGallery
+            | ModalLayer::TerminalPaste
+            | ModalLayer::SessionRecovery
+            | ModalLayer::DaemonHealth
+            | ModalLayer::UpdateConfirmation
+            | ModalLayer::DirtyRepositoryClose => None,
+            ModalLayer::AutomationDraft => Some(crate::automation_ui::draft_dialog_focus_id()),
+            #[cfg(target_os = "linux")]
+            ModalLayer::BrowserImport => Some(widget::Id::new("dialog.browser-import.cancel")),
+            ModalLayer::ChatClose => Some(widget::Id::new("dialog.chat-close.cancel")),
+            ModalLayer::TerminalClose => Some(widget::Id::new("dialog.terminal-close.cancel")),
+            ModalLayer::SettingsResetConfirm => {
+                Some(dialog_ui::Question::ResetSettings.initial_focus(
+                    widget::Id::new("dialog.reset-settings.cancel"),
+                    widget::Id::new("dialog.reset-settings.confirm"),
+                ))
+            }
+            ModalLayer::SidebarDiscard => Some(
                 dialog_ui::Question::DiscardChanges
                     .initial_focus(sidebar::discard_cancel_id(), sidebar::discard_confirm_id()),
-            )
-        } else if self.sidebar_state.pending_git_confirmation().is_some() {
-            Some(dialog_ui::Question::ConfirmGitCommand.initial_focus(
-                sidebar::git_confirmation_cancel_id(),
-                sidebar::git_confirmation_confirm_id(),
-            ))
-        } else if self.project_ui.modal_open() {
-            Some(self.project_ui.focus_target())
-        } else if self.channel_ui.modal_open() {
-            Some(channel_ui::State::focus_target())
-        } else if self.worktree_dialog.is_some() {
-            Some(worktree_dialog_focus_id())
-        } else if self.pull_request_dialog.is_some() {
-            Some(pull_request_dialog_focus_id())
-        } else {
-            None
+            ),
+            ModalLayer::SidebarGitConfirmation => {
+                Some(dialog_ui::Question::ConfirmGitCommand.initial_focus(
+                    sidebar::git_confirmation_cancel_id(),
+                    sidebar::git_confirmation_confirm_id(),
+                ))
+            }
+            ModalLayer::SidebarSelection => self
+                .sidebar_selection_ui
+                .dialog
+                .as_ref()
+                .map(|dialog| dialog.focus_target()),
+            ModalLayer::CandidatesSelection => self
+                .candidates_selection_ui
+                .dialog
+                .as_ref()
+                .map(|dialog| dialog.focus_target()),
+            ModalLayer::Project => Some(self.project_ui.focus_target()),
+            ModalLayer::Channel => Some(channel_ui::State::focus_target()),
+            ModalLayer::Worktree => Some(worktree_dialog_focus_id()),
+            ModalLayer::Resume => Some(resume_ui::focus_id()),
+            ModalLayer::PullRequest => Some(pull_request_dialog_focus_id()),
         }
     }
 
@@ -1002,5 +1026,53 @@ mod tests {
         assert!(app.dismiss_top_modal_on_escape(false).is_some());
         assert!(!app.resume_ui.open);
         assert_eq!(app.top_modal(), None);
+    }
+
+    #[test]
+    fn nested_modal_focus_target_follows_modal_layer_mount_precedence() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+
+        // Worktree is painted above Resume in ModalLayer::ALL, so when both are
+        // open, focus restoration must land on Worktree rather than Resume.
+        app.resume_ui.open = true;
+        app.worktree_dialog = Some(WorktreeDialog::new(
+            ProjectId::new(),
+            PathBuf::from("/repo"),
+            WorktreeDraft {
+                base: "main".into(),
+                destination: "/worktrees".into(),
+                ..WorktreeDraft::default()
+            },
+        ));
+        assert_eq!(
+            app.nested_modal_focus_target().unwrap().to_string(),
+            worktree_dialog_focus_id().to_string()
+        );
+
+        // SettingsResetConfirm sits above Worktree and receives focus when open.
+        app.settings_reset_confirm = true;
+        assert_eq!(
+            app.nested_modal_focus_target().unwrap().to_string(),
+            dialog_ui::Question::ResetSettings
+                .initial_focus(
+                    widget::Id::new("dialog.reset-settings.cancel"),
+                    widget::Id::new("dialog.reset-settings.confirm"),
+                )
+                .to_string()
+        );
+
+        // Closing SettingsResetConfirm returns focus to Worktree, then Resume.
+        app.settings_reset_confirm = false;
+        assert_eq!(
+            app.nested_modal_focus_target().unwrap().to_string(),
+            worktree_dialog_focus_id().to_string()
+        );
+        app.worktree_dialog = None;
+        assert_eq!(
+            app.nested_modal_focus_target().unwrap().to_string(),
+            resume_ui::focus_id().to_string()
+        );
+        app.resume_ui.open = false;
+        assert!(app.nested_modal_focus_target().is_none());
     }
 }
