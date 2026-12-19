@@ -1749,7 +1749,9 @@ impl HostState {
         for id in settled {
             update.promotions.remove(&id);
         }
-        Ok(update.promotions.is_empty())
+        let empty = update.promotions.is_empty();
+        self.sync_parked_update_lifecycle();
+        Ok(empty)
     }
 
     pub(in crate::host) fn parked_terminal_results(
@@ -1800,6 +1802,7 @@ impl HostState {
 
     pub(in crate::host) fn end_parked_update(&mut self) {
         self.parked_update.take();
+        self.sync_parked_update_lifecycle();
     }
 }
 
@@ -1845,7 +1848,7 @@ pub(in crate::host) fn stage_installed_carried_terminals(
     {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         state.enable_holder_recovery();
-        state.parked_update = Some(ParkedUpdate {
+        state.set_parked_update(ParkedUpdate {
             expected,
             promotions: BTreeMap::new(),
         });

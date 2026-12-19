@@ -235,7 +235,7 @@ fn startup_state_is_answered_while_startup_recovery_refuses_other_requests() {
 fn local_startup_reports_ready_only_after_public_selection() {
     let host = Arc::new(HostLock::new(test_host()));
     let mut state = host.lock().unwrap();
-    state.publishing_startup = true;
+    state.set_publishing_startup(true);
     assert_eq!(
         state.startup_state_before_publication(),
         StartupState::Ready
@@ -257,17 +257,69 @@ fn local_startup_reports_ready_only_after_public_selection() {
         crate::terminal_ipc::ProtocolErrorCode::TerminalUnavailable
     );
     let mut state = host.lock().unwrap();
-    state.publishing_startup = false;
+    state.set_publishing_startup(false);
     assert_eq!(state.startup_state(), StartupState::Ready);
     assert!(!state.startup_blocks_shutdown());
-    state.publishing_startup = true;
+    state.set_publishing_startup(true);
     state.retain_startup_recovery("Original work remains retained".into());
     let retained = StartupState::Retained {
         detail: "Original work remains retained".into(),
     };
     assert_eq!(state.startup_state(), retained);
-    state.publishing_startup = false;
+    state.set_publishing_startup(false);
     assert_eq!(state.startup_state(), retained);
+}
+
+#[test]
+fn startup_state_daemon_status_and_recovery_admission_do_not_block_on_host_mutex() {
+    use crate::terminal_ipc::{ClientRequest, ServerResponse, ShutdownState};
+
+    let host = Arc::new(HostLock::new(test_host()));
+    let client = 1;
+    host.lock().unwrap().register_client(client);
+
+    // Hold HostMutex<HostState> while serving StartupState, DaemonStatus, and
+    // recovery_admission::admit in steady state.
+    let mut guard = host.lock().unwrap();
+    assert_eq!(host.startup_state(), StartupState::Ready);
+    assert_eq!(host.shutdown_state(), ShutdownState::Running);
+    crate::host::recovery_admission::admit(&host, &ClientRequest::ChatCapacitySet { limit: 4 })
+        .expect("steady-state recovery admission must not acquire HostMutex");
+
+    let (startup_resp, _, _) =
+        crate::host::client::process_request(&host, client, ClientRequest::StartupState)
+            .expect("StartupState must not acquire HostMutex");
+    assert_eq!(
+        startup_resp,
+        ServerResponse::StartupState(StartupState::Ready)
+    );
+
+    let (status_resp, _, _) =
+        crate::host::client::process_request(&host, client, ClientRequest::DaemonStatus)
+            .expect("DaemonStatus must not acquire HostMutex");
+    let ServerResponse::DaemonStatus(status) = status_resp else {
+        panic!("expected DaemonStatus response");
+    };
+    assert_eq!(status.startup, StartupState::Ready);
+    assert_eq!(status.shutdown, Some(ShutdownState::Running));
+
+    // Mutate lifecycle under the held lock and confirm HostLock observes it immediately.
+    let custody = TerminalId::new();
+    guard.startup_custody.insert(custody);
+    assert_eq!(
+        host.startup_state(),
+        StartupState::Restoring { awaiting: 1 }
+    );
+    guard.fail_ordinary_exit_cleanup(3);
+    assert_eq!(
+        host.shutdown_state(),
+        ShutdownState::CleanupFailed { failed_attempts: 3 }
+    );
+    guard.begin_ordinary_exit_cleanup_attempt();
+    guard.set_shutting_down(true);
+    assert_eq!(host.shutdown_state(), ShutdownState::Draining);
+    guard.startup_custody.remove(&custody);
+    assert_eq!(host.startup_state(), StartupState::Ready);
 }
 
 #[test]
@@ -1214,11 +1266,11 @@ fn a_phone_can_register_its_bridge_while_the_update_restores_terminals() {
     };
 
     let mut state = test_host();
-    state.parked_update = Some(ParkedUpdate {
+    state.set_parked_update(ParkedUpdate {
         expected: BTreeSet::new(),
         promotions: BTreeMap::new(),
     });
-    state.publishing_startup = true;
+    state.set_publishing_startup(true);
     let bridge = 1;
     let observer = 2;
     state.register_client(bridge);

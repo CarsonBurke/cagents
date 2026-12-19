@@ -54,7 +54,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -212,24 +212,56 @@ impl SharedHeldFollowups {
     }
 }
 
-/// Atomic lifecycle phase flags shared between [`HostLock`] and [`HostState`]
-/// so request-admission gates (`ensure_open`, `ensure_control_open`,
-/// `ensure_terminal_close_open`) and background workers checking shutdown never
-/// serialize on `HostMutex<HostState>`.
-#[derive(Clone, Default)]
-pub(in crate::host) struct SharedLifecycle(Arc<AtomicU8>);
+/// Atomic lifecycle and startup-status state shared between [`HostLock`] and
+/// [`HostState`] so request-admission gates (`ensure_open`,
+/// `ensure_control_open`, `ensure_terminal_close_open`,
+/// `recovery_admission::admit`), status probes (`StartupState`, `DaemonStatus`),
+/// and background workers checking shutdown/readiness never serialize on
+/// `HostMutex<HostState>`.
+#[derive(Clone)]
+pub(in crate::host) struct SharedLifecycle(Arc<SharedLifecycleInner>);
 
-/// Point-in-time snapshot of [`SharedLifecycle`] loaded in a single atomic read.
+struct SharedLifecycleInner {
+    flags: AtomicU16,
+    /// `u16::MAX` means `None`; `0..=255` means `Some(failed_attempts as u8)`.
+    ordinary_exit_cleanup_failure: AtomicU16,
+    startup_custody_count: AtomicU64,
+    #[cfg(target_os = "macos")]
+    /// `u64::MAX` means `None`; otherwise `Some(promotions.len() as u64)`.
+    parked_update_promotions: AtomicU64,
+    startup_recovery: Mutex<Option<String>>,
+}
+
+impl Default for SharedLifecycle {
+    fn default() -> Self {
+        Self(Arc::new(SharedLifecycleInner {
+            flags: AtomicU16::new(0),
+            ordinary_exit_cleanup_failure: AtomicU16::new(u16::MAX),
+            startup_custody_count: AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            parked_update_promotions: AtomicU64::new(u64::MAX),
+            startup_recovery: Mutex::new(None),
+        }))
+    }
+}
+
+/// Point-in-time snapshot of [`SharedLifecycle`] flags loaded in a single
+/// atomic read.
 #[derive(Clone, Copy, Default)]
-pub(in crate::host) struct LifecycleSnapshot(u8);
+pub(in crate::host) struct LifecycleSnapshot(u16);
 
 impl LifecycleSnapshot {
-    const SHUTTING_DOWN: u8 = 1 << 0;
-    const ORDINARY_EXIT_CONTROL_PENDING: u8 = 1 << 1;
-    const ORDINARY_EXIT_CLEANUP_PENDING: u8 = 1 << 2;
-    const ORDINARY_EXIT_CLEANUP_FAILED: u8 = 1 << 3;
-    const ORDINARY_EXIT_REGISTRATION_CLOSED: u8 = 1 << 4;
-    const SHUTDOWN_REQUESTED: u8 = 1 << 5;
+    const SHUTTING_DOWN: u16 = 1 << 0;
+    const ORDINARY_EXIT_CONTROL_PENDING: u16 = 1 << 1;
+    const ORDINARY_EXIT_CLEANUP_PENDING: u16 = 1 << 2;
+    const ORDINARY_EXIT_CLEANUP_FAILED: u16 = 1 << 3;
+    const ORDINARY_EXIT_REGISTRATION_CLOSED: u16 = 1 << 4;
+    const SHUTDOWN_REQUESTED: u16 = 1 << 5;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    const PUBLISHING_STARTUP: u16 = 1 << 6;
+    const HAS_STARTUP_RECOVERY: u16 = 1 << 7;
+    #[cfg(target_os = "macos")]
+    const HAS_PARKED_UPDATE: u16 = 1 << 8;
 
     pub(in crate::host) fn shutting_down(self) -> bool {
         self.0 & Self::SHUTTING_DOWN != 0
@@ -259,11 +291,21 @@ impl LifecycleSnapshot {
         !self.ordinary_exit_registration_closed()
             && (!self.shutting_down() || self.ordinary_exit_cleanup_pending())
     }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::host) fn publishing_startup(self) -> bool {
+        self.0 & Self::PUBLISHING_STARTUP != 0
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::host) fn has_parked_update(self) -> bool {
+        self.0 & Self::HAS_PARKED_UPDATE != 0
+    }
 }
 
 impl SharedLifecycle {
     pub(in crate::host) fn snapshot(&self) -> LifecycleSnapshot {
-        LifecycleSnapshot(self.0.load(Ordering::Acquire))
+        LifecycleSnapshot(self.0.flags.load(Ordering::Acquire))
     }
 
     pub(in crate::host) fn shutting_down(&self) -> bool {
@@ -274,11 +316,11 @@ impl SharedLifecycle {
         self.snapshot().shutdown_requested()
     }
 
-    fn set_flag(&self, bit: u8, value: bool) {
+    fn set_flag(&self, bit: u16, value: bool) {
         if value {
-            self.0.fetch_or(bit, Ordering::AcqRel);
+            self.0.flags.fetch_or(bit, Ordering::AcqRel);
         } else {
-            self.0.fetch_and(!bit, Ordering::AcqRel);
+            self.0.flags.fetch_and(!bit, Ordering::AcqRel);
         }
     }
 
@@ -291,7 +333,7 @@ impl SharedLifecycle {
     }
 
     pub(in crate::host) fn begin_ordinary_exit_control(&self) {
-        self.0.fetch_or(
+        self.0.flags.fetch_or(
             LifecycleSnapshot::ORDINARY_EXIT_CONTROL_PENDING
                 | LifecycleSnapshot::SHUTTING_DOWN
                 | LifecycleSnapshot::SHUTDOWN_REQUESTED,
@@ -302,6 +344,7 @@ impl SharedLifecycle {
     pub(in crate::host) fn begin_ordinary_exit_cleanup(&self) {
         let _ = self
             .0
+            .flags
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 Some(
                     (v & !LifecycleSnapshot::ORDINARY_EXIT_CONTROL_PENDING)
@@ -313,18 +356,179 @@ impl SharedLifecycle {
     }
 
     pub(in crate::host) fn clear_shutdown_and_request(&self) {
-        self.0.fetch_and(
+        self.0.flags.fetch_and(
             !(LifecycleSnapshot::SHUTTING_DOWN | LifecycleSnapshot::SHUTDOWN_REQUESTED),
             Ordering::AcqRel,
         );
     }
 
-    pub(in crate::host) fn set_ordinary_exit_cleanup_failed(&self, failed: bool) {
-        self.set_flag(LifecycleSnapshot::ORDINARY_EXIT_CLEANUP_FAILED, failed);
+    pub(in crate::host) fn set_ordinary_exit_cleanup_failure(&self, failed_attempts: Option<u8>) {
+        self.0.ordinary_exit_cleanup_failure.store(
+            failed_attempts.map_or(u16::MAX, u16::from),
+            Ordering::Release,
+        );
+        self.set_flag(
+            LifecycleSnapshot::ORDINARY_EXIT_CLEANUP_FAILED,
+            failed_attempts.is_some(),
+        );
+    }
+
+    pub(in crate::host) fn ordinary_exit_cleanup_failure(&self) -> Option<u8> {
+        let raw = self.0.ordinary_exit_cleanup_failure.load(Ordering::Acquire);
+        (raw != u16::MAX).then_some(raw as u8)
+    }
+
+    pub(in crate::host) fn shutdown_state(&self) -> crate::terminal_ipc::ShutdownState {
+        use crate::terminal_ipc::ShutdownState;
+
+        match self.ordinary_exit_cleanup_failure() {
+            Some(failed_attempts) => ShutdownState::CleanupFailed { failed_attempts },
+            None if self.shutting_down() => ShutdownState::Draining,
+            None => ShutdownState::Running,
+        }
     }
 
     pub(in crate::host) fn close_ordinary_exit_registration(&self) {
         self.set_flag(LifecycleSnapshot::ORDINARY_EXIT_REGISTRATION_CLOSED, true);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::host) fn publishing_startup(&self) -> bool {
+        self.snapshot().publishing_startup()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(in crate::host) fn set_publishing_startup(&self, value: bool) {
+        self.set_flag(LifecycleSnapshot::PUBLISHING_STARTUP, value);
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::host) fn has_parked_update(&self) -> bool {
+        self.snapshot().has_parked_update()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::host) fn set_parked_update_promotions(&self, promotions: Option<u64>) {
+        self.0
+            .parked_update_promotions
+            .store(promotions.unwrap_or(u64::MAX), Ordering::Release);
+        self.set_flag(LifecycleSnapshot::HAS_PARKED_UPDATE, promotions.is_some());
+    }
+
+    fn set_startup_custody_count(&self, count: u64) {
+        self.0.startup_custody_count.store(count, Ordering::Release);
+    }
+
+    fn set_startup_recovery(&self, message: String) {
+        let mut recovery = self
+            .0
+            .startup_recovery
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if recovery.is_none() {
+            *recovery = Some(message);
+            self.set_flag(LifecycleSnapshot::HAS_STARTUP_RECOVERY, true);
+        }
+    }
+
+    pub(in crate::host) fn startup_state(&self) -> StartupState {
+        let state = self.startup_state_before_publication();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.publishing_startup() && state == StartupState::Ready {
+            return StartupState::Restoring { awaiting: 0 };
+        }
+        state
+    }
+
+    pub(in crate::host) fn startup_state_before_publication(&self) -> StartupState {
+        #[cfg(debug_assertions)]
+        if let Some(held) = super::fixture_startup_recovery::held() {
+            return held.state();
+        }
+        self.startup_ownership_state()
+    }
+
+    pub(in crate::host) fn startup_ready_from_state(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if self.publishing_startup() {
+            return false;
+        }
+        self.startup_ownership_state() == StartupState::Ready
+    }
+
+    pub(in crate::host) fn startup_ownership_state(&self) -> StartupState {
+        let flags = self.snapshot();
+        #[cfg(target_os = "macos")]
+        if flags.has_parked_update() {
+            let awaiting = self.0.parked_update_promotions.load(Ordering::Acquire);
+            if awaiting != u64::MAX {
+                return StartupState::Restoring { awaiting };
+            }
+        }
+        if flags.0 & LifecycleSnapshot::HAS_STARTUP_RECOVERY != 0
+            && let Some(detail) = self
+                .0
+                .startup_recovery
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+        {
+            return StartupState::Retained {
+                detail: detail.clone(),
+            };
+        }
+        let awaiting = self.0.startup_custody_count.load(Ordering::Acquire);
+        if awaiting == 0 {
+            StartupState::Ready
+        } else {
+            StartupState::Restoring { awaiting }
+        }
+    }
+}
+
+/// Startup custody set that mirrors its element count into [`SharedLifecycle`]
+/// on every mutation so status and admission checks never lock `HostState`.
+pub(super) struct StartupCustody {
+    ids: BTreeSet<TerminalId>,
+    lifecycle: SharedLifecycle,
+}
+
+impl StartupCustody {
+    fn new(lifecycle: SharedLifecycle) -> Self {
+        Self {
+            ids: BTreeSet::new(),
+            lifecycle,
+        }
+    }
+
+    pub(super) fn insert(&mut self, id: TerminalId) -> bool {
+        let inserted = self.ids.insert(id);
+        if inserted {
+            self.lifecycle
+                .set_startup_custody_count(self.ids.len() as u64);
+        }
+        inserted
+    }
+
+    pub(super) fn remove(&mut self, id: &TerminalId) -> bool {
+        let removed = self.ids.remove(id);
+        if removed {
+            self.lifecycle
+                .set_startup_custody_count(self.ids.len() as u64);
+        }
+        removed
+    }
+
+    pub(super) fn contains(&self, id: &TerminalId) -> bool {
+        self.ids.contains(id)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &TerminalId> {
+        self.ids.iter()
     }
 }
 
@@ -778,6 +982,18 @@ impl HostLock {
         &self.held_followups
     }
 
+    /// Reads the daemon's current startup readiness state without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn startup_state(&self) -> StartupState {
+        self.lifecycle.startup_state()
+    }
+
+    /// Reads the daemon's current shutdown state without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn shutdown_state(&self) -> crate::terminal_ipc::ShutdownState {
+        self.lifecycle.shutdown_state()
+    }
+
     /// Fences attention alerts and retires pending notifications for an
     /// explicitly closed terminal without acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn close_terminal_attention(
@@ -1209,9 +1425,7 @@ pub(crate) struct HostState {
     pub(super) handoff_terminals: BTreeMap<TerminalId, TerminalId>,
     /// Actual parent-owned records installed before an adoption commit. They
     /// remain listed and explicitly closeable if confirmation is unavailable.
-    startup_custody: BTreeSet<TerminalId>,
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    pub(super) publishing_startup: bool,
+    startup_custody: StartupCustody,
     #[cfg(target_os = "macos")]
     parked_update: Option<ParkedUpdate>,
     publication_pending: BTreeMap<TerminalId, PendingPublication>,
@@ -1306,7 +1520,6 @@ pub(crate) struct HostState {
     pub(super) presentation: presentation::SharedPresentation,
     pub(super) lifecycle: SharedLifecycle,
     shutdown_signal: tokio::sync::watch::Sender<()>,
-    ordinary_exit_cleanup_failure: Option<u8>,
     ordinary_exit_cleanup_retry: bool,
     /// An admitted checked Close owns its correlated reply through queueing.
     /// Its terminal may be the final startup owner blocking ordinary exit.
@@ -1535,6 +1748,7 @@ impl HostState {
             watchers_state.clone(),
         );
         let chats = super::chat::presentation::ChatRecords::new(chat_presentation.clone());
+        let lifecycle = SharedLifecycle::default();
         Self {
             recover_holders: false,
             recovery_socket: None,
@@ -1555,9 +1769,7 @@ impl HostState {
             spawning_terminals: BTreeMap::new(),
             retained_terminal_closes: BTreeMap::new(),
             handoff_terminals: BTreeMap::new(),
-            startup_custody: BTreeSet::new(),
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            publishing_startup: false,
+            startup_custody: StartupCustody::new(lifecycle.clone()),
             #[cfg(target_os = "macos")]
             parked_update: None,
             publication_pending: BTreeMap::new(),
@@ -1600,9 +1812,8 @@ impl HostState {
             watchers_state,
             phone_watch: Arc::default(),
             presentation,
-            lifecycle: SharedLifecycle::default(),
+            lifecycle,
             shutdown_signal: tokio::sync::watch::Sender::new(()),
-            ordinary_exit_cleanup_failure: None,
             ordinary_exit_cleanup_retry: false,
             custody_replies: BTreeSet::new(),
             inventory_generation: 0,
@@ -3507,12 +3718,12 @@ impl HostState {
     }
 
     pub(super) fn fail_ordinary_exit_cleanup(&mut self, failed_attempts: u8) {
-        self.ordinary_exit_cleanup_failure = Some(failed_attempts);
-        self.lifecycle.set_ordinary_exit_cleanup_failed(true);
+        self.lifecycle
+            .set_ordinary_exit_cleanup_failure(Some(failed_attempts));
     }
 
     pub(super) fn ordinary_exit_cleanup_failed(&self) -> bool {
-        self.ordinary_exit_cleanup_failure.is_some()
+        self.lifecycle.ordinary_exit_cleanup_failure().is_some()
     }
 
     pub(super) fn retry_failed_ordinary_exit_cleanup(&mut self) {
@@ -3527,18 +3738,34 @@ impl HostState {
     }
 
     pub(super) fn begin_ordinary_exit_cleanup_attempt(&mut self) {
-        self.ordinary_exit_cleanup_failure = None;
-        self.lifecycle.set_ordinary_exit_cleanup_failed(false);
+        self.lifecycle.set_ordinary_exit_cleanup_failure(None);
     }
 
-    pub(super) fn shutdown_state(&self) -> crate::terminal_ipc::ShutdownState {
-        use crate::terminal_ipc::ShutdownState;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn publishing_startup(&self) -> bool {
+        self.lifecycle.publishing_startup()
+    }
 
-        match self.ordinary_exit_cleanup_failure {
-            Some(failed_attempts) => ShutdownState::CleanupFailed { failed_attempts },
-            None if self.shutting_down() => ShutdownState::Draining,
-            None => ShutdownState::Running,
-        }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(super) fn set_publishing_startup(&mut self, value: bool) {
+        self.lifecycle.set_publishing_startup(value);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_parked_update(&mut self, update: ParkedUpdate) {
+        let promotions = update.promotions.len() as u64;
+        self.parked_update = Some(update);
+        self.lifecycle
+            .set_parked_update_promotions(Some(promotions));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_parked_update_lifecycle(&self) {
+        self.lifecycle.set_parked_update_promotions(
+            self.parked_update
+                .as_ref()
+                .map(|update| update.promotions.len() as u64),
+        );
     }
 
     /// Called only after the exit caller holds the core's sealed absence
@@ -3629,48 +3856,17 @@ impl HostState {
     /// A retained failure outranks custody still awaiting its outcome: it is
     /// never cleared, so waiting on the remaining custody cannot finish startup.
     pub(super) fn startup_state(&self) -> StartupState {
-        let state = self.startup_state_before_publication();
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.publishing_startup && state == StartupState::Ready {
-            return StartupState::Restoring { awaiting: 0 };
-        }
-        state
+        self.lifecycle.startup_state()
     }
 
     pub(super) fn startup_state_before_publication(&self) -> StartupState {
-        #[cfg(debug_assertions)]
-        if let Some(held) = super::fixture_startup_recovery::held() {
-            return held.state();
-        }
-        self.startup_ownership_state()
+        self.lifecycle.startup_state_before_publication()
     }
 
     /// A snapshot for background admission. The development fixture reads
     /// its marker separately, outside the control gate and host lock.
     pub(super) fn startup_ready_from_state(&self) -> bool {
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.publishing_startup {
-            return false;
-        }
-        self.startup_ownership_state() == StartupState::Ready
-    }
-
-    fn startup_ownership_state(&self) -> StartupState {
-        #[cfg(target_os = "macos")]
-        if let Some(update) = &self.parked_update {
-            return StartupState::Restoring {
-                awaiting: update.promotions.len() as u64,
-            };
-        }
-        match &self.startup_recovery {
-            Some(detail) => StartupState::Retained {
-                detail: detail.clone(),
-            },
-            None if self.startup_custody.is_empty() => StartupState::Ready,
-            None => StartupState::Restoring {
-                awaiting: self.startup_custody.len() as u64,
-            },
-        }
+        self.lifecycle.startup_ready_from_state()
     }
 
     fn settle_startup_custody(&mut self, id: &TerminalId) {
@@ -3697,9 +3893,10 @@ impl HostState {
 
     pub(super) fn retain_startup_recovery(&mut self, message: String) {
         if self.startup_recovery.is_none() {
+            self.lifecycle.set_startup_recovery(message.clone());
             self.startup_recovery = Some(message);
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            if self.publishing_startup {
+            if self.publishing_startup() {
                 crate::daemon::wake();
             }
         }
@@ -3755,7 +3952,7 @@ impl HostState {
 
     pub(super) fn startup_blocks_shutdown(&self) -> bool {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        if self.publishing_startup {
+        if self.publishing_startup() {
             return true;
         }
         !self.startup_custody.is_empty() || self.recovery_owns_work()

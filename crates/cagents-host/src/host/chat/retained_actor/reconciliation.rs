@@ -310,18 +310,15 @@ pub(in crate::host) fn collect_ended_actors(
     model: &crate::host::model::Registry,
     pass: &mut EndedActorCollection,
 ) -> Result<usize, String> {
-    let (proof, evidence) = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if state.shutting_down()
-            || state.startup_state() != crate::terminal_ipc::StartupState::Ready
-        {
-            return Ok(0);
-        }
-        let Some(evidence) = state.upgrade_evidence.get() else {
-            return Ok(0);
-        };
-        (state.proof().clone(), evidence)
+    if host.lifecycle().shutting_down()
+        || host.startup_state() != crate::terminal_ipc::StartupState::Ready
+    {
+        return Ok(0);
+    }
+    let Some(evidence) = host.upgrade_evidence() else {
+        return Ok(0);
     };
+    let proof = host.proof().clone();
     let ended = model.ended_native_actors(&proof.boot_id)?;
     let fresh = pass
         .read_at

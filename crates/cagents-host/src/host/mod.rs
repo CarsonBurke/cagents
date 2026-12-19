@@ -436,7 +436,7 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
         state.retain_startup_recovery(detail.clone());
         tracing::error!(%detail, "restored startup owners were kept");
     }
-    state.publishing_startup = false;
+    state.set_publishing_startup(false);
     state.recheck_history_readers();
     #[cfg(target_os = "linux")]
     {
@@ -1540,9 +1540,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             &parked.checkpoint,
         )
         .map_err(io::Error::other)?;
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .publishing_startup = true;
+        host.lifecycle().set_publishing_startup(true);
         Some(parked)
     } else {
         None
@@ -1569,9 +1567,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
             .ok_or_else(|| {
                 io::Error::other("The selected checkpoint lost its exact terminal roster")
             })?;
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .publishing_startup = true;
+        host.lifecycle().set_publishing_startup(true);
         parked_installed = Some(parked);
     }
     #[cfg(target_os = "macos")]
@@ -1758,7 +1754,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                 tracing::error!(%detail, "retained original terminal custody and checkpoint");
             }
             state.end_parked_update();
-            state.publishing_startup = false;
+            state.set_publishing_startup(false);
         }
         if confirmed {
             update_recovery::publish_archived_proof(&host);
@@ -1778,9 +1774,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
     let returning = false;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut pending_publication = if local_publication.is_some() || returning {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .publishing_startup = true;
+        host.lifecycle().set_publishing_startup(true);
         Some(StartupPublication {
             publication: local_publication,
             _admission: admission,

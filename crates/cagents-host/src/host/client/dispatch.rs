@@ -674,20 +674,15 @@ pub(super) fn process_admitted_request(
             false,
         )),
         ClientRequest::StartupState => Ok((
-            ServerResponse::StartupState(
-                host.lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .startup_state(),
-            ),
+            ServerResponse::StartupState(host.startup_state()),
             Vec::new(),
             false,
         )),
         ClientRequest::DaemonStatus => {
-            let state = host.lock().unwrap_or_else(|p| p.into_inner());
             let status = crate::terminal_ipc::DaemonStatus {
                 version: crate::version().into(),
-                startup: state.startup_state(),
-                shutdown: Some(state.shutdown_state()),
+                startup: host.startup_state(),
+                shutdown: Some(host.shutdown_state()),
             };
             Ok((ServerResponse::DaemonStatus(status), Vec::new(), false))
         }

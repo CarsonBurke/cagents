@@ -452,6 +452,9 @@ fn admit_access(
     access: Access<'_>,
     #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] parked_exempt: bool,
 ) -> Result<(), ProtocolError> {
+    if host.startup_state() == crate::terminal_ipc::StartupState::Ready {
+        return Ok(());
+    }
     let mut guard = host.lock().unwrap_or_else(|p| p.into_inner());
     let mut state: &mut HostState = &mut guard;
     #[cfg(target_os = "macos")]
@@ -459,7 +462,7 @@ fn admit_access(
         return Err(restoring_terminals());
     }
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    if state.publishing_startup && !matches!(access, Access::Open | Access::Close(_)) {
+    if state.publishing_startup() && !matches!(access, Access::Open | Access::Close(_)) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::TerminalUnavailable,
             "The application update is still finishing",
