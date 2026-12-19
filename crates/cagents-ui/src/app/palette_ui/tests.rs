@@ -2091,7 +2091,7 @@ fn diagnostic_palette_fixture() -> (Cagents, CardId) {
     // Diagnostics are already-delivered fixture metadata. No server is
     // configured and every returned Task is dropped.
     app.settings.language_servers.clear();
-    app.lsp = LspManager::new(Vec::new());
+    app.lsp_ui.manager = LspManager::new(Vec::new());
     let card = app.workspace.focused().unwrap();
     let (mut runtime, _) = repository_widget::RepositoryRuntime::open_fixture(
         card,

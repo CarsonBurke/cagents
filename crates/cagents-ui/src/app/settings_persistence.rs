@@ -881,8 +881,8 @@ impl Cagents {
     /// re-announced to the replacement: leaving them would show the user files
     /// that look checked and are not.
     pub(super) fn synchronize_language_servers(&mut self) -> Task<Message> {
-        if self.lsp.servers() == self.settings.language_servers.as_slice()
-            && self.lsp.lifecycle()
+        if self.lsp_ui.manager.servers() == self.settings.language_servers.as_slice()
+            && self.lsp_ui.manager.lifecycle()
                 == (
                     self.settings.lsp_idle_timeout_seconds.max(1),
                     self.settings.lsp_max_sessions.clamp(1, 64),
@@ -897,16 +897,15 @@ impl Cagents {
         // `begin_shutdown` spawns the reap on the runtime the sessions run on,
         // so it survives if no new document is opened. New launches wait
         // for the same reap instead of overlapping a second admission cap.
-        let predecessor = self.lsp.begin_shutdown();
-        self.lsp = LspManager::new(self.settings.language_servers.clone())
-            .with_lifecycle(
-                self.settings.lsp_idle_timeout_seconds,
-                self.settings.lsp_max_sessions,
-            )
-            .after_shutdown(predecessor);
-        self.lsp_contexts.clear();
-        self.lsp_documents.clear();
-        self.lsp_pending_jumps.clear();
+        let predecessor = self.lsp_ui.manager.begin_shutdown();
+        self.lsp_ui.replace_manager(
+            LspManager::new(self.settings.language_servers.clone())
+                .with_lifecycle(
+                    self.settings.lsp_idle_timeout_seconds,
+                    self.settings.lsp_max_sessions,
+                )
+                .after_shutdown(predecessor),
+        );
         let cards: Vec<CardId> = self.cards.keys().copied().collect();
         let mut tasks = Vec::with_capacity(cards.len());
         for card in cards {

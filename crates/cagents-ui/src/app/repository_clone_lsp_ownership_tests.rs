@@ -50,8 +50,8 @@ impl CloneLspFixture {
         let mut app = context_inspector_test_app(true);
         app.settings.editor_auto_save = false;
         app.settings.language_servers = manager.servers().to_vec();
-        app.lsp = manager;
-        app.next_lsp_document = next_document;
+        app.lsp_ui.manager = manager;
+        app.lsp_ui.next_document = next_document;
         app.active_workspace = Some(self.root.clone());
         let card = app.workspace.focused().unwrap();
         let view = RepositoryView {
@@ -109,7 +109,7 @@ async fn settle_repository(app: &mut Cagents, task: Task<Message>) {
 }
 
 async fn wait_for_language_ready(app: &mut Cagents, card: CardId) {
-    let events = app.lsp.events();
+    let events = app.lsp_ui.manager.events();
     tokio::time::timeout(Duration::from_secs(30), async {
         while app.lsp_context(card).unwrap().status != Some(LspStatus::Ready) {
             app.apply_lsp_event(events.recv().await.unwrap());
@@ -141,7 +141,8 @@ fn assert_manager_source(app: &Cagents, doc: LspDocumentId, text: &str) {
     let mut scalar = 0;
     for character in line.chars() {
         assert_eq!(
-            app.lsp
+            app.lsp_ui
+                .manager
                 .scalar_position(doc, LspPosition::new(0, utf16))
                 .unwrap(),
             LspPosition::new(0, scalar)
@@ -150,13 +151,15 @@ fn assert_manager_source(app: &Cagents, doc: LspDocumentId, text: &str) {
         scalar += 1;
     }
     assert_eq!(
-        app.lsp
+        app.lsp_ui
+            .manager
             .scalar_position(doc, LspPosition::new(0, utf16))
             .unwrap(),
         LspPosition::new(0, scalar)
     );
     assert!(
-        app.lsp
+        app.lsp_ui
+            .manager
             .scalar_position(doc, LspPosition::new(0, utf16 + 1))
             .is_err()
     );
@@ -172,7 +175,7 @@ fn assert_blocked(app: &Cagents, card: CardId, owner: CardId, doc: LspDocumentId
     assert!(repository_runtime(app, card).lsp_document().is_none());
     assert_eq!(app.lsp_document(owner), Some(doc));
     assert_eq!(repository_runtime(app, owner).lsp_document(), Some(doc));
-    assert_eq!(app.lsp_documents.get(&doc), Some(&owner));
+    assert_eq!(app.lsp_ui.documents.get(&doc), Some(&owner));
     assert!(matches!(
         &app.lsp_context(card).unwrap().status,
         Some(LspStatus::Unavailable { reason }) if reason.contains("another pane")
@@ -191,8 +194,8 @@ async fn dirty_repository_clone_cannot_replace_original_language_source_on_load_
     prefix(&mut app, source, "🌲🌲");
     let dirty = format!("🌲🌲{DISK_TEXT}");
     let doc = app.lsp_document(source).unwrap();
-    let version = app.lsp.document_version(doc).unwrap();
-    let next_document = app.next_lsp_document;
+    let version = app.lsp_ui.manager.document_version(doc).unwrap();
+    let next_document = app.lsp_ui.next_document;
     assert_eq!(
         repository_runtime(&app, source).editor_text().as_deref(),
         Some(dirty.as_str())
@@ -210,8 +213,8 @@ async fn dirty_repository_clone_cannot_replace_original_language_source_on_load_
     );
     assert!(!repository_runtime(&app, clone).is_dirty());
     assert_blocked(&app, clone, source, doc);
-    assert_eq!(app.next_lsp_document, next_document);
-    assert_eq!(app.lsp.document_version(doc), Some(version));
+    assert_eq!(app.lsp_ui.next_document, next_document);
+    assert_eq!(app.lsp_ui.manager.document_version(doc), Some(version));
     assert_manager_source(&app, doc, &dirty);
 
     prefix(&mut app, clone, "🦀");
@@ -220,8 +223,8 @@ async fn dirty_repository_clone_cannot_replace_original_language_source_on_load_
         let action = restart_action(&app, clone);
         drop(app.update(Message::ContextInspector(action)));
         assert_blocked(&app, clone, source, doc);
-        assert_eq!(app.next_lsp_document, next_document);
-        assert_eq!(app.lsp.document_version(doc), Some(version));
+        assert_eq!(app.lsp_ui.next_document, next_document);
+        assert_eq!(app.lsp_ui.manager.document_version(doc), Some(version));
         assert_manager_source(&app, doc, &dirty);
     }
     app.apply_lsp_event(LspEvent::Resources { doc });
@@ -245,7 +248,7 @@ async fn dirty_repository_clone_cannot_replace_original_language_source_on_load_
         std::fs::read_to_string(fixture.root.join("main.rs")).unwrap(),
         DISK_TEXT
     );
-    app.lsp.begin_shutdown().await;
+    app.lsp_ui.manager.begin_shutdown().await;
 }
 
 #[tokio::test]
@@ -254,22 +257,28 @@ async fn clean_clones_diverge_without_sharing_language_edits_and_retry_after_own
     let (manager, holder) = crate::lsp::test_support::progress_fixture().await;
     let (mut app, source) = fixture.app(manager, holder.doc.0 + 1).await;
     let doc = app.lsp_document(source).unwrap();
-    let initial_version = app.lsp.document_version(doc).unwrap();
+    let initial_version = app.lsp_ui.manager.document_version(doc).unwrap();
     let task = app.clone_focused_pane();
     let clone = app.workspace.focused().unwrap();
     settle_repository(&mut app, task).await;
     assert_blocked(&app, clone, source, doc);
-    assert_eq!(app.lsp.document_version(doc), Some(initial_version));
+    assert_eq!(
+        app.lsp_ui.manager.document_version(doc),
+        Some(initial_version)
+    );
     assert_manager_source(&app, doc, DISK_TEXT);
 
     prefix(&mut app, source, "🌲");
     let source_text = format!("🌲{DISK_TEXT}");
-    let source_version = app.lsp.document_version(doc).unwrap();
+    let source_version = app.lsp_ui.manager.document_version(doc).unwrap();
     assert!(source_version > initial_version);
     assert_manager_source(&app, doc, &source_text);
     prefix(&mut app, clone, "🦀🦀");
     let clone_text = format!("🦀🦀{DISK_TEXT}");
-    assert_eq!(app.lsp.document_version(doc), Some(source_version));
+    assert_eq!(
+        app.lsp_ui.manager.document_version(doc),
+        Some(source_version)
+    );
     assert_manager_source(&app, doc, &source_text);
     assert_eq!(
         repository_runtime(&app, source).editor_text().as_deref(),
@@ -283,8 +292,8 @@ async fn clean_clones_diverge_without_sharing_language_edits_and_retry_after_own
     // This is the actual App release hook used when a buffer closes or
     // navigates away. Releasing LSP ownership need not discard its local text.
     app.close_lsp_document(source);
-    assert!(app.lsp.document_version(doc).is_none());
-    assert!(!app.lsp_documents.contains_key(&doc));
+    assert!(app.lsp_ui.manager.document_version(doc).is_none());
+    assert!(!app.lsp_ui.documents.contains_key(&doc));
     let action = restart_action(&app, clone);
     drop(app.update(Message::ContextInspector(action)));
     let admitted = app
@@ -295,26 +304,26 @@ async fn clean_clones_diverge_without_sharing_language_edits_and_retry_after_own
         repository_runtime(&app, clone).lsp_document(),
         Some(admitted)
     );
-    assert_eq!(app.lsp_documents.get(&admitted), Some(&clone));
+    assert_eq!(app.lsp_ui.documents.get(&admitted), Some(&clone));
     wait_for_language_ready(&mut app, clone).await;
     assert_manager_source(&app, admitted, &clone_text);
-    let admitted_version = app.lsp.document_version(admitted).unwrap();
+    let admitted_version = app.lsp_ui.manager.document_version(admitted).unwrap();
     prefix(&mut app, clone, "🌳");
     let latest = format!("🌳{clone_text}");
-    assert!(app.lsp.document_version(admitted).unwrap() > admitted_version);
+    assert!(app.lsp_ui.manager.document_version(admitted).unwrap() > admitted_version);
     assert_manager_source(&app, admitted, &latest);
     assert_eq!(
         repository_runtime(&app, source).editor_text().as_deref(),
         Some(source_text.as_str())
     );
 
-    let next_document = app.next_lsp_document;
+    let next_document = app.lsp_ui.next_document;
     let task = app.clone_focused_pane();
     let third = app.workspace.focused().unwrap();
     assert_ne!(third, clone);
     settle_repository(&mut app, task).await;
     assert_blocked(&app, third, clone, admitted);
-    assert_eq!(app.next_lsp_document, next_document);
+    assert_eq!(app.lsp_ui.next_document, next_document);
     assert_eq!(
         repository_runtime(&app, third).editor_text().as_deref(),
         Some(DISK_TEXT)
@@ -328,7 +337,7 @@ async fn clean_clones_diverge_without_sharing_language_edits_and_retry_after_own
         std::fs::read_to_string(fixture.root.join("main.rs")).unwrap(),
         DISK_TEXT
     );
-    app.lsp.begin_shutdown().await;
+    app.lsp_ui.manager.begin_shutdown().await;
 }
 
 async fn repository_message(task: Task<Message>) -> Message {
@@ -480,14 +489,15 @@ fn cross_file_jump_uses_loaded_clone_buffer_without_taking_its_language_owner() 
     // there, but (1,2) in A after its astral character is counted correctly.
     prefix(&mut app, owner, "🌳\n");
     let owner_text = format!("🌳\n{TARGET_TEXT}");
-    let owner_version = app.lsp.document_version(doc).unwrap();
+    let owner_version = app.lsp_ui.manager.document_version(doc).unwrap();
     assert_eq!(
-        app.lsp
+        app.lsp_ui
+            .manager
             .scalar_position(doc, LspPosition::new(1, 3))
             .unwrap(),
         LspPosition::new(1, 3)
     );
-    let next_document = app.next_lsp_document;
+    let next_document = app.lsp_ui.next_document;
     drop(app.update(Message::FocusCard(source)));
     app.workspace.resize_viewport(1200.0);
     let _ = app.workspace.take_widget_focus_request();
@@ -500,7 +510,7 @@ fn cross_file_jump_uses_loaded_clone_buffer_without_taking_its_language_owner() 
             coordinates: LspCoordinates::Utf16,
         },
     ));
-    assert!(app.lsp_pending_jumps.contains_key(&source));
+    assert!(app.lsp_ui.pending_jumps.contains_key(&source));
     let focus = settle_navigation(&executor, &mut app, task);
     assert_eq!(
         repository_runtime(&app, source).selected_path(),
@@ -514,10 +524,10 @@ fn cross_file_jump_uses_loaded_clone_buffer_without_taking_its_language_owner() 
         repository_runtime(&app, source).cursor_position(),
         Some(LspPosition::new(1, 2))
     );
-    assert!(!app.lsp_pending_jumps.contains_key(&source));
+    assert!(!app.lsp_ui.pending_jumps.contains_key(&source));
     assert_blocked(&app, source, owner, doc);
     assert_eq!(focus, Some(repository_widget::editor_focus_id(source)));
-    assert_eq!(app.next_lsp_document, next_document);
+    assert_eq!(app.lsp_ui.next_document, next_document);
 
     // An ordinary later open has no parked position to replay. Opening the
     // same refused file through Files must not revive the earlier jump.
@@ -535,7 +545,7 @@ fn cross_file_jump_uses_loaded_clone_buffer_without_taking_its_language_owner() 
         repository_runtime(&app, source).cursor_position(),
         Some(LspPosition::new(0, 0))
     );
-    assert!(!app.lsp_pending_jumps.contains_key(&source));
+    assert!(!app.lsp_ui.pending_jumps.contains_key(&source));
 
     // Retain an actual earlier read, start a newer jump/open, then deliver
     // the obsolete callback. Its rejected generation must not consume the
@@ -571,19 +581,22 @@ fn cross_file_jump_uses_loaded_clone_buffer_without_taking_its_language_owner() 
     drop(app.update(obsolete_read));
     assert!(repository_runtime(&app, source).editor_text().is_none());
     assert_eq!(
-        app.lsp_pending_jumps[&source].path,
+        app.lsp_ui.pending_jumps[&source].path,
         fixture.root.join("other.rs")
     );
-    assert_eq!(app.lsp_pending_jumps[&source].at, LspPosition::new(1, 3));
+    assert_eq!(app.lsp_ui.pending_jumps[&source].at, LspPosition::new(1, 3));
     let focus = settle_navigation(&executor, &mut app, current_read);
     assert_eq!(
         repository_runtime(&app, source).cursor_position(),
         Some(LspPosition::new(1, 2))
     );
-    assert!(!app.lsp_pending_jumps.contains_key(&source));
+    assert!(!app.lsp_ui.pending_jumps.contains_key(&source));
     assert_eq!(focus, Some(repository_widget::editor_focus_id(source)));
     assert_blocked(&app, source, owner, doc);
-    assert_eq!(app.lsp.document_version(doc), Some(owner_version));
+    assert_eq!(
+        app.lsp_ui.manager.document_version(doc),
+        Some(owner_version)
+    );
     assert_eq!(
         repository_runtime(&app, owner).editor_text().as_deref(),
         Some(owner_text.as_str())
@@ -591,13 +604,15 @@ fn cross_file_jump_uses_loaded_clone_buffer_without_taking_its_language_owner() 
     assert!(repository_runtime(&app, owner).is_dirty());
     assert!(!repository_runtime(&app, source).is_dirty());
     assert_eq!(
-        app.lsp
+        app.lsp_ui
+            .manager
             .scalar_position(doc, LspPosition::new(1, 3))
             .unwrap(),
         LspPosition::new(1, 3)
     );
     assert_eq!(
-        app.lsp
+        app.lsp_ui
+            .manager
             .scalar_position(doc, LspPosition::new(2, 3))
             .unwrap(),
         LspPosition::new(2, 2)
@@ -606,7 +621,7 @@ fn cross_file_jump_uses_loaded_clone_buffer_without_taking_its_language_owner() 
         std::fs::read_to_string(fixture.root.join("other.rs")).unwrap(),
         TARGET_TEXT
     );
-    executor.block_on(app.lsp.begin_shutdown());
+    executor.block_on(app.lsp_ui.manager.begin_shutdown());
 }
 
 #[test]
