@@ -379,11 +379,8 @@ fn edit_then_guarded<T, G>(
         }
     });
     let admission = update.as_ref().unwrap_or(&edit);
-    let serving = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        state.ensure_view_retention_available(admission)?;
-        state.proof().clone()
-    };
+    host.ensure_view_retention_available(admission)?;
+    let serving = host.proof().clone();
     let replay = match &edit {
         ModelEdit::ChangeView { operation, .. } => registry
             .view_operation_seen(*operation)

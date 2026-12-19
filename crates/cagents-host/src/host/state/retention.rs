@@ -67,62 +67,73 @@ impl Retirement {
     }
 }
 
+/// Owned map of pending terminal retirements that mirrors active non-failed
+/// reservations into [`presentation::SharedPresentation`] so retention checks
+/// run without acquiring `HostMutex<HostState>`.
+pub(in crate::host) struct TerminalRetirements {
+    entries: BTreeMap<TerminalId, Retirement>,
+    presentation: presentation::SharedPresentation,
+}
+
+impl TerminalRetirements {
+    pub(super) fn new(presentation: presentation::SharedPresentation) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            presentation,
+        }
+    }
+
+    pub(in crate::host) fn insert(
+        &mut self,
+        id: TerminalId,
+        entry: Retirement,
+    ) -> Option<Retirement> {
+        let active = entry.failure.is_none().then(|| entry.handle.clone());
+        self.presentation.set_retiring(id, active);
+        self.entries.insert(id, entry)
+    }
+
+    pub(in crate::host) fn remove(&mut self, id: &TerminalId) -> Option<Retirement> {
+        self.presentation.set_retiring(*id, None);
+        self.entries.remove(id)
+    }
+
+    pub(in crate::host) fn mutate<R>(
+        &mut self,
+        id: &TerminalId,
+        update: impl FnOnce(&mut Retirement) -> R,
+    ) -> Option<R> {
+        let entry = self.entries.get_mut(id)?;
+        let result = update(entry);
+        let active = entry.failure.is_none().then(|| entry.handle.clone());
+        self.presentation.set_retiring(*id, active);
+        Some(result)
+    }
+}
+
+impl std::ops::Deref for TerminalRetirements {
+    type Target = BTreeMap<TerminalId, Retirement>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl<'a> IntoIterator for &'a TerminalRetirements {
+    type Item = (&'a TerminalId, &'a Retirement);
+    type IntoIter = std::collections::btree_map::Iter<'a, TerminalId, Retirement>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
 impl HostState {
     pub(in crate::host) fn ensure_retention_available(
         &self,
         ids: &[TerminalId],
     ) -> Result<(), ProtocolError> {
-        for id in ids {
-            if self.terminal_retirements.get(id).is_some_and(|entry| {
-                entry.failure.is_none()
-                    && self
-                        .terminals
-                        .get(id)
-                        .is_some_and(|record| record.handle.same_worker(&entry.handle))
-            }) {
-                return Err(ProtocolError::new(
-                    ProtocolErrorCode::TerminalUnavailable,
-                    format!("Terminal {id} is completing retirement; retry when cleanup settles"),
-                    true,
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    pub(in crate::host) fn ensure_view_retention_available(
-        &self,
-        edit: &ModelEdit,
-    ) -> Result<(), ProtocolError> {
-        if self.terminal_retirements.is_empty() {
-            return Ok(());
-        }
-        let panes: &[crate::workspace_model::views::Pane] = match edit {
-            ModelEdit::SeedView { panes, .. } => panes,
-            ModelEdit::ChangeView {
-                change:
-                    crate::workspace_model::views::Change::Insert { pane, .. }
-                    | crate::workspace_model::views::Change::InsertIfEmpty { pane }
-                    | crate::workspace_model::views::Change::Update { pane, .. },
-                ..
-            } => std::slice::from_ref(pane),
-            _ => &[],
-        };
-        for pane in panes {
-            match &pane.kind {
-                crate::model::CardKind::Terminal(session) => {
-                    self.ensure_retention_available(&[session.id])?
-                }
-                crate::model::CardKind::Chat(session) => {
-                    self.ensure_retention_available(&[session.id])?;
-                    if let Some(terminal) = &session.terminal {
-                        self.ensure_retention_available(&[terminal.id])?;
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(())
+        self.presentation.ensure_retention_available(ids)
     }
 
     pub(in crate::host) fn retire_terminal_if_current(
@@ -583,5 +594,70 @@ mod tests {
         for (session, handle) in sessions.iter().zip(&handles) {
             assert!(state.terminals[&session.id].handle.same_worker(handle));
         }
+    }
+
+    #[test]
+    fn retention_checks_and_dropped_history_recheck_do_not_block_on_host_mutex() {
+        let directory = tempfile::tempdir().unwrap();
+        let host = Arc::new(HostLock::new(HostState::new(HostSessionProof {
+            host_session_id: HostSessionId::new("retention-leaf-test"),
+            boot_id: BootId::new("retention-leaf-test"),
+            host_incarnation: HostIncarnation::new("retention-leaf-test"),
+        })));
+        let id = TerminalId::new();
+        let recipe = LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: vec!["-c".into(), "exit 0".into()],
+            working_directory: directory.path().to_owned(),
+            environment: BTreeMap::new(),
+            unset_environment: Default::default(),
+        };
+        let session = TerminalSession {
+            id,
+            launch: recipe.clone(),
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+        };
+        let handle =
+            TerminalHandle::spawn(session.clone(), TerminalConfig::default(), |_| {}).unwrap();
+        {
+            let mut state = host.lock().unwrap();
+            state.register_client(1);
+            state.reserve_spawn(id).unwrap();
+            state
+                .finish_spawn(1, session, handle.clone(), false)
+                .unwrap();
+            state
+                .terminal_retirements
+                .insert(id, Retirement::submitting(handle.clone()));
+        }
+
+        // Hold HostMutex<HostState> while checking retention availability and
+        // dropped-session history recheck: neither may block on HostMutex.
+        {
+            let _host_guard = host.lock().unwrap();
+            assert!(host.ensure_retention_available(&[id]).is_err());
+            host.recheck_dropped_session_ids(&[id]);
+        }
+
+        // Setting a failure on the retirement unblocks retention checks.
+        {
+            let mut state = host.lock().unwrap();
+            state.terminal_retirements.mutate(&id, |entry| {
+                entry.failure = Some("cleanup failed".into());
+            });
+        }
+        {
+            let _host_guard = host.lock().unwrap();
+            assert!(host.ensure_retention_available(&[id]).is_ok());
+        }
+        let _ = handle.shutdown();
     }
 }

@@ -73,6 +73,10 @@ pub(super) struct PresentationState {
     pub(super) subscriptions: Subscriptions,
     pub(super) last_viewport_epoch: u64,
     pub(super) workers: BTreeMap<TerminalId, PresentationWorker>,
+    /// Active non-failed terminal retirements mirrored from
+    /// `HostState::terminal_retirements` so retention-availability checks never
+    /// serialize on `HostMutex<HostState>`.
+    pub(super) retiring: BTreeMap<TerminalId, TerminalHandle>,
 }
 
 /// Leaf-locked terminal subscription, viewport, visibility, and worker-handle
@@ -183,6 +187,91 @@ impl SharedPresentation {
             .workers
             .get(&id)
             .is_some_and(|worker| worker.notification_closed)
+    }
+
+    /// Mirrors whether `id` has an active non-failed retirement reservation for
+    /// `handle` so retention checks run on this leaf lock.
+    pub(super) fn set_retiring(&self, id: TerminalId, handle: Option<TerminalHandle>) {
+        let mut inner = self.lock();
+        match handle {
+            Some(handle) => {
+                inner.retiring.insert(id, handle);
+            }
+            None => {
+                inner.retiring.remove(&id);
+            }
+        }
+    }
+
+    pub(in crate::host) fn ensure_retention_available(
+        &self,
+        ids: &[TerminalId],
+    ) -> Result<(), ProtocolError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let inner = self.lock();
+        if inner.retiring.is_empty() {
+            return Ok(());
+        }
+        Self::check_retiring_locked(&inner, ids)
+    }
+
+    pub(in crate::host) fn ensure_view_retention_available(
+        &self,
+        edit: &ModelEdit,
+    ) -> Result<(), ProtocolError> {
+        let inner = self.lock();
+        if inner.retiring.is_empty() {
+            return Ok(());
+        }
+        let panes: &[crate::workspace_model::views::Pane] = match edit {
+            ModelEdit::SeedView { panes, .. } => panes,
+            ModelEdit::ChangeView {
+                change:
+                    crate::workspace_model::views::Change::Insert { pane, .. }
+                    | crate::workspace_model::views::Change::InsertIfEmpty { pane }
+                    | crate::workspace_model::views::Change::Update { pane, .. },
+                ..
+            } => std::slice::from_ref(pane),
+            _ => &[],
+        };
+        for pane in panes {
+            match &pane.kind {
+                crate::model::CardKind::Terminal(session) => {
+                    Self::check_retiring_locked(&inner, &[session.id])?;
+                }
+                crate::model::CardKind::Chat(session) => {
+                    Self::check_retiring_locked(&inner, &[session.id])?;
+                    if let Some(terminal) = &session.terminal {
+                        Self::check_retiring_locked(&inner, &[terminal.id])?;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn check_retiring_locked(
+        inner: &PresentationState,
+        ids: &[TerminalId],
+    ) -> Result<(), ProtocolError> {
+        for id in ids {
+            if inner.retiring.get(id).is_some_and(|handle| {
+                inner
+                    .workers
+                    .get(id)
+                    .is_some_and(|worker| worker.handle.same_worker(handle))
+            }) {
+                return Err(ProtocolError::new(
+                    ProtocolErrorCode::TerminalUnavailable,
+                    format!("Terminal {id} is completing retirement; retry when cleanup settles"),
+                    true,
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Runs `visit` under the presentation lock across all live workers so
