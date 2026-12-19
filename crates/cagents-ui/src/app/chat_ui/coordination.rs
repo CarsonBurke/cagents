@@ -2270,7 +2270,14 @@ impl Runtime {
         let mut rows: Vec<Element<'a, Message>> = Vec::new();
         let mut only: Option<Row> = None;
         let mut opened = false;
-        for ((step, row), page_head) in self.step_rows(item, coordinated).zip(page_heads.by_ref()) {
+        let step_entries: Vec<_> = self
+            .step_rows(item, coordinated)
+            .zip(page_heads.by_ref())
+            .filter(|((step, row), _)| row.is_some() || step.shown_page().is_some())
+            .collect();
+        let entry_count = step_entries.len();
+        for (entry_index, ((step, row), page_head)) in step_entries.into_iter().enumerate() {
+            let has_following = entry_index + 1 < entry_count;
             match (row, step.shown_page()) {
                 (Some(row), _) => {
                     let open = self.step_open(item, row.place);
@@ -2284,17 +2291,20 @@ impl Runtime {
                     // not its detail shows, so the row pressed to open it
                     // keeps keyboard focus.
                     let detail: Element<'a, Message> = if open {
-                        widget::column::with_children(vec![
+                        let mut parts = vec![
                             step::hairline_divider(),
                             self.detail_with_actions(
                                 item,
                                 self.step_detail_rows(item, cached, step, Some(&row), settings),
                                 row.place,
                             ),
-                            step::hairline_divider(),
-                        ])
-                        .width(Length::Fill)
-                        .into()
+                        ];
+                        if has_following {
+                            parts.push(step::hairline_divider());
+                        }
+                        widget::column::with_children(parts)
+                            .width(Length::Fill)
+                            .into()
                     } else {
                         widget::Space::new().into()
                     };
@@ -2328,16 +2338,17 @@ impl Runtime {
             match (several, coordinated.only(), only.as_ref()) {
                 (false, Some(step), Some(row)) => {
                     let mut detail = self.step_detail_rows(item, cached, step, Some(row), settings);
-                    detail.extend(self.call_fold(item, cached, settings));
+                    detail.extend(self.call_fold(item, cached, settings, false));
                     children.push(step::hairline_divider());
                     children.push(self.detail_with_actions(item, detail, None));
                 }
                 _ => {
-                    if let Some(call) = self.call_fold(item, cached, settings) {
+                    if let Some(call) = self.call_fold(item, cached, settings, true) {
+                        children.push(step::hairline_divider());
                         children.push(
                             widget::container(call)
                                 .padding(
-                                    iced::Padding::from([step::GAP_XS, step::GAP_M])
+                                    iced::Padding::from([step::GAP_S, step::GAP_M])
                                         .bottom(step::GAP_S),
                                 )
                                 .width(Length::Fill)
@@ -2436,10 +2447,13 @@ impl Runtime {
         item: &chat::Item,
         cached: &CachedItem,
         settings: markdown::Settings,
+        shared: bool,
     ) -> Option<Element<'static, Message>> {
-        let label = match item.content {
-            ItemContent::Command { .. } => "Command",
-            ItemContent::Tool { .. } => "Tool call",
+        let label = match (&item.content, shared) {
+            (ItemContent::Command { .. }, true) => "Shared command",
+            (ItemContent::Command { .. }, false) => "Command",
+            (ItemContent::Tool { .. }, true) => "Shared tool call",
+            (ItemContent::Tool { .. }, false) => "Tool call",
             _ => return None,
         };
         let open = self.row_part_unfolded(item, CALL_PART);
@@ -3549,9 +3563,10 @@ impl Runtime {
             } else {
                 prose::view(reported, settings, self.target, self.find.as_deref())
             };
+            let report_part = step.part(REPORT_PART);
             return Some(self.captioned_block(
                 "Result".to_owned(),
-                self.folded(item, REPORT_PART, body, "Show more", design::sunken),
+                self.folded(item, &report_part, body, "Show more", design::sunken),
             ));
         }
         None

@@ -585,6 +585,7 @@ impl Runtime {
                 &mut self.opened,
                 &mut self.find_disclosure,
                 &self.expanded,
+                &self.unfolded,
                 &self.turns,
                 turns,
                 &snapshot.items,

@@ -1124,7 +1124,12 @@ impl Runtime {
             if self.reveal_failure_for_find(&plan.id).is_some() {
                 continue;
             }
-            let changed = if requires_row_identity(&self.colliding_row_ids, &item.id) {
+            let was_expanded = self.row_expanded(&item);
+            let opens_step = plan.parts.iter().any(|key| {
+                key.rsplit_once('#')
+                    .is_some_and(|(_, part)| coordination::is_step_open_part(part))
+            });
+            if requires_row_identity(&self.colliding_row_ids, &item.id) {
                 let row = self.row_target(&item);
                 for part in plan
                     .parts
@@ -1137,25 +1142,29 @@ impl Runtime {
                             .insert((row.clone(), part.to_owned()));
                     }
                 }
-                plan.expand
-                    && !self.row_expanded(&item)
-                    && self.find_expanded_rows.edit().insert(row)
+                if plan.expand && !opens_step && !was_expanded {
+                    self.find_expanded_rows.edit().insert(row);
+                }
             } else if let Some(child) = &child {
                 let disclosure = self.child_find_disclosure.entry(child.clone()).or_default();
                 for part in &plan.parts {
                     disclosure.part(part, self.child_unfolded.entry(child.clone()).or_default());
                 }
-                plan.expand
-                    && disclosure.item(
+                if plan.expand && !opens_step {
+                    disclosure.item(
                         &plan.id,
                         self.child_expanded.entry(child.clone()).or_default(),
-                    )
+                    );
+                }
             } else {
                 for part in &plan.parts {
                     self.find_disclosure.part(part, self.unfolded.edit());
                 }
-                plan.expand && self.find_disclosure.item(&plan.id, &mut self.expanded)
-            };
+                if plan.expand && !opens_step {
+                    self.find_disclosure.item(&plan.id, &mut self.expanded);
+                }
+            }
+            let changed = !was_expanded && self.row_expanded(&item);
             if changed
                 && matches!(
                     &item.content,
@@ -1372,12 +1381,21 @@ fn raw_scan_inner(
                 .any(chat::coordination::Coordination::is_card);
             // A card folds its call beneath what its steps said, which a
             // match there opens, where it is not in what they said: as
-            // their first step's detail, where it took several.
+            // its first disclosure step's detail, where it took several.
             if card && matched && raw_disclosure && parts.is_empty() {
                 charge(item.id.len().checked_add(256)?)?;
-                if coordinated.len() > 1 {
-                    let open =
-                        super::coordination::step_part(Some(0), super::coordination::OPEN_PART);
+                if coordinated.len() > 1
+                    && let Some(first_row) = coordinated.iter().position(|step| {
+                        !matches!(
+                            (&step.kind, &step.outcome.artifact),
+                            (chat::coordination::Kind::Artifact(_), Some(_))
+                        )
+                    })
+                {
+                    let open = super::coordination::step_part(
+                        Some(first_row),
+                        super::coordination::OPEN_PART,
+                    );
                     parts.push(format!("{}#{open}", item.id));
                 }
                 parts.push(format!("{}#{}", item.id, super::coordination::CALL_PART));

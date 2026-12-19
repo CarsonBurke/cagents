@@ -614,6 +614,206 @@ fn a_match_in_a_multi_step_card_opens_its_own_step_or_the_call() {
 }
 
 #[test]
+fn find_reveal_on_multistep_card_avoids_item_drift_and_prepares_colliding_rows() {
+    let make_multi = |id: &str| {
+        Arc::new(chat::Item {
+            id: id.into(),
+            role: chat::Role::Assistant,
+            content: ItemContent::Command {
+                label: String::new(),
+                command: "cagents send docs-review 'Rebase when ready.'\n\
+                          cagents send perf-audit 'The NEEDLE fix is in.'"
+                    .into(),
+                working_directory: "/project".into(),
+                action: chat::CommandAction::Run,
+                status: chat::ToolStatus::Succeeded,
+                exit_code: Some(0),
+                duration_ms: None,
+                output: "Sent 24aaf6b8 to session 5b1e0c2a \"docs-review\"; it arrives as \
+                         soon as that conversation is idle\nSent 9c0ffee1 to session \
+                         7c3d9e41 \"perf-audit\"; it arrives as soon as that conversation is idle"
+                    .into(),
+            },
+            at: None,
+            started_at: None,
+        })
+    };
+
+    let build = |items: Vec<Arc<chat::Item>>| {
+        let account = Account::system(Provider::Claude);
+        let session = fresh_chat_session(
+            Provider::Claude,
+            TerminalId::new(),
+            "/project".into(),
+            &account,
+            false,
+        )
+        .unwrap();
+        let handle = Arc::new(ClientHandle::fixture(
+            session.clone(),
+            Snapshot {
+                ready: true,
+                items,
+                ..Snapshot::default()
+            },
+        ));
+        let target = Target {
+            card: CardId::new(),
+            generation: 1,
+        };
+        let mut runtime = Runtime::new(
+            target,
+            session,
+            Connection::Live(handle),
+            true,
+            crate::settings::SyntaxTheme::default(),
+        );
+        preparation::drain_fixture(&mut runtime);
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.cards
+            .insert(target.card, CardRuntime::Chat(Box::new(runtime)));
+        (app, target)
+    };
+
+    // 1. Non-colliding multi-step card: Find opens step 1 via `1/open` without
+    //    adding a second item-level disclosure in `expanded`, so closing step 1
+    //    manually while Find stays active cleanly closes the card.
+    let item = make_multi("multi");
+    let (mut app, target) = build(vec![item.clone()]);
+    drop(find_for_test(&mut app, target, "NEEDLE".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
+    assert!(runtime.step_open(&item, Some(1)));
+    assert!(runtime.row_expanded(&item));
+    assert!(
+        !runtime.expanded.contains(&item.id),
+        "step open part is the single source of truth; item ID must not also enter `expanded`"
+    );
+    let row_target = runtime.row_target(&item);
+    drop(app.handle_chat_ui(Action::Unfold(target, row_target.clone(), "1/open".into())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.step_open(&item, Some(1)));
+    assert!(!runtime.row_expanded(&item));
+
+    // Clearing Find collapses Find-opened step/call parts while preserving a
+    // manually-opened sibling step (`0/open`).
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    drop(app.handle_chat_ui(Action::Unfold(target, row_target, "0/open".into())));
+    drop(find_for_test(&mut app, target, "9c0ffee1".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
+    assert!(runtime.step_open(&item, Some(0)));
+    assert!(runtime.row_part_unfolded(&item, coordination::CALL_PART));
+    assert!(!runtime.expanded.contains(&item.id));
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(
+        runtime.step_open(&item, Some(0)),
+        "manually opened step 0 stays open after Find clears"
+    );
+    assert!(
+        !runtime.row_part_unfolded(&item, coordination::CALL_PART),
+        "Find-opened call fold closes when Find clears"
+    );
+
+    // 2. Colliding-row-ID multi-step card: Find inserts `1/open` into
+    //    `find_unfolded_rows` and must still detect `!was_expanded` so raw
+    //    detail gets prepared, and clearing Find collapses it cleanly.
+    let prompt = Arc::new(chat::Item {
+        id: "prompt".into(),
+        role: chat::Role::User,
+        content: ItemContent::Text {
+            text: "check status".into(),
+            thinking: false,
+            phase: chat::Phase::Final,
+        },
+        at: None,
+        started_at: None,
+    });
+    let earlier = Arc::new(chat::Item {
+        id: "dup".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "echo ok".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: "ok".into(),
+        },
+        at: None,
+        started_at: None,
+    });
+    let colliding = make_multi("dup");
+    let (mut app, target) = build(vec![prompt, earlier, colliding.clone()]);
+    drop(find_for_test(&mut app, target, "NEEDLE".into()));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    preparation::drain_fixture(runtime);
+    assert!(runtime.colliding_row_ids.contains("dup"));
+    assert!(runtime.step_open(&colliding, Some(1)));
+    assert!(runtime.row_expanded(&colliding));
+    let cache_key = runtime.cache_key(&colliding).to_owned();
+    let cached = &runtime.cache[&cache_key];
+    assert!(
+        cached.tool_input.is_some() && cached.tool_output.is_some(),
+        "colliding-row-ID multi-step card revealed by Find must prepare raw detail"
+    );
+    drop(app.handle_chat_ui(Action::Find(target, String::new())));
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    assert!(!runtime.step_open(&colliding, Some(1)));
+    assert!(!runtime.row_expanded(&colliding));
+
+    // 3. Raw-call match on a multi-step card whose step 0 is a shown artifact
+    //    page opens the first disclosure row (`1/open`) rather than `0/open`.
+    let shown = cagents::artifact::Shown {
+        id: uuid::Uuid::from_u128(5),
+        title: "Notes".into(),
+        path: "/d/artifacts/notes.html".into(),
+        bytes: 1024,
+    };
+    let artifact_then_send = Arc::new(chat::Item {
+        id: "art-send".into(),
+        role: chat::Role::Assistant,
+        content: ItemContent::Command {
+            label: String::new(),
+            command: "cagents artifact show notes.html\ncagents send docs-review 'ready'".into(),
+            working_directory: "/project".into(),
+            action: chat::CommandAction::Run,
+            status: chat::ToolStatus::Succeeded,
+            exit_code: Some(0),
+            duration_ms: None,
+            output: format!(
+                "{}\nSent 9c0ffee1 to session 5b1e0c2a \"docs-review\"; it arrives as soon as \
+                 that conversation is idle",
+                cagents::artifact::shown_lines(&shown).trim_end()
+            ),
+        },
+        at: None,
+        started_at: None,
+    });
+    let input = RawInput {
+        query: "9c0ffee1".into(),
+        provider: Provider::Claude,
+        labels: Arc::default(),
+        directory: std::path::PathBuf::new(),
+        metadata: metadata_capacity(),
+        groups: vec![(
+            "group".into(),
+            vec![RawItem {
+                item: artifact_then_send,
+                raw_disclosure: true,
+                tools: Vec::new(),
+                report: None,
+            }],
+        )],
+    };
+    let (groups, _, _, _) = raw_scan(&input, "9c0ffee1", &|| true).unwrap();
+    assert_eq!(groups[0].1[0].parts, ["art-send#1/open", "art-send#call"]);
+}
+
+#[test]
 fn a_one_row_step_opens_on_a_match_in_what_it_said_or_its_tool_call() {
     let prompt = "say \"NEEDLE λ\"";
     let item = Arc::new(chat::Item {
