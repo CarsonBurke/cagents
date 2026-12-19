@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,12 +63,24 @@ class PruneWorktreesTest(unittest.TestCase):
         return Path(os.path.realpath(path))
 
     def test_dry_run_and_apply_preserve_unsafe_and_reserved_worktrees(self) -> None:
-        # Eligible merged branch worktree
+        # Advance main after creating a genuinely merged branch so the merged
+        # worktree is strictly behind origin/main (not a fresh worktree at tip).
         merged_wt = self.add_worktree("merged-feature", "-b", "feat/merged", "origin/main")
-        # Eligible detached worktree at origin/main
-        detached_wt = self.add_worktree("old-detached", "--detach", "origin/main")
+        (merged_wt / "merged.txt").write_text("shipped\n")
+        git(merged_wt, "add", "merged.txt")
+        git(merged_wt, "commit", "-m", "feature work")
+        git(self.repo, "merge", "--ff-only", "feat/merged")
+        (self.repo / "later.txt").write_text("later\n")
+        git(self.repo, "add", "later.txt")
+        git(self.repo, "commit", "-m", "later main commit")
+        git(self.repo, "push", "origin", "main")
+
+        # Eligible old detached worktree strictly behind origin/main
+        detached_wt = self.add_worktree("old-detached", "--detach", "HEAD~1")
+        # Brand-new worktree at origin/main tip with no commits -> must keep
+        fresh_wt = self.add_worktree("fresh-feature", "-b", "feat/fresh", "origin/main")
         # Dirty merged worktree (untracked file) -> must keep
-        dirty_wt = self.add_worktree("dirty-feature", "-b", "feat/dirty", "origin/main")
+        dirty_wt = self.add_worktree("dirty-feature", "-b", "feat/dirty", "HEAD~1")
         (dirty_wt / "notes.txt").write_text("wip\n")
         # Unmerged worktree -> must keep
         unmerged_wt = self.add_worktree("unmerged-feature", "-b", "feat/unmerged", "origin/main")
@@ -75,24 +88,43 @@ class PruneWorktreesTest(unittest.TestCase):
         git(unmerged_wt, "add", "work.txt")
         git(unmerged_wt, "commit", "-m", "unmerged work")
         # Locked merged worktree -> must keep
-        locked_wt = self.add_worktree("locked-feature", "-b", "feat/locked", "origin/main")
+        locked_wt = self.add_worktree("locked-feature", "-b", "feat/locked", "HEAD~1")
         git(self.repo, "worktree", "lock", str(locked_wt))
         # Reserved infrastructure worktrees -> must keep
-        sentinel_wt = self.add_worktree("main-build-sentinel-runner", "--detach", "origin/main")
-        evidence_wt = self.add_worktree("cev-pr1-before", "--detach", "origin/main")
-        install_wt = self.add_worktree(".install-local", "--detach", "origin/main")
+        sentinel_wt = self.add_worktree("main-build-sentinel-runner", "--detach", "HEAD~1")
+        evidence_wt = self.add_worktree("cev-pr1-before", "--detach", "HEAD~1")
+        install_wt = self.add_worktree(".install-local", "--detach", "HEAD~1")
         # Explicitly kept worktree -> must keep
-        kept_wt = self.add_worktree("keep-me", "-b", "feat/keep-me", "origin/main")
-        # Merged standalone branch (not checked out) -> must delete
-        git(self.repo, "branch", "chore/merged-only", "origin/main")
+        kept_wt = self.add_worktree("keep-me", "-b", "feat/keep-me", "HEAD~1")
+        # Merged standalone branch (had its own commit that was merged into main) -> must delete
+        git(self.repo, "checkout", "-b", "chore/merged-only", "HEAD~1")
+        (self.repo / "chore.txt").write_text("chore\n")
+        git(self.repo, "add", "chore.txt")
+        git(self.repo, "commit", "-m", "chore commit")
+        git(self.repo, "checkout", "main")
+        git(self.repo, "merge", "--no-ff", "-m", "merge chore", "chore/merged-only")
+        git(self.repo, "push", "origin", "main")
         # Stale admin entry (directory manually deleted)
-        vanished_wt = self.add_worktree("vanished", "--detach", "origin/main")
+        vanished_wt = self.add_worktree("vanished", "--detach", "HEAD~1")
         shutil.rmtree(vanished_wt)
 
-        # Dry run must change nothing and classify every entry accurately
+        # Default min-age-seconds keeps freshly created worktrees as "recent"
+        default_dry = run_prune(self.repo, "--json")
+        self.assertEqual(default_dry.returncode, 0, default_dry.stderr)
+        default_plan = json.loads(default_dry.stdout)
+        default_wt = {entry["path"]: (entry["action"], entry["reason"]) for entry in default_plan["worktrees"]}
+        self.assertEqual(default_wt[str(merged_wt)], ("keep", "recent"))
+        self.assertEqual(default_wt[str(fresh_wt)], ("keep", "recent"))
+        default_br = {entry["branch"]: (entry["action"], entry["reason"]) for entry in default_plan["branches"]}
+        self.assertEqual(default_br["chore/merged-only"], ("keep", "recent"))
+
+        # With --min-age-seconds 0, dry run removes genuinely merged stale worktrees
+        # while still preserving fresh worktrees with no commits even after main moved on.
         dry = run_prune(
             self.repo,
             "--json",
+            "--min-age-seconds",
+            "0",
             "--keep",
             str(kept_wt),
             "--keep-branch",
@@ -107,6 +139,7 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertEqual(wt_by_path[str(Path(os.path.realpath(self.repo)))], ("keep", "primary"))
         self.assertEqual(wt_by_path[str(merged_wt)], ("remove", "merged into origin/main"))
         self.assertEqual(wt_by_path[str(detached_wt)], ("remove", "merged into origin/main"))
+        self.assertEqual(wt_by_path[str(fresh_wt)], ("keep", "fresh (no own commits)"))
         self.assertEqual(wt_by_path[str(dirty_wt)], ("keep", "dirty"))
         self.assertEqual(wt_by_path[str(unmerged_wt)], ("keep", "unmerged"))
         self.assertEqual(wt_by_path[str(locked_wt)], ("keep", "locked"))
@@ -120,6 +153,7 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertEqual(br_by_name["main"], ("keep", "protected"))
         self.assertEqual(br_by_name["feat/merged"], ("delete", "merged into origin/main"))
         self.assertEqual(br_by_name["chore/merged-only"], ("delete", "merged into origin/main"))
+        self.assertEqual(br_by_name["feat/fresh"], ("keep", "checked out"))
         self.assertEqual(br_by_name["feat/dirty"], ("keep", "checked out"))
         self.assertEqual(br_by_name["feat/unmerged"], ("keep", "checked out"))
         self.assertEqual(br_by_name["feat/locked"], ("keep", "checked out"))
@@ -134,6 +168,8 @@ class PruneWorktreesTest(unittest.TestCase):
             self.repo,
             "--apply",
             "--json",
+            "--min-age-seconds",
+            "0",
             "--keep",
             str(kept_wt),
             "--keep-branch",
@@ -142,6 +178,7 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertEqual(applied.returncode, 0, applied.stderr)
         self.assertFalse(merged_wt.exists())
         self.assertFalse(detached_wt.exists())
+        self.assertTrue(fresh_wt.exists())
         self.assertTrue(dirty_wt.exists())
         self.assertTrue(unmerged_wt.exists())
         self.assertTrue(locked_wt.exists())
@@ -156,13 +193,23 @@ class PruneWorktreesTest(unittest.TestCase):
         self.assertNotIn("feat/merged", remaining_branches)
         self.assertNotIn("chore/merged-only", remaining_branches)
         self.assertIn("main", remaining_branches)
+        self.assertIn("feat/fresh", remaining_branches)
         self.assertIn("feat/dirty", remaining_branches)
         self.assertIn("feat/unmerged", remaining_branches)
         self.assertIn("feat/locked", remaining_branches)
         self.assertIn("feat/keep-me", remaining_branches)
 
         # Second run finds nothing left to prune
-        second = run_prune(self.repo, "--json", "--keep", str(kept_wt), "--keep-branch", "feat/keep-me")
+        second = run_prune(
+            self.repo,
+            "--json",
+            "--min-age-seconds",
+            "0",
+            "--keep",
+            str(kept_wt),
+            "--keep-branch",
+            "feat/keep-me",
+        )
         self.assertEqual(second.returncode, 0, second.stderr)
         second_plan = json.loads(second.stdout)
         self.assertEqual([w for w in second_plan["worktrees"] if w["action"] == "remove"], [])
@@ -171,42 +218,170 @@ class PruneWorktreesTest(unittest.TestCase):
 
     def test_current_worktree_is_never_removed(self) -> None:
         current_wt = self.add_worktree("inside-me", "-b", "feat/inside", "origin/main")
-        result = run_prune(current_wt, "--apply", "--json")
+        result = run_prune(current_wt, "--apply", "--json", "--min-age-seconds", "0", "--include-fresh")
         self.assertEqual(result.returncode, 0, result.stderr)
         plan = json.loads(result.stdout)
         wt_by_path = {entry["path"]: (entry["action"], entry["reason"]) for entry in plan["worktrees"]}
         self.assertEqual(wt_by_path[str(current_wt)], ("keep", "current"))
         self.assertTrue(current_wt.exists())
 
-    def test_include_gone_prunes_squash_merged_remote_deleted_branches(self) -> None:
+    def test_worktree_in_use_by_another_process_is_never_removed(self) -> None:
+        if not Path("/proc").is_dir():
+            self.skipTest("/proc is required for live process cwd detection")
+        in_use_wt = self.add_worktree("active-agent", "-b", "feat/active-agent", "origin/main")
+        holder = subprocess.Popen(
+            ["python3", "-c", "import time; time.sleep(30)"],
+            cwd=str(in_use_wt),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            result = run_prune(
+                self.repo,
+                "--apply",
+                "--json",
+                "--min-age-seconds",
+                "0",
+                "--include-fresh",
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            plan = json.loads(result.stdout)
+            wt_by_path = {entry["path"]: (entry["action"], entry["reason"]) for entry in plan["worktrees"]}
+            self.assertEqual(wt_by_path[str(in_use_wt)], ("keep", "in-use"))
+            self.assertTrue(in_use_wt.exists())
+        finally:
+            holder.terminate()
+            holder.wait(timeout=5)
+
+    def test_include_gone_prunes_squash_merged_but_preserves_unpushed_commits(self) -> None:
+        # Branch A: genuinely squash-merged into main, then remote branch deleted
         squashed_wt = self.add_worktree("squashed-pr", "-b", "feat/squashed", "origin/main")
         (squashed_wt / "change.txt").write_text("hello\n")
         git(squashed_wt, "add", "change.txt")
         git(squashed_wt, "commit", "-m", "squash candidate")
         git(squashed_wt, "push", "-u", "origin", "feat/squashed")
 
-        # Simulate GitHub squash merge deleting the remote branch without ancestry
+        # Simulate GitHub squash merge into main + remote branch deletion
+        (self.repo / "change.txt").write_text("hello\n")
+        git(self.repo, "add", "change.txt")
+        git(self.repo, "commit", "-m", "squash candidate (#1)")
+        git(self.repo, "push", "origin", "main")
         git(self.repo, "push", "origin", "--delete", "feat/squashed")
+
+        # Branch B: remote branch deleted WITHOUT merging its local commit (or
+        # extra local commit added after remote deletion) -> must NEVER be dropped!
+        unpushed_wt = self.add_worktree("unpushed-pr", "-b", "feat/unpushed", "origin/main")
+        (unpushed_wt / "wip.txt").write_text("do not lose me\n")
+        git(unpushed_wt, "add", "wip.txt")
+        git(unpushed_wt, "commit", "-m", "local commit")
+        git(unpushed_wt, "push", "-u", "origin", "feat/unpushed")
+        (unpushed_wt / "wip2.txt").write_text("extra unpushed commit\n")
+        git(unpushed_wt, "add", "wip2.txt")
+        git(unpushed_wt, "commit", "-m", "extra unpushed commit")
+        git(self.repo, "push", "origin", "--delete", "feat/unpushed")
+
         git(self.repo, "fetch", "--prune", "origin")
 
-        # Without --include-gone, unmerged branch is kept
-        default_run = run_prune(self.repo, "--json")
+        # Without --include-gone, both non-ancestor branches are kept
+        default_run = run_prune(self.repo, "--json", "--min-age-seconds", "0")
         self.assertEqual(default_run.returncode, 0, default_run.stderr)
         plan = json.loads(default_run.stdout)
         wt_by_path = {entry["path"]: (entry["action"], entry["reason"]) for entry in plan["worktrees"]}
         self.assertEqual(wt_by_path[str(squashed_wt)], ("keep", "unmerged"))
+        self.assertEqual(wt_by_path[str(unpushed_wt)], ("keep", "unmerged"))
 
-        # With --include-gone, clean [gone] worktree and branch are pruned
-        gone_run = run_prune(self.repo, "--include-gone", "--apply", "--json")
+        # With --include-gone, only the verified squash-merged worktree/branch is pruned;
+        # the [gone] branch with unmerged commits is preserved.
+        gone_run = run_prune(self.repo, "--include-gone", "--apply", "--json", "--min-age-seconds", "0")
         self.assertEqual(gone_run.returncode, 0, gone_run.stderr)
         gone_plan = json.loads(gone_run.stdout)
         wt_by_path = {entry["path"]: (entry["action"], entry["reason"]) for entry in gone_plan["worktrees"]}
-        self.assertEqual(wt_by_path[str(squashed_wt)], ("remove", "upstream gone"))
+        self.assertEqual(wt_by_path[str(squashed_wt)], ("remove", "upstream gone (squashed)"))
+        self.assertEqual(wt_by_path[str(unpushed_wt)], ("keep", "upstream gone (unmerged changes)"))
         self.assertFalse(squashed_wt.exists())
+        self.assertTrue(unpushed_wt.exists())
         branches = set(
             git(self.repo, "for-each-ref", "--format=%(refname:short)", "refs/heads").stdout.splitlines()
         )
         self.assertNotIn("feat/squashed", branches)
+        self.assertIn("feat/unpushed", branches)
+
+    def test_include_gone_preserves_merge_commit_edits_and_empty_commits(self) -> None:
+        # Branch with a merge commit that carries an extra edit not in main -> must keep
+        merge_wt = self.add_worktree("merge-edits", "-b", "feat/merge-edits", "origin/main")
+        (merge_wt / "from-branch.txt").write_text("base-change\n")
+        git(merge_wt, "add", "from-branch.txt")
+        git(merge_wt, "commit", "-m", "branch commit")
+        # Cherry-pick that commit onto main so `git cherry` sees `- <branch commit>`
+        branch_commit = git(merge_wt, "rev-parse", "HEAD").stdout.strip()
+        git(self.repo, "cherry-pick", branch_commit)
+        (self.repo / "main-only.txt").write_text("main\n")
+        git(self.repo, "add", "main-only.txt")
+        git(self.repo, "commit", "-m", "advance main")
+        git(self.repo, "push", "origin", "main")
+        git(merge_wt, "fetch", "origin")
+        # Merge origin/main into branch AND add an unmerged file inside the merge commit
+        git(merge_wt, "merge", "--no-commit", "--no-ff", "origin/main")
+        (merge_wt / "conflict-resolution.txt").write_text("manual resolution\n")
+        git(merge_wt, "add", "conflict-resolution.txt")
+        git(merge_wt, "commit", "-m", "merge main with resolution")
+        git(merge_wt, "push", "-u", "origin", "feat/merge-edits")
+        git(self.repo, "push", "origin", "--delete", "feat/merge-edits")
+
+        # Branch with an --allow-empty commit -> must keep
+        empty_wt = self.add_worktree("empty-commit", "-b", "feat/empty", "origin/main")
+        git(empty_wt, "commit", "--allow-empty", "-m", "marker commit")
+        git(empty_wt, "push", "-u", "origin", "feat/empty")
+        git(self.repo, "push", "origin", "--delete", "feat/empty")
+
+        git(self.repo, "fetch", "--prune", "origin")
+
+        gone_run = run_prune(self.repo, "--include-gone", "--apply", "--json", "--min-age-seconds", "0")
+        self.assertEqual(gone_run.returncode, 0, gone_run.stderr)
+        plan = json.loads(gone_run.stdout)
+        wt_by_path = {entry["path"]: (entry["action"], entry["reason"]) for entry in plan["worktrees"]}
+        self.assertEqual(wt_by_path[str(merge_wt)], ("keep", "upstream gone (unmerged changes)"))
+        self.assertEqual(wt_by_path[str(empty_wt)], ("keep", "upstream gone (unmerged changes)"))
+        self.assertTrue(merge_wt.exists())
+        self.assertTrue(empty_wt.exists())
+
+    def test_apply_refuses_if_worktree_or_branch_advances_after_planning(self) -> None:
+        import importlib.machinery
+        import importlib.util
+
+        loader = importlib.machinery.SourceFileLoader("prune_worktrees_mod", str(SCRIPT))
+        spec = importlib.util.spec_from_loader("prune_worktrees_mod", loader)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["prune_worktrees_mod"] = mod
+        spec.loader.exec_module(mod)
+
+        wt = self.add_worktree("toctou", "-b", "feat/toctou", "origin/main")
+        (wt / "shipped.txt").write_text("v1\n")
+        git(wt, "add", "shipped.txt")
+        git(wt, "commit", "-m", "v1")
+        git(self.repo, "merge", "--ff-only", "feat/toctou")
+        git(self.repo, "push", "origin", "main")
+
+        worktrees, branches, prunable_admin = mod.plan_prune(
+            repo=self.repo,
+            base_ref="origin/main",
+            cwd=self.repo,
+            keep_paths=set(),
+            keep_branches=set(),
+            include_gone=False,
+            min_age_seconds=0,
+            process_cwds=set(),
+        )
+        # Concurrent commit lands after planning, before apply
+        (wt / "new-work.txt").write_text("do not drop\n")
+        git(wt, "add", "new-work.txt")
+        git(wt, "commit", "-m", "concurrent commit")
+
+        with self.assertRaisesRegex(RuntimeError, "HEAD moved after planning"):
+            mod.apply_prune(self.repo, worktrees, branches, prunable_admin, base_ref="origin/main")
+        self.assertTrue(wt.exists())
 
     def test_prunes_only_empty_untracked_stray_shots_wrappers(self) -> None:
         stray = self.repo / "pr9999"
