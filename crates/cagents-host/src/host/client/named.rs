@@ -5,13 +5,13 @@ use crate::terminal_ipc::named::{
     AccountsHistory, AgentSchedule, ArtifactShow, AttachCheckedTerminal,
     AttachCheckedTerminalReply, AutomationJson, AutomationOpenPane, AutomationRunDetail,
     AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
-    AutomationWithVisibilityReply, CandidateList, CandidateRevision, ChatAnswerPending,
-    ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory, ChatOpenHistoryReply,
-    ChatPendingRequests, ChatPendingRequestsReply, MobileSessions, NamedEnvelope, Operation,
-    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat,
-    RoutingUsage, SessionListing, TerminalHookActivity, UpdateInterruptionImpact,
-    WorkspaceSequence, WorkspaceSequenceReply,
+    AutomationWithVisibilityReply, CandidateList, CandidateRevision, ChatAccountRoute,
+    ChatAnswerPending, ChatAnswerPendingReply, ChatAutomations, ChatChildren, ChatOpenHistory,
+    ChatOpenHistoryReply, ChatPendingRequests, ChatPendingRequestsReply, MobileSessions,
+    NamedEnvelope, Operation, PendingRequestLine, PhoneWatching, PhoneWatchingReply,
+    PrepareTerminalTranscript, RecoverTerminal, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RoutingUsage, SessionListing, TerminalHookActivity,
+    UpdateInterruptionImpact, WorkspaceSequence, WorkspaceSequenceReply,
 };
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -241,6 +241,28 @@ fn dispatch(
             let encoded =
                 serde_json::to_string(&outcome).map_err(|error| invalid(error.to_string()))?;
             reply::<RoutingUsage>(frame, proof, encoded, Vec::new())
+        }
+        Some(ChatAccountRoute::CAPABILITY) => {
+            let request = payload::<ChatAccountRoute>(frame)?;
+            let gate = control_gate(host);
+            // A Send waits on this answer; while the gate is held for a
+            // change, the chat starts on its draft's account instead.
+            let _shared = gate.try_shared().ok_or_else(control_gate::busy)?;
+            // Admitted as reading the accounts is: routing reads their usage
+            // and reserves one for a chat this connection is about to start.
+            admit_shared_request(
+                host,
+                client_id,
+                &ClientRequest::DeviceOperation {
+                    operation: device_service::Operation::AccountsRead,
+                },
+            )?;
+            let routed =
+                super::super::agent_execution::account_selection::route_chat(host, &request)
+                    .map_err(|message| {
+                        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false)
+                    })?;
+            reply::<ChatAccountRoute>(frame, proof, routed, Vec::new())
         }
         Some(ChatChildren::CAPABILITY) => {
             let request = payload::<ChatChildren>(frame)?;

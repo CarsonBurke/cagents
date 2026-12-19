@@ -32,6 +32,17 @@ impl ControlClient {
         )
     }
 
+    /// Asks the daemon to choose and reserve the account a native chat about
+    /// to start runs on; see [`crate::terminal_ipc::named::ChatAccountRoute`].
+    /// `Ok(None)` from a daemon that predates the route, whose caller starts
+    /// on the account it would have used without it.
+    pub fn chat_account_route(
+        &mut self,
+        request: crate::terminal_ipc::named::ChatAccountRoute,
+    ) -> Result<Option<crate::terminal_ipc::named::ChatAccountRouteReply>, ControlError> {
+        self.request_named(request)
+    }
+
     /// The agents the conversation of session or lineage `chat` started
     /// through cagents, open or closed, newest first: at most `limit`, up to
     /// [`crate::agent_execution::children::MAX_LISTED`]. `Ok(None)` from a

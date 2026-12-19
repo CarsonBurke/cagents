@@ -354,6 +354,114 @@ fn accounts_history_refuses_a_request_without_negotiation() {
     daemon.join().unwrap();
 }
 
+/// A new chat's account is chosen only for a connection that negotiated the
+/// route; any other is refused, and its caller starts the chat on the
+/// draft's own account. With no other account to choose, that is the answer.
+#[test]
+fn chat_account_route_answers_only_a_negotiated_connection() {
+    use crate::{
+        account::Account,
+        agent::Provider,
+        commands::RoutingReason,
+        control::ControlClient,
+        host::fixture_test,
+        process::CommandSpec,
+        terminal_ipc::{
+            ClientEnvelope, PROTOCOL_VERSION, ServerEnvelope, ServerMessage,
+            named::{ChatAccountRoute, NamedEnvelope, Operation as _},
+            read_frame, write_frame,
+        },
+    };
+    use std::{os::unix::net::UnixStream, thread};
+
+    const ROOT: &str = "CAGENTS_TEST_CHAT_ACCOUNT_ROUTE";
+    if std::env::var_os(ROOT).is_none() {
+        let directory = fixture_test::root("chat-account-route-", &std::env::temp_dir());
+        let root = directory.path();
+        let name = fixture_test::libtest_name(concat!(
+            module_path!(),
+            "::chat_account_route_answers_only_a_negotiated_connection"
+        ));
+        let command = fixture_test::exact(CommandSpec::new(std::env::current_exe().unwrap()), name);
+        let command = fixture_test::retain_env(command, fixture_test::DELEGATED_ENV);
+        let command = fixture_test::private_paths(command, root, &root.join("run"))
+            .env(ROOT, root)
+            .env("CODEX_HOME", root.join("codex"))
+            .timeout(Duration::from_secs(15));
+        fixture_test::run(&command);
+        return;
+    }
+
+    let host = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let account = Account::system(Provider::Codex);
+    let request = |chat| ChatAccountRoute {
+        chat,
+        provider: Provider::Codex,
+        repository: None,
+        preferred: account.id(),
+        model: None,
+        reasoning_effort: None,
+    };
+
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(super::HANDSHAKE_TIMEOUT))
+        .unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon_host));
+    write_frame(
+        &mut stream,
+        &ClientEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: 1,
+            proof: None,
+            request: ClientRequest::Connect {
+                expected_host: Some(proof.clone()),
+                resume: Vec::new(),
+            },
+        },
+    )
+    .unwrap();
+    read_frame::<ServerEnvelope>(&mut stream).unwrap().unwrap();
+    let unnegotiated = NamedEnvelope::new(
+        PROTOCOL_VERSION,
+        2,
+        proof,
+        ChatAccountRoute::CAPABILITY,
+        request(TerminalId::new()),
+    )
+    .unwrap();
+    write_frame(&mut stream, &unnegotiated.wire()).unwrap();
+    let refusal: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(
+        refusal.message,
+        ServerMessage::Error(error) if error.code == ProtocolErrorCode::InvalidRequest
+            && error.message.contains("did not negotiate")
+    ));
+    drop(stream);
+    daemon.join().unwrap();
+    assert_eq!(
+        host.account_reservations().lock().unwrap().len(),
+        0,
+        "a refused route reserves nothing"
+    );
+
+    let (stream, peer) = UnixStream::pair().unwrap();
+    let daemon_host = Arc::clone(&host);
+    let daemon = thread::spawn(move || super::serve_fixture_user(peer, USER, daemon_host));
+    let mut client = ControlClient::from_stream(stream).unwrap();
+    let routed = client
+        .chat_account_route(request(TerminalId::new()))
+        .unwrap()
+        .expect("a negotiated connection is answered");
+    assert_eq!(routed.account, account.id());
+    assert!(matches!(routed.reason, RoutingReason::SelectedAccount));
+    assert_eq!(host.account_reservations().lock().unwrap().len(), 1);
+    drop(client);
+    daemon.join().unwrap();
+}
+
 #[test]
 fn terminal_transcript_path_comes_from_the_negotiated_daemon() {
     use crate::terminal_ipc::{
