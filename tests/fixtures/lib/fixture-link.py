@@ -198,6 +198,89 @@ class DeviceLink:
                 device_input_open = False
 
 
+def _spawn_detached(command):
+    """Run `command` detached from the caller's process tree, as remote sshd does.
+
+    When a local daemon starts fixture-ssh (for example to relay device mail),
+    a direct child inherits the daemon as an ancestor and the target fixture
+    daemon rejects it as a hosted process. Double-forking reparents the
+    supervisor outside the caller's tree while keeping pipes and process-group
+    cleanup intact so no remote command leaks when the relay ends.
+    """
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    pid_r, pid_w = os.pipe()
+    status_r, status_w = os.pipe()
+
+    launcher = os.fork()
+    if launcher == 0:
+        for fd in (in_w, out_r, pid_r, status_r):
+            os.close(fd)
+        supervisor = os.fork()
+        if supervisor != 0:
+            os._exit(0)
+        try:
+            os.setsid()
+            # Keep the supervisor alive to reap `command` when SIGHUP ends it.
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            os.write(pid_w, f"{os.getpid()}\n".encode())
+            os.close(pid_w)
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    stdin=in_r,
+                    stdout=out_w,
+                    close_fds=True,
+                )
+            except OSError as error:
+                print(f"fixture-ssh: {error}", file=sys.stderr, flush=True)
+                os.close(in_r)
+                os.close(out_w)
+                os.write(status_w, b"127\n")
+                os.close(status_w)
+                os._exit(0)
+            os.close(in_r)
+            os.close(out_w)
+            code = proc.wait()
+            os.write(status_w, f"{code}\n".encode())
+            os.close(status_w)
+        except BaseException:
+            pass
+        os._exit(0)
+
+    for fd in (in_r, out_w, pid_w, status_w):
+        os.close(fd)
+    os.waitpid(launcher, 0)
+    pid_bytes = b""
+    while True:
+        chunk = os.read(pid_r, 64)
+        if not chunk:
+            break
+        pid_bytes += chunk
+    os.close(pid_r)
+    if not pid_bytes.strip():
+        for fd in (in_w, out_r, status_r):
+            os.close(fd)
+        raise OSError("failed to start detached fixture SSH command")
+    return int(pid_bytes.strip()), in_w, out_r, status_r
+
+
+def _read_exit_code(status_r, timeout=None):
+    if timeout is not None:
+        poller = select.poll()
+        poller.register(status_r, select.POLLIN | select.POLLHUP)
+        if not poller.poll(int(timeout * 1000)):
+            return None
+    data = b""
+    while True:
+        chunk = os.read(status_r, 64)
+        if not chunk:
+            break
+        data += chunk
+    text = data.strip()
+    return int(text) if text else 255
+
+
 def relay_command(device, host, command):
     """Relay a command after the SSH fixture has validated the login paths."""
     try:
@@ -205,19 +288,46 @@ def relay_command(device, host, command):
     except (ValueError, OverflowError) as error:
         print(f"fixture-ssh: {error}", file=sys.stderr)
         return 255
-    child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    pgid, in_w, out_r, status_r = _spawn_detached(command)
+    in_open = True
+    out_open = True
+
+    def close_in():
+        nonlocal in_open
+        if in_open:
+            in_open = False
+            os.close(in_w)
+
+    def close_out():
+        nonlocal out_open
+        if out_open:
+            out_open = False
+            os.close(out_r)
+
+    code = 255
+    exited = False
     try:
-        link.relay(child.stdin.fileno(), child.stdout.fileno(), child.stdin.close)
-        code = child.wait()
+        link.relay(in_w, out_r, close_in)
+        close_in()
+        close_out()
+        code = _read_exit_code(status_r)
+        exited = True
     except LinkLost as error:
         print(error, file=sys.stderr)
         code = 255
     finally:
-        if child.poll() is None:
-            child.send_signal(signal.SIGHUP)
+        close_in()
+        close_out()
+        if not exited:
             try:
-                child.wait(timeout=1)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.wait()
-    return code if code >= 0 else 255
+                os.killpg(pgid, signal.SIGHUP)
+            except ProcessLookupError:
+                pass
+            if _read_exit_code(status_r, timeout=1.0) is None:
+                try:
+                    os.killpg(pgid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                _read_exit_code(status_r, timeout=0.5)
+        os.close(status_r)
+    return code if code is not None and code >= 0 else 255
