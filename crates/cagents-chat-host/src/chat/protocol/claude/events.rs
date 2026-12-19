@@ -60,6 +60,183 @@ impl Claude {
         };
         self.context_usage_stale = true;
 
+        // Reconcile process-scoped background work before clearing conversation
+        // state: dead, superseded, and foreground entries leave with the cleared
+        // conversation, while surviving live background agents continue as
+        // visible background work in the new conversation (#7832).
+        let ended_or_superseded: HashSet<String> = self
+            .ended_agents
+            .iter()
+            .map(|(id, _)| id.clone())
+            .chain(self.superseded_agents.iter().cloned())
+            .collect();
+        let live_background: HashSet<String> = self
+            .background_agents
+            .iter()
+            .filter(|id| {
+                !ended_or_superseded.contains(id.as_str())
+                    && !self.agent_row_status(id).is_some_and(|status| {
+                        matches!(
+                            status,
+                            ToolStatus::Failed
+                                | ToolStatus::Denied
+                                | ToolStatus::Stopped
+                                | ToolStatus::Ended
+                        )
+                    })
+            })
+            .cloned()
+            .collect();
+        self.background_agents = live_background;
+        self.waiting_agents
+            .retain(|id| self.background_agents.contains(id));
+        self.stranded_agents
+            .retain(|id, _| self.background_agents.contains(id));
+        let foreground: HashSet<String> = self.foreground_tasks.iter().cloned().collect();
+        let dead_task = |task: &String| -> bool {
+            if foreground.contains(task) {
+                return true;
+            }
+            let has_live_owner =
+                self.agent_calls
+                    .iter()
+                    .any(|(agent, tool)| agent == task && self.background_agents.contains(tool))
+                    || self.agent_task_calls.iter().any(|(tool, bound)| {
+                        bound == task && self.background_agents.contains(tool)
+                    });
+            let has_any_owner = self.agent_calls.iter().any(|(agent, _)| agent == task)
+                || self.agent_task_calls.iter().any(|(_, bound)| bound == task);
+            has_any_owner && !has_live_owner
+        };
+        self.started_tasks.retain(|task| !dead_task(task));
+        self.tasks.retain(|task| !dead_task(task));
+        self.command_tasks.retain(|task| !foreground.contains(task));
+
+        let mut surviving: Vec<String> = self.background_agents.iter().cloned().collect();
+        surviving.sort_by(|a, b| {
+            self.agent_profiles
+                .position(a)
+                .unwrap_or(usize::MAX)
+                .cmp(&self.agent_profiles.position(b).unwrap_or(usize::MAX))
+                .then_with(|| a.cmp(b))
+        });
+
+        let live_task = |task: &str| -> bool {
+            self.background_level
+                .as_ref()
+                .is_some_and(|live| live.iter().any(|known| known == task))
+                || self.started_tasks.iter().any(|known| known == task)
+                || self.tasks.iter().any(|known| known == task)
+                || self
+                    .agent_calls
+                    .iter()
+                    .any(|(agent, tool)| agent == task && self.background_agents.contains(tool))
+                || self
+                    .agent_task_calls
+                    .iter()
+                    .any(|(tool, bound)| bound == task && self.background_agents.contains(tool))
+        };
+        let kept_reports: Vec<(String, ReportTask, String)> = self
+            .report_tasks
+            .iter()
+            .filter(|(task, _, _)| live_task(task))
+            .filter_map(|(task, kind, body)| {
+                self.tool_bodies
+                    .load(body)
+                    .map(|name| (task.clone(), *kind, name))
+            })
+            .collect();
+
+        // Retain in-flight child message/carrier correlation and tool state for
+        // surviving background agents so mid-message carriers, in-flight child
+        // Read/Edit/Bash/Skill calls, and forwarded child background commands
+        // keep working seamlessly across `/clear`. When no background agent
+        // survives, all of these become empty (preserving zero resident bytes).
+        let surviving_set = &self.background_agents;
+        let is_surviving_scope = |key: &ScopedId| -> bool {
+            key.parent
+                .as_deref()
+                .is_some_and(|parent| surviving_set.contains(parent))
+        };
+        let kept_child_tools: Vec<(ScopedId, ToolKind, Option<ToolStatus>, Option<Item>)> = self
+            .tool_order
+            .iter()
+            .filter(|key| is_surviving_scope(key))
+            .filter_map(|key| {
+                self.tools.get(key).map(|tool| {
+                    (
+                        key.clone(),
+                        tool.kind,
+                        tool.status,
+                        tool.load(&self.tool_bodies),
+                    )
+                })
+            })
+            .collect();
+        let kept_evicted_launches: Vec<(ScopedId, ToolKind, Option<ToolStatus>, Option<Item>)> =
+            self.evicted_launches
+                .iter()
+                .filter(|(key, _)| is_surviving_scope(key))
+                .map(|(key, tool)| {
+                    (
+                        key.clone(),
+                        tool.kind,
+                        tool.status,
+                        tool.load(&self.tool_bodies),
+                    )
+                })
+                .collect();
+        let kept_child_tool_ids: HashSet<String> = kept_child_tools
+            .iter()
+            .map(|(key, ..)| key.id.clone())
+            .chain(kept_evicted_launches.iter().map(|(key, ..)| key.id.clone()))
+            .chain(
+                self.launches
+                    .iter()
+                    .filter(|key| is_surviving_scope(key))
+                    .map(|key| key.id.clone()),
+            )
+            .collect();
+        self.message_offsets
+            .retain(|key, _| is_surviving_scope(key));
+        self.message_order.retain(is_surviving_scope);
+        self.carrier_parent
+            .retain(|_, parent| surviving_set.contains(parent));
+        self.carrier_order
+            .retain(|carrier| self.carrier_parent.contains_key(carrier));
+        self.carrier_offsets
+            .retain(|carrier, _| self.carrier_parent.contains_key(carrier));
+        self.carrier_items
+            .retain(|carrier, _| self.carrier_parent.contains_key(carrier));
+        self.edit_tools.retain(|key, _| is_surviving_scope(key));
+        self.tool_inputs.retain(|key, _| is_surviving_scope(key));
+        self.tool_input_order.retain(is_surviving_scope);
+        self.skill_loads.retain(|(key, _)| is_surviving_scope(key));
+        self.loaded_skills.retain(is_surviving_scope);
+        self.launches.retain(is_surviving_scope);
+        self.command_task_calls
+            .retain(|(_, tool)| kept_child_tool_ids.contains(tool));
+
+        self.represented_agents.clear();
+        for id in &surviving {
+            let status = if self.waiting_agents.contains(id) {
+                ToolStatus::Waiting
+            } else {
+                ToolStatus::Running
+            };
+            self.represented_agents.set(id, status);
+        }
+        self.labelled_agents.retain(|id| {
+            self.background_agents.contains(id)
+                && self
+                    .agent_profiles
+                    .get(id)
+                    .is_some_and(|profile| !profile.label.kind.is_empty())
+        });
+        let surviving_set = &self.background_agents;
+        self.streams
+            .retain_parents(|parent| !parent.is_empty() && surviving_set.contains(parent));
+
         macro_rules! reset {
             ($this:expr, keep: [$($kept:ident),* $(,)?], forget: [$($forgotten:ident),* $(,)?] $(,)?) => {
                 let Self { $($kept: _,)* $($forgotten,)* } = $this;
@@ -108,19 +285,40 @@ impl Claude {
                 restore_durable_schedule,
                 owned_schedule,
                 // Background work belongs to the process: Claude Code keeps
-                // agent tasks running across a reset, and their later reports
-                // still name these.
+                // background tasks running across `/clear`, and their later
+                // frames, notices, and late launch receipts still name these.
                 background_level,
                 level_activity,
                 task_parents,
                 stranded_agents,
                 started_tasks,
+                tasks,
+                command_tasks,
+                subagent_tasks,
                 published_background_tasks,
                 background_agents,
-                restarted_agents,
                 waiting_agents,
                 agent_calls,
-                unreported_agents,
+                agent_task_calls,
+                ended_agents,
+                superseded_agents,
+                labelled_agents,
+                agent_profiles,
+                represented_agents,
+                streams,
+                carrier_offsets,
+                message_offsets,
+                message_order,
+                carrier_items,
+                carrier_parent,
+                carrier_order,
+                edit_tools,
+                tool_inputs,
+                tool_input_order,
+                skill_loads,
+                loaded_skills,
+                launches,
+                command_task_calls,
                 nested_calls,
                 nested_messages,
                 nested_tasks,
@@ -173,51 +371,32 @@ impl Claude {
                 root_message_starts,
                 root_results,
                 turn_carriers,
-                streams,
                 stream_events,
-                carrier_offsets,
-                message_offsets,
-                message_order,
-                carrier_items,
-                carrier_parent,
-                carrier_order,
                 retracted,
                 retracted_order,
                 tools,
                 tool_bodies,
-                labelled_agents,
                 visible_task_rows,
-                edit_tools,
-                skill_loads,
                 attached_files,
-                loaded_skills,
                 plan_calls,
                 plan_tasks,
-                tool_inputs,
-                tool_input_order,
                 dismissed_denials,
                 blocked_calls,
                 history_blocked_calls,
                 proposals,
                 tool_order,
                 agent_order,
-                tasks,
                 report_tasks,
-                command_tasks,
-                subagent_tasks,
                 foreground_tasks,
                 task_outcomes,
                 history_outcomes,
-                launches,
                 evicted_launches,
                 failure_receipts,
                 delivered_task_endings,
                 handed_back,
                 addressed_agents,
-                agent_task_calls,
-                ended_agents,
-                superseded_agents,
-                command_task_calls,
+                restarted_agents,
+                unreported_agents,
                 unconfirmed_agents,
                 recent_failed_agents,
                 accepted_user_prompts,
@@ -229,6 +408,42 @@ impl Claude {
                 turn_visible_content,
             ],
         );
+
+        // Re-save live report task metadata and surviving child tools into the
+        // fresh `tool_bodies` cache so surviving background agents keep their
+        // Report kind/name and in-flight child tool calls while empty resets
+        // leave `tool_bodies.resident_bytes == 0`.
+        for (task, kind, name) in kept_reports {
+            let body = self.tool_bodies.save(&name, name.len(), None);
+            self.report_tasks.push_back((task, kind, body));
+            if self.report_tasks.len() > MAX_TOOLS {
+                let (_, _, old) = self.report_tasks.pop_front().unwrap();
+                self.tool_bodies.remove(old);
+            }
+        }
+        for (key, kind, status, item) in kept_child_tools {
+            let tool = match item {
+                Some(item) => Tool::save(&mut self.tool_bodies, &item, None),
+                None => Tool {
+                    kind,
+                    status,
+                    body: Body::Unavailable,
+                },
+            };
+            self.tools.insert(key.clone(), tool);
+            self.tool_order.push_back(key);
+        }
+        for (key, kind, status, item) in kept_evicted_launches {
+            let tool = match item {
+                Some(item) => Tool::save(&mut self.tool_bodies, &item, None),
+                None => Tool {
+                    kind,
+                    status,
+                    body: Body::Unavailable,
+                },
+            };
+            self.evicted_launches.insert(key, tool);
+        }
 
         for (_, submission) in std::mem::take(&mut self.submissions) {
             if submission.courier {
@@ -248,6 +463,28 @@ impl Claude {
             reason: "Claude reset the conversation".into(),
         });
         step.events.push(Event::OpeningHistoryComplete);
+        // Re-emit surviving live background agents so the cleared conversation
+        // shows ongoing background work consistently (matching Claude Code's
+        // surviving task set, sidebar activity, stop controls, and background
+        // task count).
+        for id in surviving {
+            let status = if self.waiting_agents.contains(&id) {
+                ToolStatus::Waiting
+            } else {
+                ToolStatus::Running
+            };
+            let profile = self.agent_profiles.get(&id).cloned().unwrap_or_default();
+            step.events.push(Event::Subagent {
+                id,
+                kind: profile.label.kind,
+                description: profile.label.description,
+                status: Some(status),
+                background: Some(true),
+                model: profile.model,
+                waiting: Some(false),
+                detail: (status == ToolStatus::Waiting).then(|| WAITING_ON_BACKGROUND.to_owned()),
+            });
+        }
     }
 
     pub(super) fn receive_frame(&mut self, frame: Value) -> Result<Step, String> {
@@ -262,7 +499,8 @@ impl Claude {
         if parent.is_some_and(|parent| {
             self.nested_call(parent)
                 || (self.nested_messages.contains(parent)
-                    && !self.tools.contains_key(&ScopedId::new(None, parent)))
+                    && !self.tools.contains_key(&ScopedId::new(None, parent))
+                    && !self.represented_agents.contains(parent))
         }) {
             // Forwarded grandchildren have no independent transcript in the
             // lead conversation. Their launch/result tool row is retained in
@@ -804,6 +1042,8 @@ impl Claude {
                     .as_str()
                     .filter(|id| !id.is_empty())
                 {
+                    let already_settled_pre_clear = !self.represented_agent(parent)
+                        && (self.ended_agent(parent).is_some() || self.is_superseded(parent));
                     // A child result settles this exact delegated turn, not the
                     // parent's prompt, usage, interrupt or accepted execution.
                     let errors = content_text(&frame["errors"]);
@@ -825,12 +1065,20 @@ impl Claude {
                     };
                     if status != ToolStatus::Waiting {
                         self.background_agents.remove(parent);
+                        if self.ended_agent(parent) != Some(ToolStatus::Stopped) {
+                            self.ended_agents.retain(|(known, _)| known != parent);
+                            self.ended_agents.push_back((parent.into(), status));
+                            if self.ended_agents.len() > MAX_TOOLS {
+                                self.ended_agents.pop_front();
+                            }
+                        }
                     }
                     if let Some(tool) = self.tools.get_mut(&ScopedId::new(None, parent))
                         && !matches!(tool.kind, ToolKind::Command(_) | ToolKind::Changes)
                     {
                         tool.status = Some(status);
                     }
+                    self.set_represented_status(parent, status);
                     let settled = |task: &String| {
                         self.agent_task_calls
                             .iter()
@@ -852,6 +1100,13 @@ impl Claude {
                         self.task_ended(&task, status);
                     }
                     self.end_stream(parent, &mut step);
+                    if already_settled_pre_clear {
+                        self.remember_failure_receipt(receipt);
+                        return Ok(step);
+                    }
+                    if !self.agent_tool(parent) {
+                        self.represented_agents.set(parent, status);
+                    }
                     if frame["is_error"].as_bool() == Some(true) && !detail.is_empty() {
                         step.events.push(Event::SubagentItem {
                             id: parent.into(),

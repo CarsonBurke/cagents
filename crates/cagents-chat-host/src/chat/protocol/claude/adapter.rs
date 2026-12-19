@@ -376,11 +376,17 @@ impl Adapter for Claude {
                     .filter(|_| !named.contains(id))
                     .cloned()
                     .unwrap_or_default();
+                if let Some(full_label) = history.agent_labels.get(id) {
+                    self.record_agent_profile(id, full_label.clone(), None);
+                }
                 let status = if self.is_superseded(id) {
                     &ToolStatus::Ended
                 } else {
                     status
                 };
+                if !self.agent_tool(id) {
+                    self.represented_agents.set(id, *status);
+                }
                 if *status == ToolStatus::Stopped {
                     self.ended_agents.push_back((id.clone(), *status));
                 } else if *status == ToolStatus::Ended {
@@ -824,7 +830,7 @@ impl Adapter for Claude {
 
     fn receive(&mut self, frame: Value) -> Result<Step, String> {
         let mut step = self.receive_frame(frame)?;
-        for event in &mut step.events {
+        step.events.retain_mut(|event| {
             if let Event::Subagent {
                 id,
                 status,
@@ -835,12 +841,16 @@ impl Adapter for Claude {
             } = event
                 && self.is_superseded(id)
             {
+                if !self.represented_agent(id) {
+                    return false;
+                }
                 *status = Some(ToolStatus::Ended);
                 *waiting = Some(false);
                 *background = Some(false);
                 *detail = Some("Superseded by a later run of this agent".into());
             }
-        }
+            true
+        });
         for event in &step.events {
             if let Event::Subagent {
                 id,

@@ -1344,8 +1344,17 @@ struct Claude {
     tool_bodies: Bodies,
     /// Agent calls that published what their agent goes by. A child's own
     /// frames carry its type and task, which must not rename it. Bounded by
-    /// `tools`.
+    /// `tools` (and surviving background agents across conversation reset).
     labelled_agents: HashSet<String>,
+    /// Name, description, and model for direct Agent calls, bounded by
+    /// `MAX_TOOLS`, so surviving or restarted agents keep their labels across
+    /// a conversation reset.
+    agent_profiles: AgentProfiles,
+    /// Direct agents represented by a `Subagent` row in the current
+    /// conversation without a `self.tools` entry (surviving live background
+    /// agents after a reset, earlier-page history agents, or restarted pre-
+    /// clear agents), with their latest status.
+    represented_agents: RepresentedAgents,
     /// Synthetic task rows shown before their Agent tool is known. Bounded by
     /// the same cache as task tools, so late correlation can retract one row.
     visible_task_rows: HashSet<String>,
@@ -1961,12 +1970,176 @@ impl AgentLabel {
         }
     }
 
+    fn bounded(kind: &str, description: &str) -> Self {
+        let clamp = |text: &str| text.chars().take(Self::LIMIT).collect::<String>();
+        Self {
+            kind: clamp(kind),
+            description: clamp(description.trim()),
+        }
+    }
+
     fn len(&self) -> usize {
         self.kind.len() + self.description.len()
     }
 
     fn is_empty(&self) -> bool {
         self.kind.is_empty() && self.description.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct AgentProfile {
+    label: AgentLabel,
+    model: Option<String>,
+    /// True when populated from an authoritative `Agent` call or history index
+    /// rather than a child frame or `task_started` fallback.
+    authoritative: bool,
+}
+
+/// Bounded name/description/model registry for direct agents so surviving or
+/// restarted background agents keep their identity after `conversation_reset`.
+#[derive(Default)]
+struct AgentProfiles {
+    entries: HashMap<String, AgentProfile>,
+    order: VecDeque<String>,
+}
+
+impl AgentProfiles {
+    fn insert_entry(
+        &mut self,
+        id: &str,
+        label: AgentLabel,
+        model: Option<String>,
+        authoritative: bool,
+        is_live: impl Fn(&str) -> bool,
+    ) {
+        self.entries.insert(
+            id.to_owned(),
+            AgentProfile {
+                label,
+                model,
+                authoritative,
+            },
+        );
+        self.order.push_back(id.to_owned());
+        if self.order.len() > MAX_TOOLS {
+            let evict = self
+                .order
+                .iter()
+                .position(|known| !is_live(known))
+                .unwrap_or(0);
+            if let Some(oldest) = self.order.remove(evict) {
+                self.entries.remove(&oldest);
+            }
+        }
+    }
+
+    fn record(
+        &mut self,
+        id: &str,
+        label: AgentLabel,
+        model: Option<String>,
+        is_live: impl Fn(&str) -> bool,
+    ) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.entries.get_mut(id) {
+            if !label.kind.is_empty() {
+                existing.label.kind = label.kind;
+            }
+            if !label.description.is_empty() {
+                existing.label.description = label.description;
+            }
+            if model.is_some() {
+                existing.model = model;
+            }
+            existing.authoritative = true;
+            return;
+        }
+        self.insert_entry(id, label, model, true, is_live);
+    }
+
+    fn record_fallback(
+        &mut self,
+        id: &str,
+        kind: &str,
+        description: &str,
+        is_live: impl Fn(&str) -> bool,
+    ) {
+        if id.is_empty() || (kind.is_empty() && description.trim().is_empty()) {
+            return;
+        }
+        let fallback = AgentLabel::bounded(kind, description);
+        if let Some(existing) = self.entries.get_mut(id) {
+            if existing.label.kind.is_empty() && !fallback.kind.is_empty() {
+                existing.label.kind = fallback.kind;
+            }
+            if existing.label.description.is_empty() && !fallback.description.is_empty() {
+                existing.label.description = fallback.description;
+            }
+            return;
+        }
+        self.insert_entry(id, fallback, None, false, is_live);
+    }
+
+    fn get(&self, id: &str) -> Option<&AgentProfile> {
+        self.entries.get(id)
+    }
+
+    fn position(&self, id: &str) -> Option<usize> {
+        self.order.iter().position(|known| known == id)
+    }
+}
+
+/// Direct agents represented in the current conversation's `Snapshot::subagents`
+/// without an entry in `self.tools` (surviving background agents after reset,
+/// earlier-page history agents, or pre-clear agents restarted via SendMessage).
+#[derive(Default)]
+struct RepresentedAgents {
+    statuses: HashMap<String, ToolStatus>,
+    order: VecDeque<String>,
+}
+
+impl RepresentedAgents {
+    fn contains(&self, id: &str) -> bool {
+        self.statuses.contains_key(id)
+    }
+
+    fn status(&self, id: &str) -> Option<ToolStatus> {
+        self.statuses.get(id).copied()
+    }
+
+    fn set(&mut self, id: &str, status: ToolStatus) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some(existing) = self.statuses.get_mut(id) {
+            *existing = status;
+            return;
+        }
+        self.statuses.insert(id.to_owned(), status);
+        self.order.push_back(id.to_owned());
+        if self.order.len() > MAX_TOOLS {
+            let evict = self
+                .order
+                .iter()
+                .position(|known| {
+                    !self
+                        .statuses
+                        .get(known)
+                        .is_some_and(|s| matches!(s, ToolStatus::Running | ToolStatus::Waiting))
+                })
+                .unwrap_or(0);
+            if let Some(oldest) = self.order.remove(evict) {
+                self.statuses.remove(&oldest);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.statuses.clear();
+        self.order.clear();
     }
 }
 /// What an agent goes by: the name its Agent call asked for, else the first
@@ -3059,28 +3232,25 @@ impl Claude {
                             *status
                         });
                 }
-                // Lifecycle bookkeeping and notification summaries still need
-                // the synthetic tool. Only its duplicate presentation is hidden.
-                // A subagent's command is shown in its transcript when Claude
-                // Code forwards the call; until then this row is all that
-                // shows it ran, or how it failed.
-                let represented = call.is_some()
-                    || known_tool
-                        .as_deref()
-                        .or_else(|| frame["tool_use_id"].as_str())
-                        .is_some_and(|tool| self.agent_tool(tool));
                 // A restart under a call that isn't the Agent's own, or after it
-                // ended, runs apart from any turn: no tool result will settle it.
-                if started
-                    && let Some(tool) = &known_tool
-                    && (frame["tool_use_id"].as_str() != Some(tool.as_str())
-                        || self.ended_agent(tool).is_some()
-                        // Its foreground result has already been delivered.
-                        || self
-                            .tools
-                            .get(&ScopedId::new(None, tool))
-                            .and_then(|call| call.status)
-                            .is_some_and(|status| status != ToolStatus::Running))
+                // ended, or an explicit background promotion runs apart from any
+                // turn: no tool result will settle it.
+                if let Some(tool) = &known_tool
+                    && !self.is_superseded(tool)
+                    && ((started
+                        && (frame["tool_use_id"].as_str() != Some(tool.as_str())
+                            || (patch["is_backgrounded"].as_bool() == Some(true)
+                                && self.known_direct_agent(tool))
+                            || self.ended_agent(tool).is_some()
+                            // Its foreground result has already been delivered.
+                            || self
+                                .agent_row_status(tool)
+                                .is_some_and(|status| status != ToolStatus::Running)))
+                        || (!started
+                            && ended.is_none()
+                            && patch["is_backgrounded"].as_bool() == Some(true)
+                            && self.known_direct_agent(tool)
+                            && self.ended_agent(tool).is_none()))
                 {
                     self.background_agents.insert(tool.clone());
                 }
@@ -3098,6 +3268,21 @@ impl Claude {
                     }),
                     step,
                 );
+                // Lifecycle bookkeeping and notification summaries still need
+                // the synthetic tool. Only its duplicate presentation is hidden.
+                // Computed after `update_task_agent` so a pre-clear agent that
+                // just re-entered `represented_agents` never also emits a
+                // duplicate synthetic `claude-task:` row.
+                let represented = call.is_some()
+                    || known_tool
+                        .as_deref()
+                        .or_else(|| frame["tool_use_id"].as_str())
+                        .is_some_and(|tool| {
+                            self.represented_agent(tool)
+                                || (!self.visible_task_rows.contains(&item.id)
+                                    && (self.ended_agent(tool).is_some()
+                                        || self.is_superseded(tool)))
+                        });
                 if let ItemContent::Tool {
                     status: current, ..
                 }
@@ -3164,6 +3349,12 @@ impl Claude {
                             ReportTask::Agent
                         };
                         let name = string(frame, "description").trim().to_owned();
+                        if let Some(tool) = &known_tool
+                            && !name.is_empty()
+                        {
+                            let kind = agent_label("", &name, "");
+                            self.record_agent_profile_fallback(tool, kind, &name);
+                        }
                         let body = self.tool_bodies.save(&name, name.len(), None);
                         self.report_tasks.push_back((task.into(), kind, body));
                         if self.report_tasks.len() > MAX_TOOLS {

@@ -434,11 +434,13 @@ impl Claude {
     /// conversation's agents, rather than one of its own.
     pub(super) fn nested_call(&self, tool: &str) -> bool {
         !self.tools.contains_key(&ScopedId::new(None, tool))
+            && !self.represented_agents.contains(tool)
             && (self.nested_calls.contains(tool) || self.nested_agent_tool(tool))
     }
 
     pub(super) fn nested_agent_tool(&self, tool: &str) -> bool {
         !self.tools.contains_key(&ScopedId::new(None, tool))
+            && !self.represented_agents.contains(tool)
             && self.tools.iter().any(|(key, item)| {
                 key.id == tool && key.parent.is_some() && item.kind == ToolKind::Agent
             })
@@ -487,7 +489,7 @@ impl Claude {
         let owner = launched
             .or_else(|| {
                 bindings()
-                    .find(|(tool, _)| self.agent_tool(tool))
+                    .find(|(tool, _)| self.represented_agent(tool))
                     .map(|(tool, _)| tool.as_str())
             })
             .or_else(|| bindings().next().map(|(tool, _)| tool.as_str()));
@@ -495,8 +497,8 @@ impl Claude {
             if (self.tools.keys().any(|key| key.id == owner) && !self.agent_tool(owner))
                 || bindings().any(|(tool, _)| {
                     tool != owner
-                        && (self.agent_tool(tool)
-                            || (launched.is_none() && !self.agent_tool(owner)))
+                        && (self.represented_agent(tool)
+                            || (launched.is_none() && !self.represented_agent(owner)))
                 })
             {
                 return Err(());
@@ -507,7 +509,8 @@ impl Claude {
             // name it, but its receipt does.
             if reported.is_some_and(|tool| {
                 tool != owner
-                    && (self.agent_tool(tool)
+                    && (self.represented_agent(tool)
+                        || self.is_superseded(tool)
                         || (!started
                             && !self.unique_tool_kind(tool, ToolKind::SendMessage)
                             && !bindings().any(|(known, _)| known == tool)))
@@ -518,7 +521,7 @@ impl Claude {
             // lifecycle binding without inventing that Agent's presentation.
             return Ok(Some(owner.to_owned()));
         }
-        let Some(tool) = reported.filter(|tool| self.agent_tool(tool)) else {
+        let Some(tool) = reported.filter(|tool| self.represented_agent(tool)) else {
             return Ok(None);
         };
         // A launch acknowledgement's agentId need not match the task ID that
@@ -562,11 +565,16 @@ impl Claude {
                 .and_then(|index| self.unreported_agents.remove(index))
                 .is_some();
         let background = self.background_agents.contains(tool)
-            || self
-                .agent_calls
-                .iter()
-                .any(|(agent, known)| agent == task && known == tool);
+            || ((self.represented_agent(tool)
+                || (self.ended_agent(tool).is_none() && !self.is_superseded(tool)))
+                && self
+                    .agent_calls
+                    .iter()
+                    .any(|(agent, known)| agent == task && known == tool));
         if ended == Some(ToolStatus::Waiting) {
+            if self.is_superseded(tool) {
+                return ToolStatus::Ended;
+            }
             if self.ended_agent(tool) == Some(ToolStatus::Stopped) {
                 return ToolStatus::Stopped;
             }
@@ -575,22 +583,39 @@ impl Claude {
             self.tasks.retain(|running| running != task);
             self.ended_agents.retain(|(known, _)| known != tool);
             self.background_agents.insert(tool.into());
-            if self.agent_tool(tool) || background {
-                step.events.push(subagent_status(
-                    tool.into(),
-                    ToolStatus::Waiting,
-                    detail,
-                    true,
-                ));
+            if self.represented_agent(tool) || background {
+                let mut event = subagent_status(tool.into(), ToolStatus::Waiting, detail, true);
+                if !self.represented_agent(tool) {
+                    if let Some(profile) = self.agent_profiles.get(tool)
+                        && let Event::Subagent {
+                            kind,
+                            description,
+                            model,
+                            ..
+                        } = &mut event
+                    {
+                        *kind = profile.label.kind.clone();
+                        *description = profile.label.description.clone();
+                        *model = profile.model.clone();
+                        if !kind.is_empty() {
+                            self.labelled_agents.insert(tool.into());
+                        }
+                    }
+                    self.represented_agents.set(tool, ToolStatus::Waiting);
+                } else {
+                    self.set_represented_status(tool, ToolStatus::Waiting);
+                }
+                step.events.push(event);
             }
             return ToolStatus::Waiting;
+        }
+        if self.is_superseded(tool) {
+            return ToolStatus::Ended;
         }
         let status = if started {
             self.ended_agents.retain(|(known, _)| known != tool);
             if self
-                .tools
-                .get(&ScopedId::new(None, tool))
-                .and_then(|tool| tool.status)
+                .agent_row_status(tool)
                 .is_some_and(|status| status != ToolStatus::Running)
                 && !self.restarted_agents.iter().any(|known| known == tool)
             {
@@ -628,25 +653,31 @@ impl Claude {
             && ended.is_some()
             && !self.background_agents.contains(tool)
             && !self.restarted_agents.iter().any(|known| known == tool)
-            && self
-                .tools
-                .get(&ScopedId::new(None, tool))
-                .and_then(|tool| tool.status)
-                == Some(status);
-        if !settled
-            && (self.agent_tool(tool) || background)
-            && (background || started || ended.is_some())
-        {
+            && self.agent_row_status(tool) == Some(status);
+        let visible = !self.is_superseded(tool)
+            && (self.represented_agent(tool) || self.background_agents.contains(tool));
+        if !settled && visible && (background || started || ended.is_some()) {
+            let (kind, description, model) = if !self.represented_agent(tool) {
+                let profile = self.agent_profiles.get(tool).cloned().unwrap_or_default();
+                if !profile.label.kind.is_empty() {
+                    self.labelled_agents.insert(tool.into());
+                }
+                self.represented_agents.set(tool, status);
+                (profile.label.kind, profile.label.description, profile.model)
+            } else {
+                self.set_represented_status(tool, status);
+                (String::new(), String::new(), None)
+            };
             step.events.push(Event::Subagent {
-                model: None,
+                model,
                 waiting: None,
                 // A new run or a sign of life replaces what the last run said.
                 detail: detail.map(str::to_owned).or_else(|| {
                     (started || reported || self.waiting_agents.contains(tool)).then(String::new)
                 }),
                 id: tool.into(),
-                kind: String::new(),
-                description: String::new(),
+                kind,
+                description,
                 status: Some(status),
                 background: background.then_some(true),
             });
@@ -774,7 +805,7 @@ impl Claude {
                 self.tasks.retain(|running| running != &task);
                 self.task_ended(&task, status);
             }
-            let represented = self.agent_tool(&owner);
+            let represented = self.represented_agent(&owner);
             if let Some(tool) = self.tools.get_mut(&key)
                 && tool.kind == ToolKind::Tool
             {
@@ -791,6 +822,68 @@ impl Claude {
                 }
             }
         }
+    }
+
+    /// Whether `tool` already has a `Subagent` row in the current conversation
+    /// (either via an `Agent` call in `self.tools` or via `represented_agents`).
+    pub(super) fn represented_agent(&self, tool: &str) -> bool {
+        self.agent_tool(tool) || self.represented_agents.contains(tool)
+    }
+
+    /// Latest known status of a represented agent row.
+    pub(super) fn agent_row_status(&self, tool: &str) -> Option<ToolStatus> {
+        self.tools
+            .get(&ScopedId::new(None, tool))
+            .and_then(|call| call.status)
+            .or_else(|| self.represented_agents.status(tool))
+    }
+
+    pub(super) fn set_represented_status(&mut self, tool: &str, status: ToolStatus) {
+        if self.represented_agents.contains(tool) {
+            self.represented_agents.set(tool, status);
+        }
+    }
+
+    pub(super) fn known_direct_agent(&self, tool: &str) -> bool {
+        self.represented_agent(tool)
+            || self.ended_agent(tool).is_some()
+            || self.is_superseded(tool)
+            || self.agent_profiles.get(tool).is_some()
+            || self.agent_calls.iter().any(|(_, known)| known == tool)
+            || self.agent_task_calls.iter().any(|(known, _)| known == tool)
+    }
+
+    pub(super) fn record_agent_profile(
+        &mut self,
+        id: &str,
+        label: AgentLabel,
+        model: Option<String>,
+    ) {
+        let background = &self.background_agents;
+        let represented = &self.represented_agents;
+        self.agent_profiles.record(id, label, model, |known| {
+            background.contains(known)
+                || represented
+                    .status(known)
+                    .is_some_and(|s| matches!(s, ToolStatus::Running | ToolStatus::Waiting))
+        });
+    }
+
+    pub(super) fn record_agent_profile_fallback(
+        &mut self,
+        id: &str,
+        kind: &str,
+        description: &str,
+    ) {
+        let background = &self.background_agents;
+        let represented = &self.represented_agents;
+        self.agent_profiles
+            .record_fallback(id, kind, description, |known| {
+                background.contains(known)
+                    || represented
+                        .status(known)
+                        .is_some_and(|s| matches!(s, ToolStatus::Running | ToolStatus::Waiting))
+            });
     }
 
     /// Keep the waiting set in step with what this frame reported, and treat
@@ -821,6 +914,7 @@ impl Claude {
         }
         for id in resumed {
             self.waiting_agents.remove(&id);
+            self.set_represented_status(&id, ToolStatus::Running);
             step.events
                 .push(subagent_status(id, ToolStatus::Running, Some(""), true));
         }
@@ -847,6 +941,7 @@ impl Claude {
             }
             self.background_agents.remove(previous);
             self.waiting_agents.remove(previous);
+            self.set_represented_status(previous, ToolStatus::Ended);
             self.restarted_agents.retain(|known| known != previous);
             self.ended_agents.retain(|(known, _)| known != previous);
             self.ended_agents
