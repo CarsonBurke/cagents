@@ -449,6 +449,7 @@ fn main() -> Result<()> {
             repository: repository.clone(),
             worktree: fixture.join("project"),
             selected_file: None,
+            reveal: None,
         }),
     };
     let original = if let Some(saved) = &restored {

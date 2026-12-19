@@ -448,6 +448,7 @@ impl Cagents {
             project,
             repository,
             worktree: worktree.clone(),
+            reveal: None,
         };
         let title = worktree
             .file_name()

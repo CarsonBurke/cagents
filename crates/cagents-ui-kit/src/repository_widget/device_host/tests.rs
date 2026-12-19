@@ -230,6 +230,7 @@ fn device_pane(device: &FixtureDevice) -> (RepositoryRuntime, CardId) {
         repository: WORKTREE.into(),
         worktree: WORKTREE.into(),
         selected_file: None,
+        reveal: None,
     });
     runtime.set_file_host(FileHost::Device(Arc::new(device.clone())));
     (runtime, CardId::new())

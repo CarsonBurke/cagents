@@ -79,6 +79,7 @@ fn kind(name: &str, index: usize) -> CardKind {
             repository: PathBuf::from(format!("/home/user/src/project-{}", index % 18)),
             worktree: PathBuf::from(format!("/home/user/src/project-{}", index % 18)),
             selected_file: None,
+            reveal: None,
         }),
         "browser" => CardKind::Browser(BrowserSession {
             id: BrowserId::new(),

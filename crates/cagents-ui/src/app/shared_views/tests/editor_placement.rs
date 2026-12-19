@@ -76,6 +76,7 @@ async fn check_editor_move(from_worktree: bool, destination_first: bool) {
         repository,
         worktree: worktree.clone(),
         selected_file: Some("notes.txt".into()),
+        reveal: None,
     };
     let neighbor = Pane {
         id: CardId::new(),

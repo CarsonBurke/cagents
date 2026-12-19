@@ -23,6 +23,7 @@ async fn opened(root: &Path, path: &str) -> (CardId, RepositoryRuntime) {
         repository: root.into(),
         worktree: root.into(),
         selected_file: Some(path.into()),
+        reveal: None,
     });
     let task = runtime.open_file(card, path.into());
     settle(&mut runtime, task).await;
@@ -1467,6 +1468,7 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
         repository: root.join(".git"),
         worktree: root.into(),
         selected_file: None,
+        reveal: None,
     });
     let task = runtime.refresh_visible(card);
     settle(&mut runtime, task).await;

@@ -1158,6 +1158,7 @@ impl Cagents {
             project,
             repository: view.repository.clone(),
             worktree: view.repository.clone(),
+            reveal: None,
         });
         runtime.set_standalone(true);
         // A device window reviews with the device's gh and Git, in the

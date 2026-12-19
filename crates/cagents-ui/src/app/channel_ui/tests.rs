@@ -1238,6 +1238,7 @@ fn channel_with_an_editor(
         repository: "/repo/.git".into(),
         worktree: "/repo".into(),
         selected_file: None,
+        reveal: None,
     });
     durable.cards.push(state);
     durable

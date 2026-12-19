@@ -1471,6 +1471,7 @@ fn transfer_rejects_missing_targets_and_foreign_file_views_without_any_mutation(
         repository: "/repo".into(),
         worktree: "/repo".into(),
         selected_file: None,
+        reveal: None,
     });
     seed(&mut r, a, vec![p.clone(), files.clone()]);
     let foreign = ChannelId::new();

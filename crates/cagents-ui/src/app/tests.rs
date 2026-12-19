@@ -3318,6 +3318,7 @@ fn resetting_settings_restores_autosave_for_an_already_open_editor() {
                     project: ProjectId::new(),
                     repository: directory.path().to_path_buf(),
                     worktree: directory.path().to_path_buf(),
+                    reveal: None,
                 },
                 &["notes.txt"],
             ))),
@@ -3980,6 +3981,7 @@ pub(super) fn editing_repository_app() -> (Cagents, CardId) {
             project: ProjectId::new(),
             repository: PathBuf::from("/repo/.git"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         });
     }
     insert_dirty_repository(&mut app, card);
@@ -4013,6 +4015,7 @@ impl CloseSaveFixture {
             repository: checkout.clone(),
             worktree: checkout,
             selected_file: None,
+            reveal: None,
         };
         let mut runtime = RepositoryRuntime::new_directory(descriptor.clone());
         runtime.set_auto_save(false);
@@ -6220,6 +6223,7 @@ fn pending_browser_navigation_waits_for_the_queued_file_list_refresh() {
                 repository: worktree.clone(),
                 worktree: worktree.clone(),
                 selected_file: None,
+                reveal: None,
             },
             &["tracked.rs"],
         );
@@ -9539,6 +9543,7 @@ mod repository_clone_navigation {
                 repository: self.root.join(".git"),
                 worktree: self.root.clone(),
                 selected_file: fixed_file.then(|| "current.txt".into()),
+                reveal: None,
             };
             app.set_residency(card, Residency::Hot);
             let state = app.card_state_mut(card).unwrap();
@@ -10657,6 +10662,7 @@ fn repository_card(app: &mut Cagents, worktree: &str) -> CardId {
         project: ProjectId::new(),
         repository: PathBuf::from(worktree),
         worktree: PathBuf::from(worktree),
+        reveal: None,
     };
     // The durable card names its kind, which decides whether it has an
     // inspector.
@@ -13197,6 +13203,7 @@ fn fresh_editor_load_returns_keyboard_without_saved_navigation() {
         repository: directory.path().into(),
         worktree: directory.path().into(),
         selected_file: None,
+        reveal: None,
     };
     Arc::make_mut(&mut app.durable)
         .cards
@@ -13241,6 +13248,7 @@ fn restored_editor_focus_waits_for_its_file_in_a_narrow_window() {
         repository: directory.path().into(),
         worktree: directory.path().into(),
         selected_file: None,
+        reveal: None,
     };
     Arc::make_mut(&mut app.durable)
         .cards
@@ -15628,6 +15636,7 @@ fn folder_projects_select_a_directory_scope_and_keep_their_mode_on_refresh() {
             project,
             repository: root.clone(),
             worktree: root.clone(),
+            reveal: None,
         },
     ));
     assert!(
@@ -16003,6 +16012,7 @@ fn pane_width_cycle_survives_serialization_and_scope_rebuilds_for_every_kind() {
             project: ProjectId::new(),
             repository: PathBuf::from("/repo"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         }),
         CardKind::Browser(crate::model::BrowserSession {
             id: crate::model::BrowserId::new(),
@@ -16139,6 +16149,7 @@ fn save_and_close_prepares_original_read_custody_without_prior_save() {
             repository: checkout.clone(),
             worktree: checkout.clone(),
             selected_file: None,
+            reveal: None,
         });
         runtime.set_auto_save(false);
         let open = runtime.update(RepositoryAction::OpenFile {
@@ -16350,6 +16361,7 @@ fn restored_static_cards_do_not_block_visible_terminal_admission() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repository"),
         worktree: PathBuf::from("/repository/worktree"),
+        reveal: None,
     });
     let now = Instant::now();
     let mut lifecycle = one_hot_lifecycle();
@@ -17317,6 +17329,7 @@ fn a_restored_title_is_normalised_before_it_reaches_any_surface() {
             project: ProjectId::new(),
             repository: PathBuf::from("/repo"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         }),
     };
     let mut state = WorkspaceState {

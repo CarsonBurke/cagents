@@ -34,6 +34,7 @@ async fn loaded(path: &Path) -> (RepositoryRuntime, CardId, crate::operation_rec
         repository: path.to_owned(),
         worktree: path.to_owned(),
         selected_file: None,
+        reveal: None,
     });
     let task = runtime.update(RepositoryAction::OpenFile {
         card,
@@ -72,6 +73,7 @@ async fn initial_load_completes_after_a_stale_first_read() {
         repository: checkout.path().to_owned(),
         worktree: checkout.path().to_owned(),
         selected_file: None,
+        reveal: None,
     });
     let initial = runtime.update(RepositoryAction::OpenFile {
         card,
@@ -409,6 +411,7 @@ async fn root_scope_owned_file_round_trip(path: &Path) {
         repository: source.clone(),
         worktree: source.clone(),
         selected_file: None,
+        reveal: None,
     });
     runtime.set_auto_save(false);
     let load = runtime.update(RepositoryAction::OpenFile {
@@ -646,6 +649,7 @@ async fn root_scope_can_publish_to_a_write_search_only_parent() {
         repository: source.clone(),
         worktree: source.clone(),
         selected_file: None,
+        reveal: None,
     });
     runtime.set_auto_save(false);
     let load = runtime.update(RepositoryAction::OpenFile {
@@ -873,6 +877,7 @@ async fn file_link_under_a_symlinked_directory_opens_and_saves_through_the_link(
             repository: linked.clone(),
             worktree: linked.clone(),
             selected_file: Some("notes.md".into()),
+            reveal: None,
         });
         runtime.set_auto_save(false);
         let task = runtime.initial_load(card);

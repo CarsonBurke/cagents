@@ -293,6 +293,7 @@ fn a_shortcut_is_held_to_the_gates_of_the_message_it_stands_for() {
         repository: "/repo/.git".into(),
         worktree: "/repo".into(),
         selected_file: None,
+        reveal: None,
     });
     app.cards.insert(
         first,

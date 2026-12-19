@@ -425,6 +425,7 @@ async fn run(case: Case, renderer: cosmic::Renderer) {
         repository: root.clone(),
         worktree: root.clone(),
         selected_file: Some("notes.txt".into()),
+        reveal: None,
     };
     let editor_card = CardState {
         id: card,

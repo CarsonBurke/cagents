@@ -26,6 +26,7 @@ fn save_fixture_with_source(
         repository: directory.path().to_owned(),
         worktree: directory.path().to_owned(),
         selected_file: None,
+        reveal: None,
     });
     runtime.files = FileListState::Ready(vec![RepositoryFile {
         path: name.into(),
@@ -102,6 +103,7 @@ async fn folder_editor_navigation_survives_saved_file_and_sqlite_restart() {
         repository: root.clone(),
         worktree: root.clone(),
         selected_file: None,
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new_directory(view.clone());
     let task = runtime.update(RepositoryAction::OpenFile {
@@ -216,6 +218,7 @@ async fn restored_repository_navigation_installs_initial_git_status_without_losi
         repository: root.join(".git"),
         worktree: root.into(),
         selected_file: None,
+        reveal: None,
     };
     let navigation = crate::model::RepositoryNavigation {
         project: view.project,
@@ -270,6 +273,7 @@ async fn restored_editor_marks_uncommitted_lines_without_visiting_the_diff() {
         repository: root.join(".git"),
         worktree: root.into(),
         selected_file: None,
+        reveal: None,
     };
     let navigation = crate::model::RepositoryNavigation {
         project: view.project,
@@ -408,6 +412,7 @@ async fn dedicated_file_navigation_restore_finishes_loading_without_a_file_list(
         repository: directory.path().into(),
         worktree: directory.path().into(),
         selected_file: Some("notes.txt".into()),
+        reveal: None,
     };
     let navigation = crate::model::RepositoryNavigation {
         project: view.project,
@@ -459,6 +464,7 @@ async fn restored_editor_caret_clamps_to_changed_file_and_never_applies_to_repla
         repository: root.clone(),
         worktree: root.clone(),
         selected_file: None,
+        reveal: None,
     };
     let navigation = crate::model::RepositoryNavigation {
         project: view.project,
@@ -557,6 +563,7 @@ fn retargeted_file_panes_reject_old_reads_even_after_returning_to_the_same_path(
         repository: directory.path().to_path_buf(),
         worktree: directory.path().to_path_buf(),
         selected_file: Some("a.txt".into()),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view.clone());
     drop(runtime.initial_load(card));
@@ -609,6 +616,7 @@ async fn unavailable_explicit_file_protection_replaces_pixels_and_fences_old_rea
         repository: root.clone(),
         worktree: root.clone(),
         selected_file: Some("old.png".into()),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new_directory(view.clone());
     let task = runtime.initial_load(card);
@@ -2604,6 +2612,7 @@ fn save_completion_keeps_edits_made_while_the_write_was_in_flight_dirty() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     let card = CardId::new();
@@ -2791,6 +2800,7 @@ fn reload_read_fixture(card: CardId) -> (tempfile::TempDir, RepositoryRuntime, A
         repository: directory.path().to_owned(),
         worktree: directory.path().to_owned(),
         selected_file: Some("notes.txt".into()),
+        reveal: None,
     });
     drop(runtime.initial_load(card));
     let identity = runtime.current_identity(card, "notes.txt".into());
@@ -3404,6 +3414,7 @@ fn obsolete_save_completion_cannot_change_document_or_release_navigation_fence()
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     let card = CardId::new();
@@ -3509,6 +3520,7 @@ fn save_in_flight_blocks_navigation_even_when_text_temporarily_matches_old_disk(
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     runtime.document = DocumentState::Editable(document);
@@ -3523,6 +3535,7 @@ fn active_save_rejects_open_reload_and_discard_transitions() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     let card = CardId::new();
@@ -3741,6 +3754,7 @@ fn file_list_refresh_does_not_obsolete_a_pending_document_load() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     let card = CardId::new();
@@ -3816,6 +3830,7 @@ fn file_list_refresh_does_not_obsolete_an_active_save() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     let card = CardId::new();
@@ -3976,6 +3991,7 @@ async fn autosave_preserves_a_selection_replacement_typing_group_but_explicit_sa
             project: ProjectId::new(),
             repository: root.clone(),
             worktree: root.clone(),
+            reveal: None,
         };
         let mut runtime = RepositoryRuntime::new_directory(view);
         let task = runtime.update(RepositoryAction::OpenFile {
@@ -4220,6 +4236,7 @@ fn inspector_projection_tracks_loading_conflict_and_active_diff_facts() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     assert_eq!(runtime.inspector_context().file_list, "Loading");
@@ -4312,6 +4329,7 @@ fn direct_diff_basis_action_cannot_select_an_absent_basis() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     runtime.selected = Some(RepositoryFile {
@@ -4341,6 +4359,7 @@ fn successful_save_reads_fresh_changes_for_the_editor_markers_and_the_diff() {
             project: ProjectId::new(),
             repository: PathBuf::from("/repo/.git"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         };
         let mut runtime = RepositoryRuntime::new(view);
         let card = CardId::new();
@@ -4439,6 +4458,7 @@ fn diff_completions_are_fenced_per_basis_and_preserve_the_active_viewport() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     let card = CardId::new();
@@ -4517,6 +4537,7 @@ fn stale_file_completion_cannot_replace_current_selection() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     runtime.generation = 9;
@@ -5821,6 +5842,7 @@ fn diff_viewport_height_and_horizontal_survive_apply_and_realize_change() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     runtime.selected = Some(RepositoryFile {
@@ -5890,6 +5912,7 @@ fn set_surface_mode_preserves_live_diff_scroll_across_editor_and_preview_roundtr
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     runtime.source_surface = SourceSurface::Diff;
@@ -5934,6 +5957,7 @@ fn actual_widget_trees_stay_bounded_at_top_middle_and_end_of_100k_rows() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let mut runtime = RepositoryRuntime::new(view);
     let card = CardId::new();
@@ -9679,6 +9703,7 @@ fn diff_runtime(card: CardId) -> (RepositoryRuntime, AsyncIdentity) {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     });
     let path = PathBuf::from("notes.txt");
     let file = RepositoryFile {
@@ -10197,6 +10222,7 @@ fn opening_an_image_reconciles_the_mounted_file_list_and_renders_pixels() {
         project: ProjectId::new(),
         repository: "/repo/.git".into(),
         worktree: "/repo".into(),
+        reveal: None,
     });
     let file = RepositoryFile {
         path: "picture.png".into(),
@@ -10325,6 +10351,7 @@ fn empty_selection_reports_file_listing_state() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo/.git"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     };
     let render = |files: FileListState| {
         let mut runtime = RepositoryRuntime::new(view.clone());
@@ -10574,6 +10601,7 @@ fn directory_editor_accepts_unlisted_nested_files_but_not_escaping_paths() {
         project: ProjectId::new(),
         repository: root.path().to_path_buf(),
         worktree: root.path().to_path_buf(),
+        reveal: None,
     });
     let nested = Path::new("nested/child.txt");
     assert!(runtime.can_open_file(nested));
@@ -10596,6 +10624,7 @@ fn repository_browser_opens_ignored_files_without_a_git_listing_entry() {
             project: ProjectId::new(),
             repository: root.path().to_path_buf(),
             worktree: root.path().to_path_buf(),
+            reveal: None,
         },
         &["tracked.rs"],
     );
@@ -11111,6 +11140,7 @@ fn a_superseded_or_abandoned_file_list_read_is_cancelled() {
         project: ProjectId::new(),
         repository: PathBuf::from("/repo"),
         worktree: PathBuf::from("/repo"),
+        reveal: None,
     });
     let outstanding = |runtime: &RepositoryRuntime| {
         runtime
@@ -11154,6 +11184,7 @@ fn a_refresh_tick_keeps_expanded_folders_expanded() {
         project: ProjectId::new(),
         repository: root.path().to_path_buf(),
         worktree: root.path().to_path_buf(),
+        reveal: None,
     });
     let identity = |runtime: &RepositoryRuntime, path: &str| AsyncIdentity {
         card,
@@ -13963,6 +13994,7 @@ fn a_language_choice_stays_with_its_worktree_when_the_pane_moves_to_another() {
         repository: directory.path().to_path_buf(),
         worktree: directory.path().to_path_buf(),
         selected_file: Some("NOTES".into()),
+        reveal: None,
     };
     let (first, second) = (view(&first), view(&second));
     let card = CardId::new();
@@ -13999,6 +14031,7 @@ fn a_language_chosen_through_a_link_is_the_shown_files_choice() {
         repository: directory.path().to_path_buf(),
         worktree: directory.path().to_path_buf(),
         selected_file: Some("alias".into()),
+        reveal: None,
     };
     let card = CardId::new();
     let mut runtime = RepositoryRuntime::new(view.clone());
@@ -14466,6 +14499,7 @@ fn dismissing_the_toolbar_overflow_returns_to_its_control() {
         repository: directory.path().into(),
         worktree: directory.path().into(),
         selected_file: None,
+        reveal: None,
     });
     let card = CardId::new();
     let more = toolbar_overflow_id(card);

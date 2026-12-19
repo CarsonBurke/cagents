@@ -786,6 +786,7 @@ fn a_device_windows_files_lists_the_checkout_and_opens_rows_in_device_panes() {
                 repository: format!("/remote/other-{index}").into(),
                 worktree: format!("/remote/other-{index}").into(),
                 selected_file: None,
+                reveal: None,
             });
             let other = CardId::new();
             app.cards

@@ -408,6 +408,10 @@ impl RepositoryRuntime {
         self.pending_line = None;
         self.pending_editor_focus = None;
         if self.descriptor.selected_file.is_some() {
+            // A line asked of the file before belongs to that file.
+            if self.descriptor.selected_file.as_ref() != Some(&file.path) {
+                self.descriptor.reveal = None;
+            }
             self.descriptor.selected_file = Some(file.path.clone());
         }
         // Take the destination before retaining the departing file, which may
@@ -558,6 +562,9 @@ impl RepositoryRuntime {
             ..RepositoryFile::default()
         });
         if self.descriptor.selected_file.is_some() {
+            if self.descriptor.selected_file.as_ref() != Some(&path) {
+                self.descriptor.reveal = None;
+            }
             self.descriptor.selected_file = Some(path.clone());
         }
         self.document = DocumentState::Failed {

@@ -467,6 +467,7 @@ impl Plan {
                 repository: repository.clone(),
                 worktree: worktree.clone(),
                 selected_file: selected_file.clone(),
+                reveal: None,
             }),
             Kind::PullRequests {
                 repository,

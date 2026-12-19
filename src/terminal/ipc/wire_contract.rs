@@ -5,7 +5,7 @@ use std::{collections::BTreeSet, path::PathBuf};
 use super::{
     ACP_REASONING_OBSERVATIONS, AGENT_NAMES, ANTIGRAVITY_AND_MUSE, AUTOMATION_TRIGGERS,
     BROWSER_AGENTS, CHANNEL_CHECKOUT, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
-    CONVERSATION_TAKING, ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, HISTORY_EXTENTS,
+    CONVERSATION_TAKING, ClientEnvelope, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS, FILE_OPENS, HISTORY_EXTENTS,
     IMAGE_REFUSAL, INTERNAL_CHANNELS, KEPT_SCHEDULES, NOT_RESUMED_NOTICES, OWNED_SCHEDULES,
     PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN,
     PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
@@ -132,6 +132,11 @@ const OMITTED_FIELDS: &[(&str, &[&str], u16)] = &[
         COMPACTION_STATUS,
     ),
     ("cagents::chat::Snapshot", &["plan_turn"], PLAN_TURN),
+    (
+        "cagents::workspace_model::views::wire_kind::Kind::Repository",
+        &["reveal"],
+        FILE_OPENS,
+    ),
     (
         "cagents::chat::Capabilities",
         &["send_queued_now"],
@@ -340,6 +345,11 @@ const DECODED_WITHOUT: &[(&str, &[&str], u16)] = &[
         COMPACTION_STATUS,
     ),
     ("cagents::chat::Snapshot", &["plan_turn"], PLAN_TURN),
+    (
+        "cagents::workspace_model::views::wire_kind::Kind::Repository",
+        &["reveal"],
+        FILE_OPENS,
+    ),
     (
         "cagents::chat::Capabilities",
         &["send_queued_now"],
@@ -623,32 +633,7 @@ impl Comparison<'_> {
                 self.shapes(direction, old, new, path);
             }
             (Container::Struct(old), Container::Struct(new)) => {
-                // A field the daemon omits for this client is one it never
-                // receives. A request has to carry every field its reader
-                // reads it with, in the older side's protocol.
-                let new: Vec<_> = new
-                    .iter()
-                    .filter(|(name, _)| match direction {
-                        Direction::Request => {
-                            !self.request_without.contains(&(current, name.as_str()))
-                        }
-                        Direction::Reply => !self.restated.contains(&(current, name.as_str())),
-                    })
-                    .cloned()
-                    .collect();
-                // A field an update source never sent is one this side
-                // decodes its message without (see `decoding_from`).
-                let old: Vec<_> = old
-                    .iter()
-                    .filter(|(name, _)| match direction {
-                        Direction::Request => {
-                            !self.request_without.contains(&(older, name.as_str()))
-                        }
-                        Direction::Reply => !self.decoded_without.contains(&(older, name.as_str())),
-                    })
-                    .cloned()
-                    .collect();
-                self.named(direction, &old, &new, path);
+                self.struct_fields(direction, (older, old), (current, new), path);
             }
             (Container::Enum(old), Container::Enum(new)) => {
                 let gate = self
@@ -700,24 +685,29 @@ impl Comparison<'_> {
                         continue;
                     }
                     match (fields, next_fields) {
-                        (Some(old), Some(Fields::Struct(new)))
-                            if direction == Direction::Request =>
-                        {
+                        (Some(Fields::Struct(old)), Some(Fields::Struct(new))) => {
                             // A field this side decodes the older client's
                             // request without is one that client never sends.
-                            let new = Fields::Struct(
-                                new.iter()
-                                    .filter(|(field, _)| {
-                                        !self.requests_decoded_without.contains(&(
+                            let new: Vec<_> = new
+                                .iter()
+                                .filter(|(field, _)| {
+                                    direction == Direction::Reply
+                                        || !self.requests_decoded_without.contains(&(
                                             current,
                                             name.as_str(),
                                             field.as_str(),
                                         ))
-                                    })
-                                    .cloned()
-                                    .collect(),
+                                })
+                                .cloned()
+                                .collect();
+                            // Otherwise a struct variant's fields are listed
+                            // as those of a struct named `Enum::Variant`.
+                            self.struct_fields(
+                                direction,
+                                (&format!("{older}::{name}"), old),
+                                (&format!("{current}::{next}"), &new),
+                                &path,
                             );
-                            self.fields(direction, old, &new, &path);
                         }
                         (Some(old), Some(new)) => self.fields(direction, old, new, &path),
                         _ => self.differ(&path, "variant was not traced".into()),
@@ -737,6 +727,44 @@ impl Comparison<'_> {
             }
             _ => self.differ(path, "container kind changed".into()),
         }
+    }
+
+    /// Compares the fields of the struct, or struct variant, named `older`
+    /// with those of `current`, less those one side is sent or decodes
+    /// without.
+    fn struct_fields(
+        &mut self,
+        direction: Direction,
+        (older, old): (&str, &[(String, Shape)]),
+        (current, new): (&str, &[(String, Shape)]),
+        path: &str,
+    ) {
+        let listed = |list: &[(&str, &str)], container: &str, field: &str| {
+            list.iter()
+                .any(|(listed, name)| *listed == container && *name == field)
+        };
+        // A field the daemon omits for this client is one it never receives.
+        // A request has to carry every field its reader reads it with, in the
+        // older side's protocol.
+        let new: Vec<_> = new
+            .iter()
+            .filter(|(name, _)| match direction {
+                Direction::Request => !listed(&self.request_without, current, name),
+                Direction::Reply => !listed(&self.restated, current, name),
+            })
+            .cloned()
+            .collect();
+        // A field an update source never sent is one this side decodes its
+        // message without (see `decoding_from`).
+        let old: Vec<_> = old
+            .iter()
+            .filter(|(name, _)| match direction {
+                Direction::Request => !listed(&self.request_without, older, name),
+                Direction::Reply => !listed(&self.decoded_without, older, name),
+            })
+            .cloned()
+            .collect();
+        self.named(direction, &old, &new, path);
     }
 
     fn fields(&mut self, direction: Direction, old: &Fields, new: &Fields, path: &str) {

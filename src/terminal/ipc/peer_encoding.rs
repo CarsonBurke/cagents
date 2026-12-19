@@ -282,6 +282,16 @@ pub fn before_plan_turn<T>(_: &T) -> bool {
     encoding_before(PLAN_TURN)
 }
 
+/// The `OpenFile` request opens a file in an editor pane, and an editor pane
+/// carries the line it was asked to show (`RepositoryView::reveal`). A window
+/// from before it is sent the pane without the line, which opens the file at
+/// its top.
+pub const FILE_OPENS: u16 = 312;
+
+pub fn before_file_opens<T>(_: &T) -> bool {
+    encoding_before(FILE_OPENS)
+}
+
 /// Reads a struct whose last `omitted` fields a source from before the
 /// protocol that added them never encoded. Postcard reads a struct as a tuple
 /// of its fields, so the struct is read as a tuple of the fields that source

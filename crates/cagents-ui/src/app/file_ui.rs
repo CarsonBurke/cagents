@@ -727,6 +727,7 @@ impl Cagents {
             repository: directory.to_path_buf(),
             worktree: directory.to_path_buf(),
             selected_file: Some(name.into()),
+            reveal: None,
         };
         let card = candidate.map_or_else(CardId::new, |(card, _)| card);
         let title = normalize_card_name(&name.to_string_lossy()).unwrap_or_else(|| "File".into());

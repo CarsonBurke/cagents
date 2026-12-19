@@ -1,0 +1,277 @@
+//! An agent opens a file of its channel's worktree in an editor pane beside
+//! its own, at a line, where it could rename the channel.
+use super::*;
+use crate::{
+    host::client::process_request,
+    model::{
+        CardId, CardKind, ChannelId, ChannelTitleSource, LaunchRecipe, RepositoryView,
+        TerminalContinuity, TerminalId, TerminalSession,
+    },
+    terminal_ipc::{ProtocolError, ProtocolErrorCode, TerminalSpawnOptions},
+    workspace_model::{
+        FileOpen, FileOpened, WorkspaceModel,
+        views::{Pane, Scope},
+    },
+};
+use std::{num::NonZeroU32, path::Path};
+
+fn pane(kind: CardKind) -> Pane {
+    Pane {
+        id: CardId::new(),
+        title: "pane".into(),
+        user_title: None,
+        agent_title: None,
+        pending_terminal_start: false,
+        width_fraction: 0.5,
+        kind,
+        scope: None,
+    }
+}
+
+fn editor(pane: &Pane) -> &RepositoryView {
+    match &pane.kind {
+        CardKind::Repository(view) => view,
+        kind => panic!("not an editor pane: {kind:?}"),
+    }
+}
+
+#[test]
+fn agents_open_files_of_their_channel_beside_their_own_pane() {
+    if isolated("host::agent_execution::tests::file_opens::agents_open_files_of_their_channel_beside_their_own_pane").is_some() {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let project = root.join("project");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(project.join("src/lib.rs"), "fn lib() {}\n").unwrap();
+    std::fs::write(project.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(root.join("secret.txt"), "outside\n").unwrap();
+    std::os::unix::fs::symlink(root.join("secret.txt"), project.join("escape.txt")).unwrap();
+    let terminal = |program, arguments| {
+        let recipe = LaunchRecipe {
+            unset_environment: Default::default(),
+            program,
+            arguments,
+            working_directory: project.clone(),
+            environment: Default::default(),
+        };
+        TerminalSession {
+            owned_codex_listener: None,
+            recovery_origin: None,
+            predecessor: None,
+            id: TerminalId::new(),
+            launch: recipe.clone(),
+            transcript_path: None,
+            resume_hint: None,
+            continuity: TerminalContinuity::RelaunchAvailable {
+                recipe,
+                last_exit: None,
+            },
+        }
+    };
+    const USER: u64 = 1;
+    const AGENT: u64 = 2;
+    const LIMITED: u64 = 3;
+    for client in [USER, AGENT, LIMITED] {
+        host.lock().unwrap().register_client(client);
+    }
+    let request_as = |client: u64, request: ClientRequest| {
+        process_request(&host, client, request).map(|(response, _, _)| response)
+    };
+    let spawn_as = |client: u64, session: TerminalSession| match request_as(
+        client,
+        ClientRequest::Spawn {
+            session,
+            options: TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap()
+    {
+        ServerResponse::Spawned { terminal } => terminal.session,
+        response => panic!("unexpected spawn reply {response:?}"),
+    };
+    let authenticate = |client: u64, session: TerminalId| {
+        let authority = registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(session)
+            .unwrap();
+        request_as(client, ClientRequest::Authenticate { authority }).unwrap();
+    };
+    let edit_as = |client: u64, edit: ModelEdit| {
+        request_as(client, ClientRequest::EditWorkspaceModel { edit })
+    };
+    let model = || -> WorkspaceModel {
+        match request_as(USER, ClientRequest::ReadWorkspaceModel).unwrap() {
+            ServerResponse::WorkspaceModel { model } => model,
+            response => panic!("unexpected read reply {response:?}"),
+        }
+    };
+    let strip = |channel: ChannelId| -> Vec<CardId> {
+        model()
+            .views
+            .into_iter()
+            .find(|view| view.scope == Scope::Channel(channel))
+            .map(|view| view.panes.iter().map(|pane| pane.id).collect())
+            .unwrap_or_default()
+    };
+    let open_as = |client: u64, path: &Path, line: Option<u32>, channel: Option<ChannelId>| {
+        request_as(
+            client,
+            ClientRequest::OpenFile(FileOpen {
+                path: path.to_owned(),
+                line: line.map(|line| NonZeroU32::new(line).unwrap()),
+                channel,
+            }),
+        )
+        .map(|response| match response {
+            ServerResponse::FileOpened(opened) => *opened,
+            response => panic!("unexpected open reply {response:?}"),
+        })
+    };
+    let refused = |result: Result<FileOpened, ProtocolError>, code| {
+        let error = result.unwrap_err();
+        assert_eq!(error.code, code, "{}", error.message);
+        error.message
+    };
+
+    // An agent with Full approvals, and a shell whose approvals are limited.
+    let agent = spawn_as(
+        USER,
+        terminal(
+            root.join("bin/claude").to_string_lossy().into_owned(),
+            vec!["--dangerously-skip-permissions".into()],
+        ),
+    );
+    let limited = spawn_as(
+        USER,
+        terminal("/bin/sh".into(), vec!["-c".into(), "cat".into()]),
+    );
+    authenticate(AGENT, agent.id);
+    authenticate(LIMITED, limited.id);
+    let (home, other) = (ChannelId::new(), ChannelId::new());
+    for (id, title) in [(home, ""), (other, "Other")] {
+        edit_as(
+            USER,
+            ModelEdit::CreateChannel {
+                id,
+                repository: project.clone(),
+                title: title.into(),
+                title_source: ChannelTitleSource::Prompt,
+                checkout: None,
+            },
+        )
+        .unwrap();
+    }
+    let own = pane(CardKind::Terminal(agent.clone()));
+    let limiteds = pane(CardKind::Terminal(limited.clone()));
+    edit_as(
+        USER,
+        ModelEdit::SeedView {
+            scope: Scope::Channel(home),
+            panes: vec![own.clone(), limiteds.clone()],
+            closed: vec![],
+        },
+    )
+    .unwrap();
+    let sequence = model().sequence;
+
+    // The file opens right of the agent's pane, at the line, as the file
+    // the channel's worktree names it.
+    let lib = open_as(AGENT, &project.join("src/lib.rs"), Some(12), None).unwrap();
+    assert!(lib.opened);
+    assert_eq!(lib.channel.id, home);
+    assert_eq!(lib.path, Path::new("src/lib.rs"));
+    assert!(lib.sequence > sequence);
+    assert_eq!(lib.pane.title, "lib.rs");
+    let view = editor(&lib.pane);
+    assert_eq!(view.repository, project);
+    assert_eq!(view.worktree, project);
+    assert_eq!(view.selected_file.as_deref(), Some(Path::new("src/lib.rs")));
+    let first = view.reveal.expect("the line it was asked to show");
+    assert_eq!(first.line.get(), 12);
+    assert_eq!(strip(home), [own.id, lib.pane.id, limiteds.id]);
+
+    // The next one opens after it, so they read left to right, and a path
+    // through `..` reads as the file it names.
+    let main = open_as(AGENT, &project.join("src/../src/main.rs"), None, None).unwrap();
+    assert!(main.opened);
+    assert_eq!(editor(&main.pane).reveal, None);
+    assert_eq!(
+        strip(home),
+        [own.id, lib.pane.id, main.pane.id, limiteds.id]
+    );
+
+    // A file already open shows the line there instead of opening again,
+    // even when asked for the same line again.
+    let again = open_as(AGENT, &project.join("src/lib.rs"), Some(12), None).unwrap();
+    assert!(!again.opened);
+    assert_eq!(again.pane.id, lib.pane.id);
+    let second = editor(&again.pane).reveal.unwrap();
+    assert_eq!(second.line.get(), 12);
+    assert_ne!(second.request, first.request);
+    let moved = open_as(AGENT, &project.join("src/lib.rs"), Some(40), None).unwrap();
+    assert_eq!(editor(&moved.pane).reveal.unwrap().line.get(), 40);
+    // Without a line nothing changes.
+    let before = model().sequence;
+    let unchanged = open_as(AGENT, &project.join("src/lib.rs"), None, None).unwrap();
+    assert!(!unchanged.opened);
+    assert_eq!(unchanged.pane, moved.pane);
+    assert_eq!(model().sequence, before);
+    assert_eq!(strip(home).len(), 4);
+
+    // Only files inside the channel's worktree, by their real path.
+    for (path, expected) in [
+        (root.join("secret.txt"), "outside this channel's worktree"),
+        (project.join("escape.txt"), "outside this channel's worktree"),
+        (project.join("src/../../secret.txt"), "outside this channel's worktree"),
+        (project.join("src"), "is a folder"),
+        (project.join("src/missing.rs"), "There is no file at"),
+        ("src/lib.rs".into(), "absolute path"),
+    ] {
+        let message = refused(
+            open_as(AGENT, &path, Some(1), None),
+            ProtocolErrorCode::InvalidRequest,
+        );
+        assert!(message.contains(expected), "{path:?}: {message}");
+    }
+    assert_eq!(strip(home).len(), 4);
+
+    // Limited approvals open files only in a channel showing a pane the
+    // session controls.
+    let opened = open_as(LIMITED, &project.join("README.md"), None, None);
+    refused(opened, ProtocolErrorCode::InvalidRequest);
+    std::fs::write(project.join("README.md"), "# Project\n").unwrap();
+    let readme = open_as(LIMITED, &project.join("README.md"), None, None).unwrap();
+    assert_eq!(*strip(home).last().unwrap(), readme.pane.id);
+    let message = refused(
+        open_as(LIMITED, &project.join("README.md"), None, Some(other)),
+        ProtocolErrorCode::PermissionDenied,
+    );
+    assert!(message.contains("can't open files in it"), "{message}");
+    assert!(strip(other).is_empty());
+
+    // Full approvals open a file in any channel, at the end of its strip,
+    // even one no window has shown yet.
+    let elsewhere = open_as(AGENT, &project.join("src/lib.rs"), Some(3), Some(other)).unwrap();
+    assert!(elsewhere.opened, "a file opens in each channel once");
+    assert_eq!(elsewhere.channel.id, other);
+    assert_eq!(strip(other), [elsewhere.pane.id]);
+
+    // The person's connection names the channel.
+    let message = refused(
+        open_as(USER, &project.join("src/main.rs"), None, None),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(message.contains("--channel"), "{message}");
+    let opened = open_as(USER, &project.join("src/main.rs"), Some(2), Some(other)).unwrap();
+    assert!(opened.opened);
+    assert_eq!(strip(other), [elsewhere.pane.id, opened.pane.id]);
+    let message = refused(
+        open_as(USER, &project.join("src/main.rs"), None, Some(ChannelId::new())),
+        ProtocolErrorCode::InvalidRequest,
+    );
+    assert!(message.contains("No open channel"), "{message}");
+}

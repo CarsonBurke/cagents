@@ -2540,6 +2540,7 @@ fn a_file_view_moves_only_within_its_project() {
             repository: "/repo/.git".into(),
             worktree: "/repo".into(),
             selected_file: None,
+            reveal: None,
         })));
     app.workspace_model
         .projects
@@ -6961,6 +6962,7 @@ fn remote_shared_native_panes_open_device_files_and_no_local_viewers() {
             repository: repository.clone(),
             worktree: repository.clone(),
             selected_file: Some("file.rs".into()),
+            reveal: None,
         }),
         CardKind::PullRequests(crate::model::PullRequestView {
             repository,
@@ -6998,6 +7000,7 @@ fn shared_repository_adoption_and_retarget_initialize_native_viewers() {
         repository: root.path().to_path_buf(),
         worktree: root.path().to_path_buf(),
         selected_file: Some(PathBuf::from("first.rs")),
+        reveal: None,
     };
     pane.kind = CardKind::Repository(repository.clone());
     let mut view = View::empty(channel);
@@ -7047,6 +7050,7 @@ fn checkout_descriptors_keep_local_project_and_live_repository_selection() {
         repository: root.path().to_path_buf(),
         worktree: root.path().to_path_buf(),
         selected_file: None,
+        reveal: None,
     };
     pane.kind = CardKind::Repository(descriptor.clone());
     let mut view = View::empty(channel);
@@ -7086,6 +7090,7 @@ fn a_file_pane_outside_a_project_root_keeps_its_viewer_through_its_echo() {
         repository: folder.clone(),
         worktree: folder,
         selected_file: Some("lib.rs".into()),
+        reveal: None,
     };
     pane.kind = CardKind::Repository(descriptor.clone());
     let mut view = View::empty(channel);

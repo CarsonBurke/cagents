@@ -644,6 +644,7 @@ impl RepositoryRuntime {
             project: crate::model::ProjectId::new(),
             repository: PathBuf::from("/repo/.git"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         };
         let mut runtime = Self::new(descriptor);
         runtime.generation = 1;
@@ -786,6 +787,7 @@ impl RepositoryRuntime {
             project: crate::model::ProjectId::new(),
             repository: PathBuf::from("/repo/.git"),
             worktree: PathBuf::from("/repo"),
+            reveal: None,
         };
         let mut runtime = Self::new(descriptor);
         runtime.files = FileListState::Ready(

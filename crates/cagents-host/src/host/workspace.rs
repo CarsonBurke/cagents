@@ -18,6 +18,7 @@ use std::{
 };
 
 mod browser_panes;
+mod file_open;
 mod foreign_proof;
 mod pane_move;
 #[cfg(test)]
@@ -47,6 +48,7 @@ pub(super) use browser_panes::before_browser_edit;
 pub(super) use browser_panes::{
     browser, browser_agents, close_browser_for, lineage_live, open_browser_for,
 };
+pub(super) use file_open::open_file;
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
