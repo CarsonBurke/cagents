@@ -2090,11 +2090,8 @@ mod tests {
         host.lock().unwrap().chats.insert(
             chat_id,
             crate::host::chat::Record {
-                execution_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session,
-                handle,
                 source_process: None,
                 completion_observed: false,
                 stream,

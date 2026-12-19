@@ -304,9 +304,6 @@ fn proved_automation_stop_releases_capacity_without_erasing_failure() {
             BTreeMap::new(),
         );
         Record {
-            session: __session,
-            handle: __handle,
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
             source_process: None,
@@ -327,7 +324,7 @@ fn proved_automation_stop_releases_capacity_without_erasing_failure() {
         .unwrap();
     assert_eq!(usage(&state), 0);
     assert_eq!(
-        state.chats[&source.id].handle.failure().as_deref(),
+        state.chats[&source.id].handle().failure().as_deref(),
         Some(diagnostic.as_str())
     );
     assert_eq!(
@@ -335,14 +332,22 @@ fn proved_automation_stop_releases_capacity_without_erasing_failure() {
         "stopped (no slot)"
     );
 
-    state.chats.get_mut(&source.id).unwrap().execution_instance = uuid::Uuid::new_v4();
+    state
+        .chats
+        .get_mut(&source.id)
+        .unwrap()
+        .set_execution_instance_for_test(uuid::Uuid::new_v4());
     state.chat_added(source.id);
     assert_eq!(
         usage(&state),
         1,
         "a replacement requires its own exact stop"
     );
-    state.chats.get_mut(&source.id).unwrap().execution_instance = instance;
+    state
+        .chats
+        .get_mut(&source.id)
+        .unwrap()
+        .set_execution_instance_for_test(instance);
     assert_eq!(
         usage(&state),
         1,
@@ -468,11 +473,8 @@ fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session
             BTreeMap::new(),
         );
         Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: true,
             stream: __stream,
@@ -549,7 +551,7 @@ fn pending_recovery_rejects_close_without_stopping_retained_actor() {
     );
     assert!(
         host.lock().unwrap().chats[&source.id]
-            .handle
+            .handle()
             .same_actor(&handle)
     );
     assert!(host.lock().unwrap().chat_spawning.contains_key(&source.id));
@@ -561,7 +563,7 @@ fn pending_recovery_rejects_close_without_stopping_retained_actor() {
     );
     assert!(
         host.lock().unwrap().chats[&source.id]
-            .handle
+            .handle()
             .same_actor(&handle)
     );
     drop(admission);
@@ -729,7 +731,7 @@ fn a_full_daemon_refuses_unreserved_native_adoption_over_a_history_reader() {
             .unwrap_err();
     assert_eq!(refusal.code, ProtocolErrorCode::ChatCapacity);
     let state = host.lock().unwrap();
-    assert!(state.chats[&source.id].handle.same_actor(&reader));
+    assert!(state.chats[&source.id].handle().same_actor(&reader));
     assert!(!state.chat_spawning.contains_key(&source.id));
     assert_eq!(usage(&state), 1);
 }
@@ -774,7 +776,7 @@ fn failed_exact_recovery_keeps_the_previous_history_reader() {
         .is_err()
     );
     let state = host.lock().unwrap();
-    assert!(state.chats[&source.id].handle.same_actor(&handle));
+    assert!(state.chats[&source.id].handle().same_actor(&handle));
     assert!(state.chat_spawning.is_empty());
     assert_eq!(usage(&state), 0);
 }
@@ -794,7 +796,7 @@ fn release_dry_run_and_exact_nonce_preserve_history_and_successor() {
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .execution_instance = uuid::Uuid::new_v4();
+        .set_execution_instance_for_test(uuid::Uuid::new_v4());
     assert!(release(&host, &inspection.proof, false).is_err());
     let fresh = inspect(&host, source.id).unwrap();
     release(&host, &fresh.proof, false).unwrap();
@@ -940,7 +942,7 @@ fn live_history_writer(host: &SharedHost) -> (tempfile::TempDir, Session, Handle
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .replace_handle_for_test(handle.clone());
+        .set_handle_for_test(handle.clone());
     (directory, source, handle)
 }
 
@@ -1006,7 +1008,7 @@ printf '{"type":"control_response","response":{"subtype":"success","request_id":
         panic!("writer start response")
     };
     let source = session;
-    let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&source.id].handle();
     let registry = super::super::super::agent_execution::registry(host).unwrap();
     assert!(
         registry
@@ -1390,7 +1392,7 @@ fn unavailable_managed_registry_preserves_reader_until_verified_empty_registry_r
     );
     assert!(
         host.lock().unwrap().chats[&source.id]
-            .handle
+            .handle()
             .same_actor(&handle)
     );
     assert!(
@@ -1735,7 +1737,7 @@ fn explicit_history_opens_read_only_when_its_checkout_returns() {
     });
     let first = requester.join().unwrap().unwrap();
     wait_for_client_history(&first, true);
-    let execution = host.lock().unwrap().chats[&source.id].execution_instance;
+    let execution = host.lock().unwrap().chats[&source.id].execution_instance();
 
     let (client, retry_server) = UnixStream::pair().unwrap();
     let server_host = host.clone();
@@ -1751,7 +1753,7 @@ fn explicit_history_opens_read_only_when_its_checkout_returns() {
     .unwrap();
     assert_eq!(first.session(), retry.session());
     assert_eq!(
-        host.lock().unwrap().chats[&source.id].execution_instance,
+        host.lock().unwrap().chats[&source.id].execution_instance(),
         execution
     );
     assert!(!marker.exists());
@@ -1806,7 +1808,7 @@ fn explicit_history_reattaches_the_exact_saved_reader_after_daemon_restart() {
     let mut expected = saved.clone();
     expected.proof = Some(proof);
     assert_eq!(restored.session(), expected);
-    let execution = current.lock().unwrap().chats[&saved.id].execution_instance;
+    let execution = current.lock().unwrap().chats[&saved.id].execution_instance();
 
     let mut other_account = saved.clone();
     other_account.launch.recipe.environment.insert(
@@ -1829,8 +1831,8 @@ fn explicit_history_reattaches_the_exact_saved_reader_after_daemon_restart() {
     let retry = retry.unwrap();
     assert_eq!(retry.session(), expected);
     let state = current.lock().unwrap();
-    assert_eq!(state.chats[&saved.id].execution_instance, execution);
-    assert!(!state.chats[&saved.id].handle.owns_work());
+    assert_eq!(state.chats[&saved.id].execution_instance(), execution);
+    assert!(!state.chats[&saved.id].handle().owns_work());
     drop(state);
     drop(retry);
     drop(restored);
@@ -1870,8 +1872,8 @@ fn explicit_history_with_a_distinct_id_reads_while_the_writer_stays_live() {
     wait_for_client_history(&reader, true);
     {
         let state = host.lock().unwrap();
-        assert!(state.chats[&source.id].handle.owns_work());
-        assert!(!state.chats[&id].handle.owns_work());
+        assert!(state.chats[&source.id].handle().owns_work());
+        assert!(!state.chats[&id].handle().owns_work());
         assert_eq!(usage(&state), 1);
     }
     drop(reader);
@@ -1964,7 +1966,7 @@ fn released_history_reopens_through_real_client_restore_even_when_directory_retu
             .chats
             .get_mut(&source.id)
             .unwrap()
-            .session = source.clone();
+            .set_session_for_test(source.clone());
         let (first, server) = restore_client(&host, source.clone(), 41);
         let first = first.unwrap();
         wait_for_client_history(&first, !writer);
@@ -2030,10 +2032,10 @@ fn released_history_reopens_through_real_client_restore_even_when_directory_retu
         );
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .is_read_only_history()
         );
-        assert!(!host.lock().unwrap().chats[&source.id].handle.owns_work());
+        assert!(!host.lock().unwrap().chats[&source.id].handle().owns_work());
         // Explicit continuation uses the exact currently authenticated
         // reader descriptor, not a fabricated retirement or new source.
         let ServerResponse::ChatResumePrepared { session: prepared } = process_inner(
@@ -2086,7 +2088,7 @@ fn released_history_reopens_through_real_client_restore_even_when_directory_retu
             .chats
             .remove(&source.id)
             .unwrap()
-            .handle;
+            .handle();
         reader.close().unwrap();
     }
 }
@@ -2167,7 +2169,7 @@ fn saved_history_preparation_retries_pending_transitions_without_changing_identi
             })
             .unwrap();
         let same_actor = host.lock().unwrap().chats[&source.id]
-            .handle
+            .handle()
             .same_actor(&handle);
         drop(control);
         server.join().unwrap();
@@ -2322,8 +2324,8 @@ fn old_epoch_history_recovery_uses_real_handshake_without_launching_65_providers
         {
             let state = host.lock().unwrap();
             let reader = &state.chats[&source.id];
-            assert!(reader.handle.is_read_only_history());
-            assert!(!reader.handle.owns_work());
+            assert!(reader.handle().is_read_only_history());
+            assert!(!reader.handle().owns_work());
             assert!(!reader.stream().subscribers.contains_key(&0));
             assert!(!reader.stream().observations.contains_key(&0));
         }
@@ -2403,11 +2405,8 @@ fn history_preview_preserves_an_attached_view_and_unrelated_live_consent() {
             BTreeMap::new(),
         );
         Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -2535,7 +2534,7 @@ fn history_preview_waits_for_a_cold_reader_to_announce_its_saved_frame() {
                 .then_some(())
         },
     );
-    let reader = host.lock().unwrap().chats[&source.id].handle.clone();
+    let reader = host.lock().unwrap().chats[&source.id].handle();
     let held = reader.snapshot(None).unwrap();
     assert!(
         !held.exited && held.read_only_reason.is_none(),

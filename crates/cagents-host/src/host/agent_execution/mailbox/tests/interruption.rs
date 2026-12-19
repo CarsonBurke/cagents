@@ -59,7 +59,7 @@ fn mail_follows_the_owners_continuation(post: fn(Outgoing) -> Operation) {
     else {
         panic!("the fixture must host the agent in a chat");
     };
-    let idle = || host.lock().unwrap().chats[&session.id].handle.is_idle();
+    let idle = || host.lock().unwrap().chats[&session.id].handle().is_idle();
     await_condition(idle, "the first run did not leave an idle conversation");
 
     let interrupted = {

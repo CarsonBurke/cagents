@@ -539,7 +539,7 @@ pub(super) fn resume(
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .get(&id)
-            .map(|record| record.session.launch.provider);
+            .map(|record| record.session().launch.provider);
         return match session {
             Some(provider) => {
                 drop(starting_gate);
@@ -1015,7 +1015,7 @@ fn reopen_at(
         }
         (
             state.proof().clone(),
-            hosted.is_some_and(|record| !record.handle.is_read_only_history()),
+            hosted.is_some_and(|record| !record.handle().is_read_only_history()),
         )
     };
     if stopped_without_pane
@@ -1416,7 +1416,7 @@ fn settle(host: &SharedHost, started: &Session) -> Result<bool, String> {
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .get(&session)
-            .map(|record| record.handle.clone());
+            .map(|record| record.handle());
         let Some(handle) = handle else {
             return Err("The reopened conversation stopped as soon as it started".into());
         };
@@ -1465,7 +1465,9 @@ fn descriptor_in(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         match state.chats.get(&id) {
             Some(record) if record.provider_running() => return Ok(None),
-            Some(record) if record.handle.is_read_only_history() => Some(record.current_session()),
+            Some(record) if record.handle().is_read_only_history() => {
+                Some(record.current_session())
+            }
             Some(record) => return Ok(Some(record.current_session())),
             None => None,
         }
@@ -1980,8 +1982,8 @@ impl PendingBoot {
                     state
                         .chats
                         .get(&self.resumed.session)
-                        .filter(|record| record.handle.same_actor(&expected))
-                        .map(|record| record.handle.clone())
+                        .filter(|record| record.handle().same_actor(&expected))
+                        .map(|record| record.handle())
                 };
                 let handle = current.as_ref().unwrap_or(&expected);
                 let stopped = handle.worker_stopped();
@@ -2085,7 +2087,7 @@ fn finish_boot_codex_pair(
         state
             .chats
             .get(&resumed.session)
-            .filter(|record| record.handle.same_actor(expected) && record.provider_running())
+            .filter(|record| record.handle().same_actor(expected) && record.provider_running())
             .map(|record| record.current_session())
     }
     .filter(|started| is_exact_paired_successor(source, started))
@@ -2117,7 +2119,7 @@ fn window_holds(host: &SharedHost, id: TerminalId) -> bool {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     state.chat_spawning.contains_key(&id)
         || state.chats.get(&id).is_some_and(|record| {
-            !record.handle.is_read_only_history()
+            !record.handle().is_read_only_history()
                 && record
                     .stream()
                     .subscribers
@@ -2135,9 +2137,9 @@ fn conversation_runs(host: &SharedHost, source: &Session) -> bool {
     let provider = source.launch.provider;
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     state.chats.values().any(|record| {
-        record.session.launch.provider == provider
-            && record.handle.session_id().as_deref() == Some(conversation)
-            && (record.handle.owns_work() || record.provider_running())
+        record.session().launch.provider == provider
+            && record.handle().session_id().as_deref() == Some(conversation)
+            && (record.handle().owns_work() || record.provider_running())
     }) || state.chat_spawning.values().any(|pending| {
         pending.launch.provider == provider
             && pending.launch.session_id.as_deref() == Some(conversation)

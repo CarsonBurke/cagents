@@ -19,9 +19,9 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
             .chats
             .values()
             .filter_map(|record| {
-                let identity = record.handle.actor_identity()?;
-                (identity.instance == record.execution_instance)
-                    .then(|| (record.handle.clone(), record.session.clone()))
+                let identity = record.handle().actor_identity()?;
+                (identity.instance == record.execution_instance())
+                    .then(|| (record.handle(), record.session()))
             })
             .collect::<Vec<_>>()
     };
@@ -82,11 +82,11 @@ pub(in crate::host) fn reconcile_startup_losses(host: &SharedHost) -> Result<(),
             .values()
             .filter_map(|record| {
                 record
-                    .handle
+                    .handle()
                     .actor_identity()
                     .map(|identity| SemanticTarget {
-                        handle: record.handle.clone(),
-                        source: record.session.clone(),
+                        handle: record.handle(),
+                        source: record.session(),
                         identity,
                         notifications: state.services.notifications(),
                     })
@@ -503,7 +503,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                     .values()
                     .any(|record| {
                         record
-                            .handle
+                            .handle()
                             .actor_identity()
                             .is_some_and(|identity| identity.instance == ownership.actor())
                     });
@@ -575,7 +575,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                     || state.proof() != &proof
                     || state.chats.values().any(|record| {
                         record
-                            .handle
+                            .handle()
                             .actor_identity()
                             .is_some_and(|identity| identity.instance == ownership.actor())
                     })

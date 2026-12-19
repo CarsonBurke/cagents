@@ -632,9 +632,9 @@ fn conversation_held_by_recovery(state: &HostState, provider: Provider, id: &str
     };
     state.chats.iter().any(|(chat, record)| {
         !state.recovery_independence.contains(*chat)
-            && record.session.launch.provider == provider
-            && (record.handle.session_id().as_deref() == Some(id)
-                || record.session.launch.session_id.as_deref() == Some(id))
+            && record.session().launch.provider == provider
+            && (record.handle().session_id().as_deref() == Some(id)
+                || record.session().launch.session_id.as_deref() == Some(id))
     }) || state
         .retained_startup_checkpoint()
         .is_some_and(|checkpoint| {
@@ -824,10 +824,10 @@ impl Independence {
             return;
         }
         if let Some(record) = chats.get(&id)
-            && let Some(conversation) = record.handle.session_id()
+            && let Some(conversation) = record.handle().session_id()
         {
             self.conversations
-                .insert((record.session.launch.provider, conversation));
+                .insert((record.session().launch.provider, conversation));
         }
     }
 

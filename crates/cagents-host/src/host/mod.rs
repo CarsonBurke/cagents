@@ -394,7 +394,7 @@ fn publish_restored_selection(host: &SharedHost, pending: &mut Option<StartupPub
                 let chats = chat::chat_list_inventory(&state);
                 if chats.iter().any(|session| {
                     state.chats.get(&session.id).is_none_or(|record| {
-                        record.handle.is_completed() || !record.handle.owns_work()
+                        record.handle().is_completed() || !record.handle().owns_work()
                     })
                 }) {
                     return Err("An original conversation has not finished resuming".into());
@@ -531,7 +531,7 @@ fn activate_parked_terminals(
         state
             .chats
             .get(&session.id)
-            .is_none_or(|record| record.handle.is_completed() || !record.handle.owns_work())
+            .is_none_or(|record| record.handle().is_completed() || !record.handle().owns_work())
     }) {
         return Err("An original retained conversation is not ready".into());
     }
@@ -1707,7 +1707,10 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     .terminals
                     .values()
                     .any(|record| !record.handle.is_completed())
-                    || state.chats.values().any(|record| record.handle.owns_work())
+                    || state
+                        .chats
+                        .values()
+                        .any(|record| record.handle().owns_work())
                 {
                     // Keep the real listener, lease and original owners. A
                     // failed restore is not permission to destroy accepted
@@ -2023,7 +2026,7 @@ pub fn run(mut admission: DaemonAdmission) -> Result<(), HostError> {
                     let mut chats = chat::chat_list_inventory(&state);
                     chats.retain(|session| {
                         state.chats.get(&session.id).is_some_and(|record| {
-                            record.handle.owns_work() && !record.handle.is_completed()
+                            record.handle().owns_work() && !record.handle().is_completed()
                         })
                     });
                     crate::update::CutoverLiveInventory {
@@ -2485,9 +2488,9 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                 .values()
                 .map(|record| {
                     (
-                        record.session.clone(),
-                        record.handle.clone(),
-                        record.execution_instance,
+                        record.session(),
+                        record.handle(),
+                        record.execution_instance(),
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -2538,7 +2541,7 @@ fn finish_chat_shutdown(host: &SharedHost) -> Result<(), String> {
                     if state
                         .chats
                         .get(&session.id)
-                        .is_some_and(|record| record.handle.same_attachment(&chat))
+                        .is_some_and(|record| record.handle().same_attachment(&chat))
                         && let Some(notifications) = state.services.notifications()
                     {
                         notifications.clear_session_waiting(session.id);

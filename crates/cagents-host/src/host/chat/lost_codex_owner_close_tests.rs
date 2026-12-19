@@ -910,11 +910,8 @@ fn an_open_pane_whose_holder_died_names_what_runs_then_closes() {
                 BTreeMap::new(),
             );
             super::Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: true,
                 stream: __stream,
@@ -1135,11 +1132,8 @@ fn a_finished_resident_whose_owner_ended_closes() {
                 BTreeMap::new(),
             );
             super::Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: true,
                 stream: __stream,
@@ -1351,11 +1345,8 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
             BTreeMap::new(),
         );
         super::Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: true,
             stream: __stream,
@@ -1425,7 +1416,7 @@ fn visible_automation_settlement_closes_a_detached_codex_owner() {
     assert!(!snapshot.items.is_empty());
     assert!(
         fixture.host.lock().unwrap().chats[&id]
-            .handle
+            .handle()
             .is_read_only_history()
     );
     assert_eq!(capacity(), 0);
@@ -1778,10 +1769,11 @@ fn assert_codex_started(fixture: &Fixture, root: &std::path::Path) {
     let (expected, handle) = {
         let state = fixture.host.lock().unwrap();
         let chat = &state.chats[&fixture.source.id];
-        let endpoint = &chat.session.owned_codex_listener.as_ref().unwrap().socket;
+        let session = chat.session();
+        let endpoint = &session.owned_codex_listener.as_ref().unwrap().socket;
         (
             format!("app-server\n--listen\nunix://{}\n", endpoint.display()),
-            chat.handle.clone(),
+            chat.handle(),
         )
     };
     let holder_socket = registry::socket(
@@ -2319,7 +2311,7 @@ fn codex_start_joins_a_served_listener_without_launching() {
         .is_ok()
     );
     let handle = fixture.host.lock().unwrap().chats[&fixture.source.id]
-        .handle
+        .handle()
         .clone();
     handle.close().unwrap();
 }

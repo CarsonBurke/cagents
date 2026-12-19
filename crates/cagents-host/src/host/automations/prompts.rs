@@ -878,11 +878,11 @@ fn status(host: &SharedHost, registry: &agent_execution::SharedRegistry) -> Resu
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .iter()
-        .filter(|(_, record)| answerable(&record.handle))
+        .filter(|(_, record)| answerable(&record.handle()))
         .map(|(session, record)| {
             (
                 *session,
-                record.session.launch.recipe.working_directory.clone(),
+                record.session().launch.recipe.working_directory.clone(),
             )
         })
         .collect();
@@ -975,7 +975,7 @@ fn still_shown(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         sessions
             .keys()
-            .filter_map(|session| Some((*session, state.chats.get(session)?.handle.clone())))
+            .filter_map(|session| Some((*session, state.chats.get(session)?.handle())))
             .collect()
     };
     handles
@@ -1119,12 +1119,12 @@ fn scan(
         state
             .chats
             .iter()
-            .filter(|(_, record)| answerable(&record.handle))
+            .filter(|(_, record)| answerable(&record.handle()))
             .map(|(session, record)| {
                 (
                     *session,
-                    record.session.launch.recipe.working_directory.clone(),
-                    record.handle.clone(),
+                    record.session().launch.recipe.working_directory.clone(),
+                    record.handle(),
                 )
             })
             .collect()
@@ -1182,9 +1182,9 @@ fn context(
             .get(&session)
             .ok_or("The session closed before it was answered")?;
         (
-            record.session.launch.provider,
-            record.session.launch.recipe.working_directory.clone(),
-            record.handle.clone(),
+            record.session().launch.provider,
+            record.session().launch.recipe.working_directory.clone(),
+            record.handle(),
         )
     };
     let snapshot = handle.snapshot(None);
@@ -1264,7 +1264,7 @@ fn answer_session(
         .unwrap_or_else(|p| p.into_inner())
         .chats
         .get(&session)
-        .map(|record| record.handle.clone())
+        .map(|record| record.handle())
         .ok_or_else(|| Rejection::Refused(chat::REVIEW_SUPERSEDED.into()))?;
     // A deferral only adds a note, so it doesn't count as resumed work.
     let gives_work = review.answer.is_some();

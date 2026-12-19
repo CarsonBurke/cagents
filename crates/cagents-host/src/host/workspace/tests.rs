@@ -219,11 +219,8 @@ fn install_title_chat(
             Default::default(),
         );
         crate::host::chat::Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -503,7 +500,7 @@ fn title_suggestion_sqlite_contention_keeps_the_host_lock_available() {
         ServerResponse::WorkspaceEdit(_)
     ));
     let record = host.lock().unwrap().chats.remove(&session.id).unwrap();
-    record.handle.close().unwrap();
+    record.handle().close().unwrap();
 }
 
 #[test]

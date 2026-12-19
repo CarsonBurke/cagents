@@ -495,19 +495,19 @@ fn owning_close_retires_a_restored_chat_without_a_ui_subscriber() {
         // ownership is not represented by a synthetic client-zero subscriber.
         record.stream().subscribers.clear();
         let confirmed = record
-            .handle
+            .handle()
             .confirmed_session_id()
             .expect("settled provider UUID");
-        record.session.launch.session_id = Some(confirmed);
+        record.set_launch_session_id(Some(confirmed));
         assert_ne!(
-            record.session.launch.session_id,
+            record.session().launch.session_id,
             model_source.launch.session_id
         );
         assert!(crate::agent_execution::same_chat_process(
-            &record.session,
+            &record.session(),
             &model_source
         ));
-        record.handle.clone()
+        record.handle()
     };
     let refusal = super::super::chat::process(&host, 0, ClientRequest::ChatClose { chat_id: id })
         .expect_err("unattached UI close unexpectedly succeeded");
@@ -579,14 +579,14 @@ fn owning_close_refuses_a_current_chat_outside_the_model_process_identity() {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&id).unwrap();
         record.stream().subscribers.clear();
-        let original = record.session.clone();
+        let original = record.session();
         record
-            .session
+            .session()
             .launch
             .recipe
             .environment
             .insert("CAGENTS_FIXTURE_CHANGED_OWNER".into(), "different".into());
-        (original, record.handle.clone())
+        (original, record.handle())
     };
     let error = process(
         &host,
@@ -607,7 +607,12 @@ fn owning_close_refuses_a_current_chat_outside_the_model_process_identity() {
     );
     assert!(host.lock().unwrap().chats.contains_key(&id));
     handle.command(Command::Refresh).unwrap();
-    host.lock().unwrap().chats.get_mut(&id).unwrap().session = original;
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&id)
+        .unwrap()
+        .set_session_for_test(original);
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );
@@ -639,9 +644,9 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
     let (target, real_handle, session, instance) = {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&source.id).unwrap();
-        let real_handle = std::mem::replace(&mut record.handle, first);
-        let session = record.session.clone();
-        let instance = record.execution_instance;
+        let real_handle = std::mem::replace(&mut record.handle(), first);
+        let session = record.session();
+        let instance = record.execution_instance();
         let target = super::super::chat::CloseTarget::for_execution(
             &state,
             &state.chats[&source.id],
@@ -657,7 +662,7 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .replace_handle_for_test(second.clone());
+        .set_handle_for_test(second.clone());
     let error = super::super::chat::close_captured(&host, target).unwrap_err();
     assert_eq!(
         error.code,
@@ -667,9 +672,9 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
     {
         let state = host.lock().unwrap();
         let record = &state.chats[&source.id];
-        assert_eq!(record.session, session);
-        assert_eq!(record.execution_instance, instance);
-        assert!(record.handle.same_attachment(&second));
+        assert_eq!(record.session(), session);
+        assert_eq!(record.execution_instance(), instance);
+        assert!(record.handle().same_attachment(&second));
     }
     assert!(
         !registry(&host)
@@ -687,7 +692,7 @@ fn captured_owning_close_refuses_a_distinct_proxy_for_the_same_retained_actor() 
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .replace_handle_for_test(real_handle.clone());
+        .set_handle_for_test(real_handle.clone());
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );
@@ -777,9 +782,9 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
     let (target, successor, original_source, original_instance) = {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&source.id).unwrap();
-        let successor = std::mem::replace(&mut record.handle, blocking.clone());
-        let original_source = record.session.clone();
-        let original_instance = record.execution_instance;
+        let successor = std::mem::replace(&mut record.handle(), blocking.clone());
+        let original_source = record.session();
+        let original_instance = record.execution_instance();
         let target = super::super::chat::CloseTarget::for_execution(
             &state,
             &state.chats[&source.id],
@@ -808,9 +813,8 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&source.id).unwrap();
-            record.handle = successor.clone();
-            record.execution_instance = replacement_instance;
-            record.sync_stream_actor_for_test();
+            record.set_handle_for_test(successor.clone());
+            record.set_execution_instance_for_test(replacement_instance);
         }
         release.0.take().unwrap().send(()).unwrap();
         let error = worker.join().unwrap().unwrap_err();
@@ -819,9 +823,9 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
     {
         let state = host.lock().unwrap();
         let record = &state.chats[&source.id];
-        assert_eq!(record.session, original_source);
-        assert_eq!(record.execution_instance, replacement_instance);
-        assert!(record.handle.same_attachment(&successor));
+        assert_eq!(record.session(), original_source);
+        assert_eq!(record.execution_instance(), replacement_instance);
+        assert!(record.handle().same_attachment(&successor));
     }
     assert!(
         !registry(&host)
@@ -840,7 +844,7 @@ fn blocking_owning_close_preserves_a_replacement_installed_during_provider_join(
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .execution_instance = original_instance;
+        .set_execution_instance_for_test(original_instance);
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );
@@ -869,8 +873,8 @@ fn captured_owning_close_refuses_a_replaced_host_execution_instance() {
         let record = &state.chats[&source.id];
         (
             super::super::chat::CloseTarget::for_execution(&state, record, &source).unwrap(),
-            record.handle.clone(),
-            record.execution_instance,
+            record.handle(),
+            record.execution_instance(),
         )
     };
     // A deterministic generation cutpoint: keep the same ID and attachment so
@@ -880,7 +884,7 @@ fn captured_owning_close_refuses_a_replaced_host_execution_instance() {
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .execution_instance = uuid::Uuid::new_v4();
+        .set_execution_instance_for_test(uuid::Uuid::new_v4());
     let error = super::super::chat::close_captured(&host, target).unwrap_err();
     assert_eq!(
         error.code,
@@ -903,7 +907,7 @@ fn captured_owning_close_refuses_a_replaced_host_execution_instance() {
         .chats
         .get_mut(&source.id)
         .unwrap()
-        .execution_instance = original_instance;
+        .set_execution_instance_for_test(original_instance);
     assert!(
         matches!(process(&host, Authority::default(), Operation::Close(accepted.agent.id)).unwrap(), Reply::Closed(agent) if agent.closed)
     );
@@ -1125,9 +1129,9 @@ fn assert_upgrade_environment(host: &SharedHost, agent: AgentId) {
         .id();
     let mut state = host.lock().unwrap();
     let record = state.chats.get(&session).unwrap();
-    if record.session.launch.provider == Provider::Claude {
+    if record.session().launch.provider == Provider::Claude {
         let project: String = record
-            .session
+            .session()
             .launch
             .recipe
             .working_directory
@@ -1143,28 +1147,32 @@ fn assert_upgrade_environment(host: &SharedHost, agent: AgentId) {
         std::fs::write(
             directory.join(format!(
                 "{}.jsonl",
-                record.handle.confirmed_session_id().unwrap()
+                record.handle().confirmed_session_id().unwrap()
             )),
             b"",
         )
         .unwrap();
     }
-    let execution = record.handle.execution_environment();
+    let execution = record.handle().execution_environment();
     assert!(
         execution
             .0
             .contains_key(crate::agent_execution::AUTHORITY_ENV)
     );
-    super::super::chat::validate_upgrade_environment(&record.session.launch, false, &record.handle)
-        .expect("daemon-owned authority and CLI PATH must not block recovery");
+    super::super::chat::validate_upgrade_environment(
+        &record.session().launch,
+        false,
+        &record.handle(),
+    )
+    .expect("daemon-owned authority and CLI PATH must not block recovery");
     for name in ["PATH", "ANTHROPIC_API_KEY"] {
-        let mut changed = record.session.launch.clone();
+        let mut changed = record.session().launch.clone();
         changed
             .recipe
             .environment
             .insert(name.into(), "different-selected-value".into());
         assert!(
-            super::super::chat::validate_upgrade_environment(&changed, false, &record.handle)
+            super::super::chat::validate_upgrade_environment(&changed, false, &record.handle())
                 .is_err(),
             "selected {name} must still be compared"
         );
@@ -1172,7 +1180,7 @@ fn assert_upgrade_environment(host: &SharedHost, agent: AgentId) {
     use crate::update::impact::{Disposition, Policy};
     // The provider can finish draining between two reads of its activity, so
     // judge the impact only against activity that held across it.
-    let handle = record.handle.clone();
+    let handle = record.handle();
     let hang_guard = Instant::now() + Duration::from_secs(60);
     let (busy, impacts) = loop {
         let (busy, _) = handle.update_activity();
@@ -1230,7 +1238,7 @@ fn automatic_cleanup_is_exact_run_fenced_and_confirms_provider_retirement() {
         .session
         .unwrap()
         .id();
-    let handle = host.lock().unwrap().chats[&session_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session_id].handle();
     let stale = handle.snapshot(None).unwrap().generation;
     assert_ne!(handle.usage().context_tokens, 424242);
     handle.command(Command::Refresh).unwrap();
@@ -1338,7 +1346,7 @@ done
         .session
         .unwrap()
         .id();
-    let handle = host.lock().unwrap().chats[&session_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session_id].handle();
     assert!(
         handle
             .interrupt_run(RunId::new())
@@ -1684,7 +1692,7 @@ fn exercise_automation_takeover(deferred: bool) {
         // The host contract exercises actual lock/reopen and holder adoption.
         // Keep this fixture focused on the adopted agent's deferred policy.
         let mut state = host.lock().unwrap();
-        let instance = state.chats[&session.id].execution_instance;
+        let instance = state.chats[&session.id].execution_instance();
         state.workspace_deferred_native.insert(session.id, instance);
         state.chat_presentation.set_has_deferred_native(true);
         state.upgrade_chats.insert(
@@ -1739,7 +1747,7 @@ fn exercise_automation_takeover(deferred: bool) {
     }
     #[cfg(target_os = "linux")]
     if deferred {
-        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&session.id].handle();
         eventually(|| handle.is_idle(), "the interactive turn stayed busy");
         assert!(
             !registry(&host)
@@ -2293,7 +2301,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
         (agent, pane, scope)
     };
     let source = agent.session.as_ref().unwrap().id();
-    let handle = host.lock().unwrap().chats[&source].handle.clone();
+    let handle = host.lock().unwrap().chats[&source].handle();
     let authority = store
         .lock()
         .unwrap()
@@ -2327,7 +2335,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
     {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&source).unwrap();
-        record.session.terminal = Some(Box::new(descriptor.session));
+        record.set_terminal(Some(Box::new(descriptor.session)));
         record.paired_terminal = Some(terminal.clone());
     }
     // Seed the old store's projection only now. A current spawn publishes its
@@ -2422,7 +2430,7 @@ fn legacy_open_console_preflight_refuses_before_provider_stop_and_keeps_followup
     );
     assert!(
         host.lock().unwrap().chats[&source]
-            .handle
+            .handle()
             .same_actor(&handle)
     );
     assert_eq!(store.lock().unwrap().model().unwrap(), before);
@@ -2535,7 +2543,7 @@ fn opening_a_console_repairs_a_legacy_ended_pane_and_close_retires_it() {
             closed: vec![],
         })
         .unwrap();
-    let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session.id].handle();
     if let Err(error) = create_console(&host, &store, agent.id, &session, &handle, false) {
         panic!("opening the console failed: {:?}", error.run_failure());
     }
@@ -2890,7 +2898,7 @@ fn an_owning_sessions_follow_up_arrives_as_its_message() {
         .session
         .unwrap()
         .id();
-    let handle = host.lock().unwrap().chats[&session].handle.clone();
+    let handle = host.lock().unwrap().chats[&session].handle();
     let snapshot = handle.snapshot(None).unwrap();
     let prompts: Vec<_> = snapshot
         .items
@@ -3117,7 +3125,11 @@ fn graceful_daemon_restart_keeps_delegated_agents_that_close_without_their_proce
     assert!(!agent.closed);
 
     super::super::finish_chat_shutdown(&host).unwrap();
-    assert!(!host.lock().unwrap().chats[&source.id()].handle.owns_work());
+    assert!(
+        !host.lock().unwrap().chats[&source.id()]
+            .handle()
+            .owns_work()
+    );
     // The stop ends the process, not the agent: it stays listed and its card
     // can resume, but the stopped process can no longer act for it.
     {
@@ -3820,7 +3832,7 @@ fn claude_upgrade_relaunch(outcome: ClaudeUpgradeRelaunch) {
     );
     assert!(
         host.lock().unwrap().chats[&relaunched.id]
-            .handle
+            .handle()
             .actor_identity()
             .is_some()
     );
@@ -4037,7 +4049,7 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
     };
     assert_eq!(
         host.lock().unwrap().chats[&issued.id]
-            .handle
+            .handle()
             .native_continuity(),
         chat::NativeContinuity::ReconnectOnly
     );
@@ -4057,7 +4069,7 @@ fn codex_upgrade_relaunch(relaunch: CodexUpgradeRelaunch) {
             .unwrap()
             .chats
             .values()
-            .map(|record| record.handle.clone())
+            .map(|record| record.handle())
             .collect::<Vec<_>>();
         assert_eq!(providers.len(), 1, "the fixture owns exactly one provider");
         // A local holder-backed runtime does not populate provider_process().
@@ -4476,7 +4488,7 @@ fn changed_target_refuses_new_work_but_keeps_interrupt_and_close_available() {
         .chats
         .get(&agent.session.as_ref().unwrap().id())
         .unwrap()
-        .handle
+        .handle()
         .clone();
     std::fs::rename(&directory, directory.with_file_name("original-project")).unwrap();
     std::fs::create_dir(&directory).unwrap();
@@ -5579,7 +5591,7 @@ fn an_owner_declines_a_background_request_its_settled_run_left_but_cannot_approv
         .session
         .unwrap()
         .id();
-    let handle = host.lock().unwrap().chats[&session].handle.clone();
+    let handle = host.lock().unwrap().chats[&session].handle();
     let stale = handle.snapshot(None).unwrap().generation.wrapping_sub(1);
     assert!(
         handle.try_close_if_idle(stale).is_err(),
@@ -5734,7 +5746,7 @@ done
         .chats
         .get(&record.session.as_ref().unwrap().id())
         .unwrap()
-        .handle
+        .handle()
         .clone();
     // The native provider controls can interrupt background work between
     // managed turns. The owner API correctly refuses general idle interrupts.
@@ -5951,7 +5963,7 @@ fn an_owner_answers_and_interrupts_only_its_own_active_run() {
         .chats
         .get(&agent_record.session.as_ref().unwrap().id())
         .unwrap()
-        .handle
+        .handle()
         .clone();
     handle
         .command(Command::Answer {
@@ -6663,7 +6675,7 @@ fn queued_mail_wakes_when_parent_settles_with_a_running_background_child() {
                 .unwrap()
                 .chats
                 .get(&session.id)
-                .map(|record| record.handle.clone())
+                .map(|record| record.handle())
             && root.join("courier-busy").exists()
             && handle.background_subagents().len() == 1
         {
@@ -7243,7 +7255,7 @@ fn sessions_message_their_parent_peers_and_the_user_and_replies_find_their_asker
         }
     };
     let transcript = |session: TerminalId, expected_sender: &str, expected_body: &str| {
-        let handle = host.lock().unwrap().chats[&session].handle.clone();
+        let handle = host.lock().unwrap().chats[&session].handle();
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let snapshot = handle.snapshot(None).unwrap();
@@ -9245,7 +9257,7 @@ fn a_message_waiting_as_a_run_goes_after_the_persons_followups() {
                 .unwrap()
                 .chats
                 .get(&session.id)
-                .is_some_and(|record| record.handle.is_idle())
+                .is_some_and(|record| record.handle().is_idle())
         },
         "the conversation never became idle",
     );
@@ -10565,7 +10577,7 @@ fn mailbox_start_receipt(start: MailboxStart, read: bool) -> MailboxStartReceipt
         match start {
             MailboxStart::CrashBeforePrompt => {
                 // Lose the provider before the competing dispatch writes.
-                let handle = host.lock().unwrap().chats[&session].handle.clone();
+                let handle = host.lock().unwrap().chats[&session].handle();
                 let pid: libc::pid_t = std::fs::read_to_string(root.join("provider-pid"))
                     .unwrap()
                     .trim()
@@ -10955,7 +10967,7 @@ fn a_session_that_asks_keeps_driving_its_browser_panes() {
         .chats
         .get(&agent.session.as_ref().unwrap().id())
         .unwrap()
-        .handle
+        .handle()
         .clone();
     handle
         .command(Command::SetPermissionMode {

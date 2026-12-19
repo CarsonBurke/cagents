@@ -1119,7 +1119,7 @@ fn compaction_queue_never_transfers_to_a_replacement_actor() {
         .chats
         .get_mut(&fixture.session)
         .unwrap()
-        .replace_handle_for_test(replacement.handle.clone());
+        .set_handle_for_test(replacement.handle.clone());
     fixture
         .courier
         .deliver_compactions(&fixture.host, &BTreeMap::new());
@@ -1175,11 +1175,8 @@ impl Delivering {
                 Default::default(),
             );
             crate::host::chat::Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -1362,7 +1359,7 @@ fn candidate_feedback_follows_the_resumed_author_as_user_text_once() {
     let move_author = |from, to| {
         let mut state = fixture.host.lock().unwrap();
         let mut record = state.chats.remove(&from).unwrap();
-        record.session.id = to;
+        record.with_session_mut(|session| session.id = to);
         state.chats.insert(to, record);
     };
     move_author(fixture.session, successor);
@@ -2125,7 +2122,7 @@ impl Delivering {
             .chats
             .get_mut(&self.session)
             .unwrap()
-            .replace_handle_for_test(self.actor.handle.clone());
+            .set_handle_for_test(self.actor.handle.clone());
     }
 }
 

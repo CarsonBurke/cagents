@@ -369,11 +369,8 @@ fn answer_sync_fixture() -> (tempfile::TempDir, SharedHost, AnswerSync, Run, Han
             Default::default(),
         );
         super::super::Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -419,7 +416,7 @@ fn answer_watermark_never_accepts_revoked_source_account_or_attachment_authority
                     .chats
                     .get_mut(&id)
                     .unwrap()
-                    .session
+                    .session()
                     .launch
                     .session_id = Some(uuid::Uuid::new_v4().to_string())
             }
@@ -456,15 +453,14 @@ fn answer_watermark_never_accepts_revoked_source_account_or_attachment_authority
                 .chats
                 .get_mut(&id)
                 .unwrap()
-                .replace_handle_for_test(replacement),
-            "actor" => {
-                host.lock()
-                    .unwrap()
-                    .chats
-                    .get_mut(&id)
-                    .unwrap()
-                    .execution_instance = uuid::Uuid::new_v4()
-            }
+                .set_handle_for_test(replacement),
+            "actor" => host
+                .lock()
+                .unwrap()
+                .chats
+                .get_mut(&id)
+                .unwrap()
+                .set_execution_instance_for_test(uuid::Uuid::new_v4()),
             _ => unreachable!(),
         }
         let registry = synchronization.registry.clone();
@@ -772,11 +768,8 @@ impl ScriptedActors {
                     Default::default(),
                 );
                 super::super::Record {
-                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: __session,
-                    handle: __handle,
                     source_process: None,
                     completion_observed: false,
                     stream: __stream,

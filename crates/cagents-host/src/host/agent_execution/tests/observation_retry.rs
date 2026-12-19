@@ -130,7 +130,7 @@ fn failed_upgrade_cleanup_keeps_the_actor_until_its_result_commits() {
     );
     assert!(handle.is_completed());
     assert_eq!(
-        host.lock().unwrap().chats[&session.id].execution_instance,
+        host.lock().unwrap().chats[&session.id].execution_instance(),
         instance
     );
 
@@ -172,7 +172,7 @@ fn queued_outcome_cannot_settle_a_replacement_actor() {
             .chats
             .get_mut(&session)
             .unwrap()
-            .execution_instance = instance;
+            .set_execution_instance_for_test(instance);
     };
     replace_instance(uuid::Uuid::new_v4());
     db.execute_batch("DROP TRIGGER reject_observation").unwrap();
@@ -198,9 +198,9 @@ fn local_actor(
     let state = host.lock().unwrap();
     let record = &state.chats[&session.id];
     (
-        record.session.clone(),
-        record.handle.clone(),
-        record.execution_instance,
+        record.session(),
+        record.handle(),
+        record.execution_instance(),
     )
 }
 

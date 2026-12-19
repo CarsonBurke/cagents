@@ -307,7 +307,7 @@ pub(super) fn installed_source_for_exit(
     let source = state
         .chats
         .get(&source.id)
-        .filter(|record| record.handle.actor_identity().as_ref() == Some(identity))
-        .map_or(source, |record| record.session.clone());
+        .filter(|record| record.handle().actor_identity().as_ref() == Some(identity))
+        .map_or(source, |record| record.session());
     Ok(Some(source))
 }

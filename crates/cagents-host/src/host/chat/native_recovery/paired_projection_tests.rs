@@ -102,7 +102,7 @@ fn saved_codex_identity_retains_the_native_holder_recovery_capability() {
                 .unwrap();
             accepted
         };
-        let instance = host.lock().unwrap().chats[&initial.id].execution_instance;
+        let instance = host.lock().unwrap().chats[&initial.id].execution_instance();
         crate::host::agent_execution::observed(
             host,
             initial.id,
@@ -201,7 +201,7 @@ fn codex_start_restores_this_boot_holder_found_by_has_native_owner() {
     assert_eq!(session.launch.session_id.as_deref(), Some(THREAD));
     assert_eq!(snapshot.session_id.as_deref(), Some(THREAD));
     let actor = fixture.host.lock().unwrap().chats[&session.id]
-        .handle
+        .handle()
         .clone();
     wait_durable(&actor);
     fixture.assert_one_provider();
@@ -269,16 +269,16 @@ fn current_projection_rebinds_real_paired_native_owner_without_relaunch() {
                 .unwrap()
                 .same_worker(&fixture.worker)
         );
-        assert_eq!(record.session.launch.session_id.as_deref(), Some(THREAD));
-        assert_eq!(record.session.launch.recipe, issued.launch.recipe);
+        assert_eq!(record.session().launch.session_id.as_deref(), Some(THREAD));
+        assert_eq!(record.session().launch.recipe, issued.launch.recipe);
         assert_eq!(
-            record.session.owned_codex_listener,
+            record.session().owned_codex_listener,
             issued.owned_codex_listener
         );
-        assert_eq!(record.session.proof.as_ref(), Some(&fixture.proof));
+        assert_eq!(record.session().proof.as_ref(), Some(&fixture.proof));
         assert_eq!(
             record
-                .session
+                .session()
                 .terminal
                 .as_ref()
                 .unwrap()
@@ -287,7 +287,7 @@ fn current_projection_rebinds_real_paired_native_owner_without_relaunch() {
                 .as_ref(),
             Some(&fixture.proof)
         );
-        (record.session.clone(), record.handle.clone())
+        (record.session(), record.handle())
     };
     wait_durable(&installed);
     crate::upgrade::handoff::validate_chat_source(&published, &published.launch).unwrap();
@@ -418,8 +418,8 @@ fn missing_paired_worker_can_retry_the_same_native_restore_after_recovery() {
                 .unwrap()
                 .same_worker(&fixture.worker)
         );
-        assert_eq!(record.session.launch, fixture.source.launch);
-        record.handle.clone()
+        assert_eq!(record.session().launch, fixture.source.launch);
+        record.handle()
     };
     wait_durable(&actor);
     assert_eq!(client.session().id, fixture.source.id);
@@ -666,7 +666,7 @@ fn upgrade_hop() {
     let (published, actor) = {
         let state = host.lock().unwrap();
         let record = &state.chats[&issued[0].id];
-        (record.session.clone(), record.handle.clone())
+        (record.session(), record.handle())
     };
     wait_durable(&actor);
     // Resolve and attach every genuinely issued pane through the public
@@ -769,7 +769,7 @@ fn ordinary_close_retires_paired_owner_after_local_protocol_failure() {
     let (source, actor) = {
         let state = fixture.host.lock().unwrap();
         let record = &state.chats[&fixture.source.id];
-        (record.session.clone(), record.handle.clone())
+        (record.session(), record.handle())
     };
     wait_durable(&actor);
     fs::write(fixture.root.join("fail-next-request"), []).unwrap();
@@ -1425,11 +1425,8 @@ fn final_adoption_preserves_an_unflushed_inactive_attachment() {
                         BTreeMap::new(),
                     );
                     Record {
-                        execution_instance: __exec_instance,
                         console_recipe: None,
                         paired_terminal: None,
-                        session: __session,
-                        handle: __handle,
                         source_process: None,
                         completion_observed: false,
                         stream: __stream,
@@ -1445,7 +1442,7 @@ fn final_adoption_preserves_an_unflushed_inactive_attachment() {
         "Native adoption changed before attachment publication"
     );
     let preserved = fixture.host.lock().unwrap().chats.remove(&id).unwrap();
-    assert_eq!(preserved.execution_instance, instance);
+    assert_eq!(preserved.execution_instance(), instance);
     fixture.assert_unpublished_and_preserved();
 }
 
@@ -1782,7 +1779,7 @@ impl Fixture {
             ))),
         )
         .unwrap();
-        let actor = original.lock().unwrap().chats[&id].handle.clone();
+        let actor = original.lock().unwrap().chats[&id].handle();
         let mut cleanup = ConstructionCleanup {
             host: original.clone(),
             actor: Some(actor.clone()),
@@ -1798,7 +1795,7 @@ impl Fixture {
             .lock()
             .unwrap()
             .install_model(crate::host::model::Registry::at(&ownership).unwrap());
-        let initial = original.lock().unwrap().chats[&id].session.clone();
+        let initial = original.lock().unwrap().chats[&id].session();
         observe(&original, &initial, &root);
         let ServerResponse::ChatAttached {
             session: source, ..
@@ -1860,7 +1857,7 @@ impl Fixture {
         {
             let mut state = original.lock().unwrap();
             let record = state.chats.get_mut(&id).unwrap();
-            record.session = source.clone();
+            record.set_session_for_test(source.clone());
             record.console_recipe = Some(descriptor.session.launch.clone());
             record.paired_terminal = Some(worker.clone());
         }
@@ -1939,7 +1936,7 @@ impl Fixture {
         let (source, actor) = {
             let state = self.host.lock().unwrap();
             let record = &state.chats[&self.source.id];
-            (record.session.clone(), record.handle.clone())
+            (record.session(), record.handle())
         };
         wait_durable(&actor);
         actor.preserve_for_restart().unwrap();
@@ -1976,7 +1973,7 @@ impl Fixture {
         assert_eq!(&recovery.source, acknowledged);
         assert_eq!(recovery.server_process, self.original.server_process);
         let state = self.host.lock().unwrap();
-        assert_eq!(&state.chats[&acknowledged.id].session, acknowledged);
+        assert_eq!(&state.chats[&acknowledged.id].session(), acknowledged);
         assert!(!state.chat_spawning.contains_key(&acknowledged.id));
         assert!(!state.native_closing.contains_key(&acknowledged.id));
     }
@@ -2057,7 +2054,7 @@ impl Drop for Fixture {
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .get(&self.source.id)
-            .map(|record| record.handle.clone());
+            .map(|record| record.handle());
         if let Some(actor) = actor {
             let _ = actor.close();
         }

@@ -1501,16 +1501,16 @@ pub(super) fn process_admitted_request(
                 let paired = state.chats.get(&session.id).map(|record| {
                     if !record.paired_terminal.as_ref().is_some_and(|expected| {
                         handle.same_worker(expected)
-                    }) || (record.session.launch.provider != crate::agent::Provider::Codex
+                    }) || (record.session().launch.provider != crate::agent::Provider::Codex
                         && !record.owns_execution_console())
-                        || !record.session.terminal.as_ref().is_some_and(|terminal| {
+                        || !record.session().terminal.as_ref().is_some_and(|terminal| {
                             terminal.id == session.id && terminal.launch == session.launch
                         })
                     {
                         return Err(ProtocolError::new(ProtocolErrorCode::InvalidRequest,
                             "The completed terminal no longer identifies its native conversation", false));
                     }
-                    Ok(record.handle.clone())
+                    Ok(record.handle())
                 }).transpose()?;
                 (handle, paired, state.terminals[&session.id].session.clone())
             };

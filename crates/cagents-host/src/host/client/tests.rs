@@ -1349,11 +1349,8 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
                     Default::default(),
                 );
                 super::super::chat::Record {
-                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: __session,
-                    handle: __handle,
                     source_process: None,
                     completion_observed: false,
                     stream: __stream,
@@ -1410,7 +1407,7 @@ fn destructive_terminal_replies_drain_before_ordinary_exit_seals_delivery() {
         assert!(!actor.is_completed());
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .same_attachment(&actor)
         );
         assert!(host.lock().unwrap().chat_spawning.is_empty());
@@ -2184,11 +2181,8 @@ fn completed_close_preserves_a_replacement_worker_and_exact_native_pair() {
                 Default::default(),
             );
             super::super::chat::Record {
-                execution_instance: __exec_instance,
-                session: __session,
                 console_recipe: None,
                 paired_terminal: Some(replacement.clone()),
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -2213,9 +2207,8 @@ fn completed_close_preserves_a_replacement_worker_and_exact_native_pair() {
     {
         let mut state = host.lock().unwrap();
         let record = state.chats.get_mut(&id).unwrap();
-        record.handle = next_actor.clone();
-        record.execution_instance = uuid::Uuid::new_v4();
-        record.sync_stream_actor_for_test();
+        record.set_handle_for_test(next_actor.clone());
+        record.set_execution_instance_for_test(uuid::Uuid::new_v4());
     }
     super::super::chat::close_terminal_actor(&host, id, &captured).unwrap();
     assert!(
@@ -3369,12 +3362,9 @@ fn assert_completed_native_confirmation_case(
                 Default::default(),
             );
             super::super::chat::Record {
-                execution_instance: __exec_instance,
                 console_recipe: (provider != crate::agent::Provider::Codex)
                     .then(|| session.launch.clone()),
                 paired_terminal: Some(terminal),
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -3410,7 +3400,7 @@ fn assert_completed_native_confirmation_case(
         .chats
         .get_mut(&session.id)
         .unwrap()
-        .session
+        .session()
         .terminal
         .as_mut()
         .unwrap()
@@ -3424,7 +3414,7 @@ fn assert_completed_native_confirmation_case(
         .chats
         .get_mut(&session.id)
         .unwrap()
-        .session
+        .session()
         .terminal = Some(Box::new(session.clone()));
     assert!(matches!(
         retry_retirement_close(&host, || request(true)).0,
@@ -3536,11 +3526,8 @@ pub(in crate::host) fn slow_chat_close_allows_list_but_fences_upgrade_and_shutdo
                 BTreeMap::new(),
             );
             super::super::chat::Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,

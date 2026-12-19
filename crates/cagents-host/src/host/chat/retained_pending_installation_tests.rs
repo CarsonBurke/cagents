@@ -170,8 +170,8 @@ fn pending_uninstalled_adoption_publishes_one_retained_authority_tuple() {
     let _lease = crate::daemon::HostLease::acquire(&paths, &next).unwrap();
     let (successor, _notifications) = host(&root, next.clone());
     super::native_recovery::restore(&successor, 0, &source).unwrap();
-    let handle = successor.lock().unwrap().chats[&id].handle.clone();
-    let hosted = successor.lock().unwrap().chats[&id].session.clone();
+    let handle = successor.lock().unwrap().chats[&id].handle();
+    let hosted = successor.lock().unwrap().chats[&id].session();
     assert_eq!(handle.actor_identity(), Some(identity.clone()));
     assert!(matches!(
         hosted.native_continuity,

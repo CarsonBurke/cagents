@@ -675,7 +675,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     {
         let mut state = host.lock().unwrap();
         let record = &state.chats[&agent_chat];
-        let (source, handle) = (record.session.clone(), record.handle.clone());
+        let (source, handle) = (record.session(), record.handle());
         for (id, holder) in [
             (plain, None),
             (held, Some(USER)),
@@ -696,11 +696,8 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
                     Default::default(),
                 );
                 crate::host::chat::Record {
-                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
-                    session: __session,
-                    handle: __handle,
                     source_process: None,
                     completion_observed: false,
                     stream: __stream,
@@ -807,7 +804,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
     assert_eq!(shown.id, plain);
     // The conversation's own title, or the provider's default without one.
     let title = host.lock().unwrap().chats[&plain]
-        .handle
+        .handle()
         .title()
         .filter(|title| !title.trim().is_empty());
     assert_eq!(opened.pane.title, title.as_deref().unwrap_or("Claude chat"));
@@ -817,7 +814,7 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         vec![(Scope::Channel(other), opened.pane.clone())]
     );
     assert!(
-        !host.lock().unwrap().chats[&plain].handle.is_completed(),
+        !host.lock().unwrap().chats[&plain].handle().is_completed(),
         "the conversation keeps running"
     );
     // Named again, it is the saved pane, already there.
@@ -1071,5 +1068,5 @@ fn a_live_chat_no_pane_shows_gets_a_pane_in_the_named_channel() {
         panic!("the conversation's pane is a chat");
     };
     assert_eq!(session.launch.recipe.working_directory, working);
-    assert!(!host.lock().unwrap().chats[&plain].handle.is_completed());
+    assert!(!host.lock().unwrap().chats[&plain].handle().is_completed());
 }

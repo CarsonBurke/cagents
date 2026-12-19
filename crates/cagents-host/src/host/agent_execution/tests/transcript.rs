@@ -206,7 +206,7 @@ fn an_acp_transcript_pages_through_a_saved_pane_without_starting_its_provider() 
 fn save_claude_transcript(host: &SharedHost, session: TerminalId, root: &Path) {
     // The conversation cagents chose for the provider, which it confirmed.
     let conversation = host.lock().unwrap().chats[&session]
-        .handle
+        .handle()
         .confirmed_session_id()
         .expect("the fixture provider confirmed its conversation");
     let project = root.join("project");
@@ -278,7 +278,7 @@ fn transcript_reads_the_saved_provider_of_a_stopped_managed_console() {
     let saved = registry(&host).unwrap().lock().unwrap().agent(id).unwrap();
     let console = saved.console.as_ref().unwrap().id;
     save_claude_transcript(&host, console, root);
-    let actor = host.lock().unwrap().chats[&console].handle.clone();
+    let actor = host.lock().unwrap().chats[&console].handle();
     let confirmed = actor.confirmed_session_id().unwrap();
     assert!(actor.actor_identity().is_some());
     crate::host::finish_chat_shutdown(&host).unwrap();
@@ -595,7 +595,7 @@ fn channel_directory_lists_members_with_activity_including_an_exited_chat() {
 
     // A provider that exits, as at a usage limit, stays listed and readable
     // until its card is closed.
-    let handle = host.lock().unwrap().chats[&session].handle.clone();
+    let handle = host.lock().unwrap().chats[&session].handle();
     let mut exit = request;
     exit.destination = Destination::Existing(accepted.agent.id);
     exit.idempotency_key = "exit".into();
@@ -667,7 +667,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
             .unwrap();
         // The pane saved the conversation its provider confirmed.
         chat.launch.session_id = host.lock().unwrap().chats[&chat.id]
-            .handle
+            .handle()
             .confirmed_session_id();
         model
             .apply(&ModelEdit::SeedView {
@@ -690,7 +690,7 @@ fn a_saved_pane_that_is_not_hosted_is_listed_and_its_conversation_read() {
     save_claude_transcript(&host, session.id, root);
     // The daemon restarted: nothing reopened the saved pane's chat.
     let hosted = host.lock().unwrap().chats.remove(&session.id).unwrap();
-    let _ = hosted.handle.close();
+    let _ = hosted.handle().close();
 
     let listed = members(&host, &Authority::default(), Some(channel)).unwrap();
     let member = listed
@@ -857,7 +857,7 @@ fn retained_identity_case(fail_census: bool, confirmation: Confirmation, home: P
         .session
         .unwrap();
     let id = session.id();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle
         .actor_identity()
         .expect("real retained Claude helper");

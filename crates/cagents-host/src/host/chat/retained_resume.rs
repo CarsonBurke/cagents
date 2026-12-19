@@ -220,10 +220,10 @@ fn current_admission(
         || state.native_closing.contains_key(&source.id)
         || state.native_actor_startups.contains_key(&source.id)
         || state.chats.values().any(|record| {
-            let mut launch = record.session.launch.clone();
-            launch.session_id = record.handle.confirmed_session_id();
-            (record.session.id == source.id || super::same_conversation(&launch, &source.launch))
-                && record.handle.owns_work()
+            let mut launch = record.session().launch.clone();
+            launch.session_id = record.handle().confirmed_session_id();
+            (record.session().id == source.id || super::same_conversation(&launch, &source.launch))
+                && record.handle().owns_work()
         })
         || state.chat_spawning.values().any(|pending| {
             pending.id == source.id || super::same_conversation(&pending.launch, &source.launch)
@@ -588,10 +588,10 @@ pub(super) fn unstarted_for_start(
         }
         // An idle process on the conversation can still write to it.
         if state.chats.values().any(|record| {
-            let mut launch = record.session.launch.clone();
-            launch.session_id = record.handle.confirmed_session_id();
+            let mut launch = record.session().launch.clone();
+            launch.session_id = record.handle().confirmed_session_id();
             super::same_conversation(&launch, &source.launch)
-                || super::same_conversation(&record.session.launch, &source.launch)
+                || super::same_conversation(&record.session().launch, &source.launch)
         }) {
             return Err(SetupError::Unavailable(OPEN_ELSEWHERE.into()));
         }

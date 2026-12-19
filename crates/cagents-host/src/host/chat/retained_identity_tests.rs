@@ -42,7 +42,7 @@ fn fresh_host_launch_keeps_prepared_identity_and_rejects_foreign_provider_frames
         Arc::new(chat::protocol::ExecutionContext::capture(&root.join("project")).unwrap());
     // This is the real HOST entry, including its first protocol::create call.
     start_execution(&host, 0, source, context).unwrap();
-    let handle = host.lock().unwrap().chats[&id].handle.clone();
+    let handle = host.lock().unwrap().chats[&id].handle();
     let identity = handle
         .actor_identity()
         .expect("actual retained helper required");
@@ -236,7 +236,7 @@ for line in sys.stdin:
         .unwrap();
         let context = Arc::new(chat::protocol::ExecutionContext::capture(&working).unwrap());
         start_execution(&host, 0, source, context).unwrap();
-        let handle = host.lock().unwrap().chats[&id].handle.clone();
+        let handle = host.lock().unwrap().chats[&id].handle();
         let _cleanup = Cleanup(handle.actor_identity().unwrap().record);
         wait(|| handle.attachment_snapshot().ready);
         handle

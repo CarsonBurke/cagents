@@ -175,8 +175,8 @@ fn close_owned(
             .into_iter()
             .map(|session| {
                 let target = match state.chats.get(&session.id) {
-                    Some(record) if record.handle.is_close_only() => {
-                        ChatTarget::CleanupAttachment(record.execution_instance)
+                    Some(record) if record.handle().is_close_only() => {
+                        ChatTarget::CleanupAttachment(record.execution_instance())
                     }
                     Some(record) => ChatTarget::Hosted(
                         chat::CloseTarget::for_execution(&state, record, &session).map(Box::new),
@@ -207,7 +207,7 @@ fn close_owned(
                     .unwrap_or_else(|p| p.into_inner())
                     .chats
                     .get(&session.id)
-                    .is_some_and(|record| record.execution_instance == instance);
+                    .is_some_and(|record| record.execution_instance() == instance);
                 if !still_exact {
                     return Err(refusal(
                         "The conversation changed before it could be closed. Retry.",

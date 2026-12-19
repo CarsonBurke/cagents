@@ -23,7 +23,7 @@ fn removes_resident_chat(
             },
         )
     };
-    holds(record.session.clone()) || holds(record.current_session())
+    holds(record.session()) || holds(record.current_session())
 }
 
 #[cfg(test)]
@@ -75,11 +75,8 @@ mod tests {
                 Default::default(),
             );
             crate::host::chat::Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -684,9 +681,9 @@ impl HostState {
 
     fn removal_chat_owner(&self, id: TerminalId) -> bool {
         self.chats.values().any(|record| {
-            record.session.id == id
+            record.session().id == id
                 || record
-                    .session
+                    .session()
                     .terminal
                     .as_ref()
                     .is_some_and(|terminal| terminal.id == id)

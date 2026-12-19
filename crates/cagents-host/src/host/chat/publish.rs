@@ -230,11 +230,11 @@ pub(super) fn start_publishing(
             validate_proof(Some(proof), state.proof())?;
         }
         let paired = state.chats.get(&session.id).is_some_and(|record| {
-            record.handle.owns_work()
+            record.handle().owns_work()
                 && session.launch.provider == Provider::Codex
-                && record.session.launch.provider == Provider::Codex
-                && record.handle.session_id() == session.launch.session_id
-                && record.session.terminal.as_ref().is_some_and(|terminal| {
+                && record.session().launch.provider == Provider::Codex
+                && record.handle().session_id() == session.launch.session_id
+                && record.session().terminal.as_ref().is_some_and(|terminal| {
                     session.terminal.as_ref().is_some_and(|source| {
                         terminal.id == source.id && terminal.launch == source.launch
                     }) && state
@@ -251,22 +251,25 @@ pub(super) fn start_publishing(
                 .chats
                 .get_mut(&session.id)
                 .expect("checked managed pair");
-            {
+            let attachment = {
                 let mut stream = record.stream();
                 stream.subscribers.entry(client).or_insert(false);
-                stream
-                    .observations
-                    .entry(client)
-                    .or_insert_with(|| Observation {
-                        after_generation: record.handle.observe_next_update(),
-                        ..Observation::default()
-                    });
-            }
-            let attachment = (
-                record.session.clone(),
-                record.handle.clone(),
-                record.execution_instance,
-            );
+                if !stream.observations.contains_key(&client) {
+                    let after_generation = stream.handle.observe_next_update();
+                    stream.observations.insert(
+                        client,
+                        Observation {
+                            after_generation,
+                            ..Observation::default()
+                        },
+                    );
+                }
+                (
+                    stream.session.clone(),
+                    stream.handle.clone(),
+                    stream.execution_instance,
+                )
+            };
             drop(state);
             return current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
                 .map(|response| StartPublication::Attached(response, None));
@@ -304,10 +307,10 @@ pub(super) fn start_publishing(
             let state = host.lock().unwrap_or_else(|p| p.into_inner());
             validate_proof(Some(proof), state.proof())?;
             if let Some(record) = state.chats.get(&session.id) {
-                selection_authorized |= record.handle.owns_work()
-                    && record.session.launch == session.launch
+                selection_authorized |= record.handle().owns_work()
+                    && record.session().launch == session.launch
                     && record
-                        .session
+                        .session()
                         .terminal
                         .as_ref()
                         .is_some_and(|terminal| terminal.id == session.id);
@@ -392,12 +395,17 @@ pub(super) fn start_publishing(
         }
         validate_proof(source.as_ref(), state.proof())?;
         if let Some(record) = state.chats.get_mut(&session.id)
-            && record.handle.owns_work()
+            && record.handle().owns_work()
         {
-            if record.session.launch.provider != session.launch.provider
-                || record.session.launch.recipe != session.launch.recipe
-                || record.handle.session_id() != session.launch.session_id
-                || record.session.terminal.as_ref().map(|terminal| terminal.id) != Some(session.id)
+            if record.session().launch.provider != session.launch.provider
+                || record.session().launch.recipe != session.launch.recipe
+                || record.handle().session_id() != session.launch.session_id
+                || record
+                    .session()
+                    .terminal
+                    .as_ref()
+                    .map(|terminal| terminal.id)
+                    != Some(session.id)
             {
                 return Err(error(
                     "Retained chat does not match this exact Codex source",
@@ -405,9 +413,9 @@ pub(super) fn start_publishing(
             }
             record.stream().subscribe(client);
             let attachment = (
-                record.session.clone(),
-                record.handle.clone(),
-                record.execution_instance,
+                record.session(),
+                record.handle(),
+                record.execution_instance(),
             );
             drop(state);
             return current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
@@ -792,9 +800,9 @@ pub(super) fn start_publishing(
         let mut replacing = None;
         let recovering = if let Some(record) = state.chats.get(&session.id) {
             if record.returning_terminal() {
-                if record.session.launch.provider != session.launch.provider
-                    || record.session.launch.recipe != session.launch.recipe
-                    || record.handle.session_id() != session.launch.session_id
+                if record.session().launch.provider != session.launch.provider
+                    || record.session().launch.recipe != session.launch.recipe
+                    || record.handle().session_id() != session.launch.session_id
                 {
                     return Err(error(
                         "Explicit recovery must retain the exact closed chat identity",
@@ -804,12 +812,12 @@ pub(super) fn start_publishing(
                     "Retry the pending terminal handoff or explicitly close it before starting another native writer",
                 ));
             }
-            if record.handle.owns_work()
+            if record.handle().owns_work()
                 && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
             {
-                if record.session.launch.provider != session.launch.provider
-                    || record.session.launch.recipe != session.launch.recipe
-                    || record.handle.session_id() != session.launch.session_id
+                if record.session().launch.provider != session.launch.provider
+                    || record.session().launch.recipe != session.launch.recipe
+                    || record.handle().session_id() != session.launch.session_id
                 {
                     return Err(error(
                         "Explicit recovery must retain the exact closed chat identity",
@@ -820,17 +828,17 @@ pub(super) fn start_publishing(
                 ));
             }
             validate_proof(session.proof.as_ref(), state.proof())?;
-            if record.session.launch.provider != session.launch.provider
-                || record.session.launch.recipe != session.launch.recipe
-                || record.handle.session_id() != session.launch.session_id
+            if record.session().launch.provider != session.launch.provider
+                || record.session().launch.recipe != session.launch.recipe
+                || record.handle().session_id() != session.launch.session_id
             {
                 return Err(error(
                     "Explicit recovery must retain the exact closed chat identity",
                 ));
             }
-            if record.handle.is_completed()
-                && record.handle.actor_identity().is_none()
-                && !record.handle.is_read_only_history()
+            if record.handle().is_completed()
+                && record.handle().actor_identity().is_none()
+                && !record.handle().is_read_only_history()
             {
                 replacing = Some((CloseTarget::from_record(record), record.current_session()));
             }
@@ -847,10 +855,10 @@ pub(super) fn start_publishing(
             return Err(retryable_unavailable("Chat is already starting"));
         }
         for record in state.chats.values() {
-            let mut launch = record.session.launch.clone();
-            launch.session_id = record.handle.session_id();
+            let mut launch = record.session().launch.clone();
+            launch.session_id = record.handle().session_id();
             if same_conversation(&launch, &session.launch)
-                && record.handle.owns_work()
+                && record.handle().owns_work()
                 && !replacing_login.is_some_and(|owner| owner.replaces_completed(record))
             {
                 return Err(retryable_unavailable(
@@ -1482,11 +1490,8 @@ pub(super) fn start_publishing(
             BTreeMap::from([(client, observation)]),
         );
         let record = Record {
-            execution_instance,
             console_recipe: None,
             paired_terminal,
-            session,
-            handle,
             source_process,
             stream,
             completion_observed: false,
@@ -1513,7 +1518,7 @@ pub(super) fn start_publishing(
         let response = if expected_saved.is_some() {
             Ok(None)
         } else {
-            session_snapshot(&record.session, &record.handle)
+            session_snapshot(&record.session(), &record.handle())
                 .map(Some)
                 .map_err(retryable_unavailable)
         };
@@ -1521,8 +1526,8 @@ pub(super) fn start_publishing(
             .filter(|(_, _, origin)| login_registry.is_some() && origin.is_some())
             .and_then(|_| {
                 super::super::agent_execution::current_chat_limit(
-                    record.session.launch.provider,
-                    &record.handle,
+                    record.session().launch.provider,
+                    &record.handle(),
                 )
             });
 
@@ -1537,7 +1542,7 @@ pub(super) fn start_publishing(
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(refusal) = publication_refusal(
             &state,
-            &record.session,
+            &record.session(),
             &proof,
             reservation_id,
             &reservation,
@@ -1547,7 +1552,7 @@ pub(super) fn start_publishing(
             drop(state);
             drop(publication_store);
             if !retain {
-                let _ = record.handle.close();
+                let _ = record.handle().close();
             }
             return Err(refusal);
         }
@@ -1567,7 +1572,7 @@ pub(super) fn start_publishing(
         {
             drop(state);
             drop(publication_store);
-            let _ = record.handle.close();
+            let _ = record.handle().close();
             return Err(retryable_unavailable(
                 "The completed chat changed before its exact replacement was installed",
             ));
@@ -1582,7 +1587,7 @@ pub(super) fn start_publishing(
                 drop(state);
                 drop(publication_store);
                 if reconnect.parked.is_some() {
-                    record.handle.close().map_err(|cleanup| {
+                    record.handle().close().map_err(|cleanup| {
                         retryable_unavailable(format!(
                             "{failure}. Provider cleanup failed: {cleanup}"
                         ))
@@ -1591,7 +1596,7 @@ pub(super) fn start_publishing(
                 return Err(retryable_unavailable(failure));
             }
         }
-        let installed_handle = record.handle.clone();
+        let installed_handle = record.handle();
         let mut learned_login_identity = false;
         let mut accepted_login_prompt = None;
         if let Some((original, requested, retry_origin)) = direct_resume {
@@ -1599,13 +1604,13 @@ pub(super) fn start_publishing(
                 let Some(ServerResponse::ChatAttached { snapshot, .. }) = &response else {
                     unreachable!("direct login recovery requires a confirmed snapshot");
                 };
-                if snapshot.exited || !snapshot.ready || record.handle.is_completed() {
-                    let failure = record.handle.failure().unwrap_or_else(|| {
+                if snapshot.exited || !snapshot.ready || record.handle().is_completed() {
+                    let failure = record.handle().failure().unwrap_or_else(|| {
                         "The provider stopped before the reopened conversation could attach".into()
                     });
                     drop(state);
                     drop(publication_store);
-                    let _ = record.handle.close();
+                    let _ = record.handle().close();
                     return Err(retryable_unavailable(failure));
                 }
                 if requested
@@ -1615,7 +1620,7 @@ pub(super) fn start_publishing(
                 {
                     drop(state);
                     drop(publication_store);
-                    let _ = record.handle.close();
+                    let _ = record.handle().close();
                     return Err(retryable_unavailable(
                         "The provider did not confirm the paused conversation's model settings",
                     ));
@@ -1636,7 +1641,7 @@ pub(super) fn start_publishing(
                 if let Err(failure) = pair {
                     drop(state);
                     drop(publication_store);
-                    let _ = record.handle.close();
+                    let _ = record.handle().close();
                     return Err(failure);
                 }
             }
@@ -1647,7 +1652,7 @@ pub(super) fn start_publishing(
             else {
                 drop(state);
                 drop(publication_store);
-                let _ = record.handle.close();
+                let _ = record.handle().close();
                 return Err(retryable_unavailable(
                     "The stopped conversation changed before its replacement was installed",
                 ));
@@ -1686,7 +1691,7 @@ pub(super) fn start_publishing(
                     Err(failure) => {
                         drop(state);
                         drop(publication_store);
-                        let _ = record.handle.close();
+                        let _ = record.handle().close();
                         return Err(retryable_unavailable(failure));
                     }
                 }
@@ -1698,17 +1703,17 @@ pub(super) fn start_publishing(
         if let Some(((_, terminal), store)) =
             managed_handoff.as_ref().zip(publication_store.as_mut())
             && let Err(failure) =
-                store.handoff_agent_session(terminal, &HostedSession::Chat(record.session.clone()))
+                store.handoff_agent_session(terminal, &HostedSession::Chat(record.session()))
         {
             drop(state);
             drop(publication_store);
-            let _ = record.handle.close();
+            let _ = record.handle().close();
             return Err(retryable_unavailable(failure));
         }
         let retired = state.chats.insert(id, record);
         if let Some(previous) = &retired {
             host.exited_queue_archive()
-                .forget_resident(previous.execution_instance);
+                .forget_resident(previous.execution_instance());
         }
         state.chat_added(id);
         if retrying.is_some_and(|retrying| {

@@ -183,10 +183,10 @@ impl Reservation {
                 }
             }
             for record in state.chats.values() {
-                if record.handle.owns_work() {
+                if record.handle().owns_work() {
                     hosted.push((
                         "A chat",
-                        record.session.launch.recipe.working_directory.clone(),
+                        record.session().launch.recipe.working_directory.clone(),
                     ));
                 }
             }

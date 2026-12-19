@@ -576,16 +576,16 @@ impl Reservation {
                 state
                     .chats
                     .values()
-                    .filter(|record| record.handle.owns_work())
+                    .filter(|record| record.handle().owns_work())
                     .map(|record| {
                         (
-                            record.session.launch.recipe.working_directory.clone(),
-                            record.handle.execution_environment().0,
+                            record.session().launch.recipe.working_directory.clone(),
+                            record.handle().execution_environment().0,
                             crate::account::launch_credential_overrides(
-                                &record.session.launch.recipe,
+                                &record.session().launch.recipe,
                             ),
                             false,
-                            crate::agent::antigravity::launch_home(&record.session.launch.recipe)
+                            crate::agent::antigravity::launch_home(&record.session().launch.recipe)
                                 .map(|path| path.map(Path::to_path_buf)),
                         )
                     }),

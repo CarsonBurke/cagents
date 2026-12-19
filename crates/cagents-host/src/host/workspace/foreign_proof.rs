@@ -17,7 +17,9 @@ pub(in crate::host) fn adopt_foreign_panes(host: &SharedHost) {
         let live: Vec<_> = state
             .chats
             .values()
-            .filter(|record| !record.handle.is_completed() && !record.handle.is_read_only_history())
+            .filter(|record| {
+                !record.handle().is_completed() && !record.handle().is_read_only_history()
+            })
             .map(|record| record.current_session())
             .filter(|session| session.proof.as_ref() == Some(&serving))
             .collect();

@@ -293,7 +293,7 @@ impl HostState {
             && !self
                 .chats
                 .values()
-                .any(|record| record.handle.owns_work() || record.returning_terminal())
+                .any(|record| record.handle().owns_work() || record.returning_terminal())
             && self
                 .account_lifecycle
                 .lock()

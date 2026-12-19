@@ -19,9 +19,9 @@ pub(in crate::host) struct CloseRemoval {
 /// provider has ended and left nothing unsettled: its pane resumes through
 /// an ordinary admission.
 fn holds_slot(state: &HostState, record: &Record) -> bool {
-    !record.handle.is_read_only_history()
-        && (!record.handle.is_completed()
-            || (record.handle.owns_work() && !state.automation_chat_stopped(record)))
+    !record.handle().is_read_only_history()
+        && (!record.handle().is_completed()
+            || (record.handle().owns_work() && !state.automation_chat_stopped(record)))
 }
 
 pub(super) fn holding(state: &HostState, id: &TerminalId) -> bool {
@@ -216,11 +216,11 @@ pub(super) fn has_ui_subscribers(record: &Record) -> bool {
 /// Whether `record` is hosted by an outdated retained actor helper whose
 /// build differs from the running daemon.
 pub(super) fn is_outdated_actor(record: &Record) -> bool {
-    record.handle.native_continuity().is_retained_actor()
+    record.handle().native_continuity().is_retained_actor()
         && record
-            .handle
+            .handle()
             .actor_identity()
-            .is_some_and(|identity| is_outdated_identity(record.session.id, &identity))
+            .is_some_and(|identity| is_outdated_identity(record.session().id, &identity))
 }
 
 fn background_tasks_clear(outdated: bool, background_tasks: Option<usize>) -> bool {
@@ -253,7 +253,7 @@ struct Spare {
 }
 
 fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
-    let handle = &record.handle;
+    let handle = &record.handle();
     let outdated = is_outdated_actor(record);
     let visible = record.any_visible();
     if !handle.native_continuity().is_retained_actor()
@@ -281,17 +281,17 @@ fn spare(state: &HostState, id: TerminalId, record: &Record) -> Option<Spare> {
 }
 
 fn can_stop(state: &HostState, id: TerminalId, record: &Record) -> bool {
-    let handle = &record.handle;
+    let handle = &record.handle();
     let outdated = is_outdated_actor(record);
     let tasks_clear = background_tasks_clear(outdated, handle.background_tasks());
     let no_live_terminal = if outdated {
         record
-            .session
+            .session()
             .terminal
             .as_ref()
             .is_none_or(|terminal| !state.terminals.contains_key(&terminal.id))
     } else {
-        record.session.terminal.is_none()
+        record.session().terminal.is_none()
     };
     let settled = !handle.is_close_only()
         && holds_slot(state, record)
@@ -421,12 +421,12 @@ fn stop_spare(host: &SharedHost, candidate: Spare) -> bool {
         let Some(record) = state.chats.get(&candidate.id) else {
             return false;
         };
-        if !record.handle.same_attachment(&candidate.handle)
+        if !record.handle().same_attachment(&candidate.handle)
             || spare(&state, candidate.id, record).is_none()
         {
             return false;
         }
-        let source = record.session.clone();
+        let source = record.session();
         let registry = state.services.execution_registry();
         match Reservation::closing(host, &mut state, &source) {
             Ok(fence) => (fence, registry),
@@ -614,11 +614,11 @@ impl Reservation {
             // An exact live Codex terminal pair is an attachment, not admission.
             // Authenticate it before allowing the existing fast path to run.
             let paired = (terminal_proof.is_some() || source.owns_codex_listener())
-                && record.handle.owns_work()
+                && record.handle().owns_work()
                 && source.launch.provider == Provider::Codex
-                && record.session.launch.provider == Provider::Codex
-                && record.handle.session_id() == source.launch.session_id
-                && record.session.terminal.as_ref().is_some_and(|terminal| {
+                && record.session().launch.provider == Provider::Codex
+                && record.handle().session_id() == source.launch.session_id
+                && record.session().terminal.as_ref().is_some_and(|terminal| {
                     source.terminal.as_ref().is_some_and(|source| {
                         terminal.id == source.id && terminal.launch == source.launch
                     }) && state
@@ -632,8 +632,8 @@ impl Reservation {
             // treating an arbitrary live chat as recoverable.
             let resolving_pair = terminal_proof.is_some()
                 && source.launch.provider == Provider::Codex
-                && record.session.launch.provider == Provider::Codex
-                && record.session.terminal.as_ref().is_some_and(|terminal| {
+                && record.session().launch.provider == Provider::Codex
+                && record.session().terminal.as_ref().is_some_and(|terminal| {
                     terminal.id == source.id
                         && state.terminals.get(&terminal.id).is_some_and(|live| {
                             live.session.launch == terminal.launch
@@ -648,12 +648,12 @@ impl Reservation {
                 return Ok(None);
             }
             if record.returning_terminal()
-                || (record.handle.owns_work()
+                || (record.handle().owns_work()
                     && !replacing.is_some_and(|owner| owner.replaces_completed(record)))
             {
-                if record.session.launch.provider != source.launch.provider
-                    || record.session.launch.recipe != source.launch.recipe
-                    || record.handle.session_id() != source.launch.session_id
+                if record.session().launch.provider != source.launch.provider
+                    || record.session().launch.recipe != source.launch.recipe
+                    || record.handle().session_id() != source.launch.session_id
                 {
                     return Err(error("Existing chat has a different exact launch"));
                 }
@@ -662,9 +662,9 @@ impl Reservation {
                 ));
             }
             validate_proof(source.proof.as_ref(), state.proof())?;
-            if record.session.launch.provider != source.launch.provider
-                || record.session.launch.recipe != source.launch.recipe
-                || record.handle.session_id() != source.launch.session_id
+            if record.session().launch.provider != source.launch.provider
+                || record.session().launch.recipe != source.launch.recipe
+                || record.handle().session_id() != source.launch.session_id
             {
                 return Err(error(
                     "Explicit recovery must retain the exact closed chat identity",
@@ -681,9 +681,9 @@ impl Reservation {
         // allocation still has to be distinct from any active writer.
         if needs_slot
             && state.chats.values().any(|record| {
-                let mut launch = record.session.launch.clone();
-                launch.session_id = record.handle.session_id();
-                record.handle.owns_work()
+                let mut launch = record.session().launch.clone();
+                launch.session_id = record.handle().session_id();
+                record.handle().owns_work()
                     && same_conversation(&launch, &source.launch)
                     && !replacing.is_some_and(|owner| owner.replaces_completed(record))
             })
@@ -798,25 +798,26 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
             .take(4096)
             .map(|(&id, record)| crate::terminal_ipc::ChatCapacityResident {
                 chat_id: id,
-                provider: record.session.launch.provider,
+                provider: record.session().launch.provider,
                 status: if state.chat_spawning.contains_key(&id) {
                     "starting".into()
-                } else if record.handle.is_read_only_history() {
+                } else if record.handle().is_read_only_history() {
                     "saved history only (no slot)".into()
                 } else if !holds_slot(state, record) {
                     "stopped (no slot)".into()
-                } else if record.handle.is_completed() {
+                } else if record.handle().is_completed() {
                     "closed".into()
                 } else {
-                    format!("{:?}", record.handle.activity())
+                    format!("{:?}", record.handle().activity())
                 },
-                release_blocked: if record.handle.owns_work()
+                release_blocked: if record.handle().owns_work()
                     && !state.automation_chat_stopped(record)
                 {
                     Some("Actor owns live or unconfirmed provider work".into())
                 } else if record.has_subscribers() {
                     Some("A client is attached".into())
-                } else if !record.handle.is_read_only_history() && !record.handle.is_completed() {
+                } else if !record.handle().is_read_only_history() && !record.handle().is_completed()
+                {
                     Some("Writer teardown is unconfirmed".into())
                 } else if state.chat_spawning.contains_key(&id)
                     || state.native_closing.contains_key(&id)
@@ -824,7 +825,7 @@ pub(super) fn status_from_state(state: &HostState) -> crate::terminal_ipc::ChatC
                     || record.returning_terminal()
                 {
                     Some("Ownership transition is pending".into())
-                } else if record.paired_terminal.is_some() || record.session.terminal.is_some() {
+                } else if record.paired_terminal.is_some() || record.session().terminal.is_some() {
                     Some("Paired terminal ownership remains".into())
                 } else {
                     None
@@ -845,19 +846,19 @@ fn inspected_record(
         .ok_or_else(|| unavailable("Native chat is no longer resident"))?;
     // Retained actors are never eligible for resident eviction. Inspect only
     // cached identity metadata while holding HostState, without a helper RPC.
-    if record.handle.actor_identity().is_some() {
+    if record.handle().actor_identity().is_some() {
         let session = record.current_session();
         return Ok((crate::terminal_ipc::ChatReleaseInspection {
             proof: crate::terminal_ipc::ChatReleaseProof {
                 session,
-                generation: record.handle.resident_generation(),
-                execution_instance: record.execution_instance,
+                generation: record.handle().resident_generation(),
+                execution_instance: record.execution_instance(),
             },
             release_blocked: Some("The actor retains native provider ownership; use its authenticated close operation".into()),
-        }, record.handle.clone(), record.session.clone()));
+        }, record.handle(), record.session()));
     }
     let ServerResponse::ChatAttached { session, snapshot } =
-        session_snapshot(&record.session, &record.handle).map_err(unavailable)?
+        session_snapshot(&record.session(), &record.handle()).map_err(unavailable)?
     else {
         unreachable!()
     };
@@ -870,7 +871,7 @@ fn inspected_record(
         || record.returning_terminal()
     {
         Some("A native ownership transition is pending")
-    } else if record.handle.owns_work() {
+    } else if record.handle().owns_work() {
         Some(
             "The actor is live or still owns unconfirmed backend work; idle does not authorize release",
         )
@@ -889,18 +890,18 @@ fn inspected_record(
     } else if snapshot.busy
         || snapshot.waiting
         || !snapshot.requests.is_empty()
-        || !record.handle.background_subagents().is_empty()
+        || !record.handle().background_subagents().is_empty()
     {
         Some("The actor still reports pending or delegated work")
     } else if !snapshot.subagents.is_empty() {
         Some("Child transcript preservation is not yet verified; its resident history is preserved")
-    } else if !record.handle.is_read_only_history() && !record.handle.is_completed() {
+    } else if !record.handle().is_read_only_history() && !record.handle().is_completed() {
         Some("The writer has not finished provider teardown")
     } else if !snapshot.exited
-        || (record.handle.is_read_only_history() && snapshot.read_only_reason.is_none())
+        || (record.handle().is_read_only_history() && snapshot.read_only_reason.is_none())
     {
         Some("The history reader or completed writer has not settled")
-    } else if session.launch.session_id.is_none() && !record.handle.is_read_only_history() {
+    } else if session.launch.session_id.is_none() && !record.handle().is_read_only_history() {
         Some("The provider conversation identity is unconfirmed")
     } else {
         None
@@ -910,22 +911,21 @@ fn inspected_record(
             proof: crate::terminal_ipc::ChatReleaseProof {
                 session,
                 generation: snapshot.generation,
-                execution_instance: record.execution_instance,
+                execution_instance: record.execution_instance(),
             },
             release_blocked: blocked.map(str::to_owned),
         },
-        record.handle.clone(),
-        record.session.clone(),
+        record.handle(),
+        record.session(),
     ))
 }
 
 pub(super) fn history_resolution_pending(state: &HostState, record: &Record) -> bool {
     let now = Instant::now();
-    record.handle.is_read_only_history()
-        && state
-            .chat_resolutions
-            .values()
-            .any(|attempt| attempt.pins_history(record.session.id, record.execution_instance, now))
+    record.handle().is_read_only_history()
+        && state.chat_resolutions.values().any(|attempt| {
+            attempt.pins_history(record.session().id, record.execution_instance(), now)
+        })
 }
 
 fn release_kind(handle: &Handle) -> super::super::model::ResidentRelease {
@@ -1137,10 +1137,10 @@ pub(in crate::host) fn open_saved_history(
             return Err(retryable_unavailable("The saved history is changing"));
         }
         if let Some(record) = state.chats.get_mut(&session.id) {
-            if record.session != session
-                || !record.handle.is_read_only_history()
-                || record.handle.session_id() != session.launch.session_id
-                || record.handle.owns_work()
+            if record.session() != session
+                || !record.handle().is_read_only_history()
+                || record.handle().session_id() != session.launch.session_id
+                || record.handle().owns_work()
                 || record.returning_terminal()
             {
                 return Err(error("The exact saved-history reader changed"));
@@ -1311,17 +1311,14 @@ fn install_saved_history(
                 observations,
             );
             let record = Record {
-                execution_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session,
-                handle: handle.clone(),
                 source_process: None,
                 stream,
                 completion_observed: false,
             };
-            let response =
-                session_snapshot(&record.session, &record.handle).map_err(retryable_unavailable)?;
+            let response = session_snapshot(&record.session(), &record.handle())
+                .map_err(retryable_unavailable)?;
             if saved.is_some()
                 && !matches!(&response, ServerResponse::ChatAttached { snapshot, .. }
                     if snapshot.exited && snapshot.read_only_reason.is_some())
@@ -1331,7 +1328,7 @@ fn install_saved_history(
                 ));
             }
             record
-                .handle
+                .handle()
                 .commit_native_installation()
                 .map_err(retryable_unavailable)?;
             state.chats.insert(id, record);
@@ -1377,13 +1374,13 @@ pub(super) fn prepare_saved_history(
     let Some(record) = state.chats.get(&source.id) else {
         return Ok(None);
     };
-    if !source.is_saved_claude_history() || !record.handle.is_read_only_history() {
+    if !source.is_saved_claude_history() || !record.handle().is_read_only_history() {
         return Ok(None);
     }
     validate_proof(source.proof.as_ref(), state.proof())?;
-    if record.session != *source
-        || record.handle.session_id() != source.launch.session_id
-        || record.handle.owns_work()
+    if record.session() != *source
+        || record.handle().session_id() != source.launch.session_id
+        || record.handle().owns_work()
     {
         return Err(unavailable(
             "The exact saved-history reader changed; no provider was started",
@@ -1415,14 +1412,14 @@ pub(super) fn register_saved_history_alias(
         .get(&source.id)
         .ok_or_else(|| unavailable("Saved history changed during recovery"))?;
     if !source.is_saved_claude_history()
-        || !record.handle.is_read_only_history()
-        || record.handle.owns_work()
+        || !record.handle().is_read_only_history()
+        || record.handle().owns_work()
     {
         return Ok(()); // native execution keeps its separate lineage contract
     }
     let mut expected = source.clone();
     expected.proof = Some(state.proof().clone());
-    if record.session != expected {
+    if record.session() != expected {
         return Err(unavailable(
             "Saved history did not confirm a read-only attachment",
         ));
@@ -1575,10 +1572,10 @@ impl PendingRelease {
         let id = self.proof.session.id;
         self.reservation.holds(state, id)
             && state.chats.get(&id).is_some_and(|record| {
-                record.handle.same_actor(&self.handle)
-                    && record.execution_instance == self.proof.execution_instance
+                record.handle().same_actor(&self.handle)
+                    && record.execution_instance() == self.proof.execution_instance
                     && !record.has_subscribers()
-                    && !record.handle.owns_work()
+                    && !record.handle().owns_work()
                     && !history_resolution_pending(state, record)
             })
     }

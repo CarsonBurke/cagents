@@ -534,8 +534,8 @@ fn view_changed() -> ProtocolError {
 
 fn live_chat(record: &crate::host::chat::Record) -> bool {
     !record.returning_terminal()
-        && !record.handle.is_completed()
-        && !record.handle.is_read_only_history()
+        && !record.handle().is_completed()
+        && !record.handle().is_read_only_history()
 }
 
 /// An explicit card ID resolves ambiguity between saved predecessors. Use
@@ -623,7 +623,7 @@ fn unshown(
                 "Another client is showing session {session} right now, such as a window in a pane it has not saved or the phone app. Move it from that window, or close it there and run the move again"
             )));
         }
-        (record.current_session(), record.handle.title())
+        (record.current_session(), record.handle().title())
     };
     let directory = &source.launch.recipe.working_directory;
     let placement = crate::project_location::place(directory, model);

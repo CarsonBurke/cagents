@@ -104,7 +104,7 @@ pub(in crate::host) fn interactive(
             Some(record) if !record.has_subscriber(client) => Some(delivery::DETACHED_REQUEST),
             Some(record)
                 if !agent.session.as_ref().is_some_and(|source| {
-                    source.same_process(&HostedSession::Chat(record.session.clone()))
+                    source.same_process(&HostedSession::Chat(record.session()))
                 }) =>
             {
                 Some(delivery::UNFOLLOWED_RESTART)
@@ -172,8 +172,8 @@ pub(super) fn deferred_interactive_record(
     id: TerminalId,
 ) -> Option<&crate::host::chat::Record> {
     state.chats.get(&id).filter(|record| {
-        record.session.proof.as_ref() == Some(state.proof())
-            && state.workspace_deferred_interaction.get(&id) == Some(&record.execution_instance)
+        record.session().proof.as_ref() == Some(state.proof())
+            && state.workspace_deferred_interaction.get(&id) == Some(&record.execution_instance())
     })
 }
 
@@ -198,13 +198,13 @@ fn running_successor(
 ) -> Option<RestartAttachment<'static>> {
     let state = host.lock().unwrap_or_else(|p| p.into_inner());
     let record = state.chats.get(&id)?;
-    let running = HostedSession::Chat(record.session.clone());
+    let running = HostedSession::Chat(record.session());
     if agent
         .session
         .as_ref()
         .is_some_and(|bound| bound.id() == id && !bound.same_process(&running))
     {
-        RestartAttachment::capture(&state, &record.session, Some(client), None)
+        RestartAttachment::capture(&state, &record.session(), Some(client), None)
     } else {
         None
     }
@@ -307,7 +307,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
             }
             let record = state.chats.get(&source.id).filter(|record| {
                 HostedSession::Chat(source.clone())
-                    .same_process(&HostedSession::Chat(record.session.clone()))
+                    .same_process(&HostedSession::Chat(record.session()))
             });
             // A provider from an earlier kernel boot or with a durable stop
             // receipt cannot still own work. Fence any replacement with the
@@ -333,7 +333,7 @@ pub(in crate::host) fn reconcile_agent_run_under_control(
                 && !state.chat_handoffs.contains_key(&source.id)
                 && !state.native_closing.contains_key(&source.id)
                 && !state.native_actor_startups.contains_key(&source.id);
-            let handle = record.map(|record| record.handle.clone());
+            let handle = record.map(|record| record.handle());
             if can_settle_without_provider {
                 state.chat_spawning.insert(source.id, source.clone());
                 state
@@ -554,9 +554,9 @@ pub(in crate::host) fn cancel_agent_run_under_control(
             .get(&source.id)
             .filter(|record| {
                 HostedSession::Chat(source.clone())
-                    .same_process(&HostedSession::Chat(record.session.clone()))
+                    .same_process(&HostedSession::Chat(record.session()))
             })
-            .map(|record| record.handle.clone())
+            .map(|record| record.handle())
             .ok_or("The exact provider ownership is unavailable for cancellation")?
     };
     handle.interrupt_run(expected.id)

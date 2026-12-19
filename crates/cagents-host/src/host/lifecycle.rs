@@ -153,8 +153,8 @@ impl Lifecycle {
             .unwrap_or_else(|p| p.into_inner())
             .chats
             .values()
-            .filter(|record| record.handle.native_exit_pending())
-            .map(|record| record.handle.clone())
+            .filter(|record| record.handle().native_exit_pending())
+            .map(|record| record.handle())
             .collect::<Vec<_>>();
         // Process inspection and completion callbacks must run outside HostState.
         for handle in pending {

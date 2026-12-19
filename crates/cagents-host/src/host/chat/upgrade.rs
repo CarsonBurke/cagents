@@ -12,7 +12,7 @@ pub(in crate::host) fn resolve_upgrade(
             state.native_adoption_failures.get(source).unwrap_or(
                 "The exact upgraded provider is unavailable. Its recovery evidence was retained; reopen this conversation from the provider's saved sessions."
             )))?;
-        if !record.handle.owns_work() && !record.handle.is_read_only_history() {
+        if !record.handle().owns_work() && !record.handle().is_read_only_history() {
             return Err(unavailable(
                 "Restored native provider has closed; no writer was restarted",
             ));
@@ -22,7 +22,7 @@ pub(in crate::host) fn resolve_upgrade(
             state.upgrade_chats.get(&source.id).cloned(),
             state.upgrade_evidence.get(),
             session,
-            record.handle.is_read_only_history(),
+            record.handle().is_read_only_history(),
         )
     };
     if history {
@@ -517,7 +517,7 @@ pub(in crate::host) fn restore_upgrade_with_queue_budget(
         let Some(record) = state.chats.get(&id) else {
             return Err("Restored native chat disappeared before its confirmation".into());
         };
-        record.handle.clone()
+        record.handle()
     };
     // Startup, loaded-thread verification, and native confirmation share one deadline.
     loop {
@@ -588,7 +588,7 @@ pub(in crate::host) fn stop_failed_upgrade_restore(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&id);
         let session = record
-            .map(|record| record.session.clone())
+            .map(|record| record.session())
             .unwrap_or_else(|| saved.source.clone());
         let paired = session.terminal.as_deref().filter(|source| source.id == id);
         let terminal = match (paired, state.terminals.get(&id)) {
@@ -711,10 +711,10 @@ pub(in crate::host) fn preflight_for_terminal_close(
             .chats
             .get(&terminal_id)
             .filter(|record| {
-                (record.session.launch.provider == Provider::Codex
+                (record.session().launch.provider == Provider::Codex
                     || record.owns_execution_console())
                     && record
-                        .session
+                        .session()
                         .terminal
                         .as_ref()
                         .is_some_and(|source| source.id == terminal_id)
@@ -733,7 +733,7 @@ pub(in crate::host) fn preflight_for_terminal_close(
                         "The terminal worker no longer belongs to this provider pairing",
                     ));
                 }
-                Ok(record.session.clone())
+                Ok(record.session())
             })
             .transpose()?
     };
@@ -755,7 +755,7 @@ pub(in crate::host) fn close_terminal_actor(
         let Some(record) = state
             .chats
             .get(&terminal_id)
-            .filter(|record| record.handle.same_attachment(handle))
+            .filter(|record| record.handle().same_attachment(handle))
         else {
             // An old close receipt has no authority over a new attachment.
             return Ok(());

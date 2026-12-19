@@ -85,11 +85,8 @@ pub(in crate::host) fn completion_wake_record(
             BTreeMap::new(),
         );
         Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -165,7 +162,7 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
             .stream()
             .subscribers
             .insert(client, false);
-        let instance = state.chats[&chat].execution_instance;
+        let instance = state.chats[&chat].execution_instance();
         let work = state.chat_work(chat, instance);
         state.idle_adoptions.insert(chat, work);
         state
@@ -431,7 +428,7 @@ fn hidden_completion_wakes_parked_daemon_after_rearm_is_consumed_and_fences_old_
                     .unwrap()
                     .chats
                     .get(&id)
-                    .is_some_and(|record| record.handle.is_completed())
+                    .is_some_and(|record| record.handle().is_completed())
             });
             let observed = matches!(update, Update::Observed { .. });
             changed_owned(&weak, id, instance, update);
@@ -689,11 +686,8 @@ IFS= read -r finish < finish
             BTreeMap::new(),
         );
         Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -823,11 +817,8 @@ fn only_detaching_the_last_visible_chat_subscriber_wakes_the_actor() {
             ]),
         );
         Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -892,11 +883,8 @@ fn retained_read_fixture() -> (SharedHost, TerminalId, chat::runtime::ScriptedHe
                 BTreeMap::new(),
             );
             Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -1188,7 +1176,7 @@ fn retained_cache_reads_keep_agent_ownership_for_commands_and_deliveries() {
             1,
         )
         .unwrap();
-    let session = HostedSession::Chat(host.lock().unwrap().chats[&chat_id].session.clone());
+    let session = HostedSession::Chat(host.lock().unwrap().chats[&chat_id].session());
     let agent = registry
         .bind_agent(accepted.agent.id, None, session)
         .unwrap();
@@ -1264,12 +1252,11 @@ fn retained_cache_reads_discard_a_reply_from_a_replaced_attachment() {
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&chat_id).unwrap();
-            let replacement = record.handle.fixture_distinct_remote_attachment();
-            assert!(record.handle.same_actor(&replacement));
-            assert!(!record.handle.same_attachment(&replacement));
+            let replacement = record.handle().fixture_distinct_remote_attachment();
+            assert!(record.handle().same_actor(&replacement));
+            assert!(!record.handle().same_attachment(&replacement));
             assert!(record.stream().subscribers[&1]);
-            record.handle = replacement;
-            record.sync_stream_actor_for_test();
+            record.set_handle_for_test(replacement);
         }
         reply.send(answer).unwrap();
         assert_eq!(
@@ -1315,11 +1302,8 @@ fn chat_read_reports_remote_endpoint_failure_without_retiring_owned_chat() {
             BTreeMap::new(),
         );
         Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -1340,10 +1324,10 @@ fn chat_read_reports_remote_endpoint_failure_without_retiring_owned_chat() {
         assert!(!failure.message.is_empty());
         let state = host.lock().unwrap();
         let retained = &state.chats[&source.id];
-        assert_eq!(retained.session, source);
-        assert!(retained.handle.same_attachment(&handle));
-        assert!(retained.handle.owns_work());
-        assert!(!retained.handle.is_completed());
+        assert_eq!(retained.session(), source);
+        assert!(retained.handle().same_attachment(&handle));
+        assert!(retained.handle().owns_work());
+        assert!(!retained.handle().is_completed());
         assert!(state.native_closing.is_empty());
         assert!(state.chat_spawning.is_empty());
     }
@@ -2423,7 +2407,7 @@ fn missing_claude_directory_restores_a_hosted_history_reader_without_authority()
     .unwrap();
     assert!(matches!(response, ServerResponse::ChatAttached { .. }));
     let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&saved.source.id]
-        .handle
+        .handle()
         .clone();
     handle.set_visible(true);
     // The reader's exit ends the saved frame it applies after attach.
@@ -2689,7 +2673,7 @@ exec /usr/bin/python3 "$root/fake-acp-agent.py" "$@"
     });
     let (client, serving) = connect(session, chat::Intent::Start, 1);
     let client = client.unwrap();
-    let handle = host.lock().unwrap().chats[&chat_id].handle.clone();
+    let handle = host.lock().unwrap().chats[&chat_id].handle();
     completion_wait_until(|| handle.snapshot(None).is_some_and(|snapshot| snapshot.ready));
     let original_worker = former_terminal
         .as_ref()
@@ -2698,7 +2682,7 @@ exec /usr/bin/python3 "$root/fake-acp-agent.py" "$@"
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&chat_id).unwrap();
-            record.session.terminal = Some(Box::new(terminal));
+            record.set_terminal(Some(Box::new(terminal)));
             record.paired_terminal = Some(worker.handle.clone());
             state.terminals.insert(chat_id, worker);
         }
@@ -3000,7 +2984,7 @@ for line in sys.stdin:
             .contains_key("HTTPS_PROXY")
     );
     let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&session.id]
-        .handle
+        .handle()
         .clone();
     let resources_alive = handle.resource_lifetime();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -3336,7 +3320,7 @@ fn native_upgrade_restores_exact_provider_session_and_only_resolves_proven_sourc
     assert!(resolve_upgrade(&host, &unrelated_thread).is_err());
     assert!(restore_upgrade(&host, &saved).is_err());
     let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&saved.source.id]
-        .handle
+        .handle()
         .clone();
     handle.close().unwrap();
 }
@@ -3357,7 +3341,7 @@ fn a_restored_omp_actor_can_branch_and_upgrade_again() {
         }])
         .unwrap();
 
-    let handle = host.lock().unwrap().chats[&first.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&first.id].handle();
     // The restored actor confirms its conversation before OMP finishes
     // loading history over its structured connection, and refuses commands
     // until then. A loaded host stretches that gap.
@@ -3378,7 +3362,7 @@ fn a_restored_omp_actor_can_branch_and_upgrade_again() {
         let state = host.lock().unwrap();
         let record = &state.chats[&first.id];
         Chat {
-            source: record.session.clone(),
+            source: record.session(),
             launch: record.current_session().launch,
             previous_sources: state.upgrade_chats[&first.id].clone(),
         }
@@ -3426,7 +3410,7 @@ fn a_restored_omp_actor_can_branch_and_upgrade_again() {
     let mut unrelated = confirmed;
     unrelated.launch.recipe.working_directory = "/another-project".into();
     assert!(!recovered.proves(&unrelated, &replacement, &next_proof));
-    let handle = next.lock().unwrap().chats[&first.id].handle.clone();
+    let handle = next.lock().unwrap().chats[&first.id].handle();
     handle.close().unwrap();
 }
 
@@ -3441,7 +3425,7 @@ fn native_upgrade_rejects_provider_substituting_another_conversation() {
     assert!(restore_upgrade(&host, &saved).is_err());
     assert!(resolve_upgrade(&host, &saved.source).is_err());
     let handle = host.lock().unwrap_or_else(|p| p.into_inner()).chats[&saved.source.id]
-        .handle
+        .handle()
         .clone();
     handle
         .close()
@@ -3468,7 +3452,7 @@ fn terminal_close_retires_only_the_exact_closed_actors_recovered_pane_aliases() 
     let handle = {
         let state = host.lock().unwrap();
         state.upgrade_evidence.replace(Some(evidence.clone()));
-        state.chats[&saved.source.id].handle.clone()
+        state.chats[&saved.source.id].handle()
     };
     assert!(
         evidence
@@ -3501,7 +3485,7 @@ fn terminal_close_retires_only_the_exact_closed_actors_recovered_pane_aliases() 
             .unwrap()
             .is_some()
     );
-    let current = host.lock().unwrap().chats[&saved.source.id].handle.clone();
+    let current = host.lock().unwrap().chats[&saved.source.id].handle();
     close_terminal_actor(&host, saved.source.id, &current).unwrap();
 }
 
@@ -3569,7 +3553,7 @@ fn upgrade_resolution_checks_durable_older_aliases_when_ram_has_only_newer_sourc
         }
         assert!(resolve_upgrade(&host, &changed).is_err());
     }
-    let handle = host.lock().unwrap().chats[&saved.source.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&saved.source.id].handle();
     handle.close().unwrap();
 }
 
@@ -3731,7 +3715,7 @@ fn legacy_codex_upgrade_publishes_issued_arguments_and_hydrates_the_exact_thread
     let (replacement, handle) = {
         let state = host.lock().unwrap();
         let record = &state.chats[&saved.source.id];
-        (record.session.clone(), record.handle.clone())
+        (record.session(), record.handle())
     };
     assert_eq!(replacement.launch.recipe, saved.source.launch.recipe);
     assert_eq!(replacement.launch.session_id, Some(identity));
@@ -3945,11 +3929,8 @@ done
                 BTreeMap::new(),
             );
             Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -4106,7 +4087,7 @@ done
         {
             let state = host.lock().unwrap();
             assert!(state.chat_spawning.is_empty());
-            assert!(state.chats[&source.id].handle.same_actor(&handle));
+            assert!(state.chats[&source.id].handle().same_actor(&handle));
             assert!(!state.chats.contains_key(&replacement.id));
         }
         assert_eq!(
@@ -4138,7 +4119,7 @@ done
         );
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .same_actor(&handle)
         );
         std::fs::remove_dir_all(&original_home).unwrap();
@@ -4151,7 +4132,7 @@ done
         assert_eq!(session.launch, source.launch);
         assert!(snapshot.ready);
         let state = host.lock().unwrap();
-        let reopened = &state.chats[&source.id].handle;
+        let reopened = &state.chats[&source.id].handle();
         assert!(!reopened.same_actor(&handle));
         assert_eq!(
             reopened.confirmed_session_id().as_deref(),
@@ -4166,7 +4147,7 @@ done
         ));
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .same_actor(&reopened)
         );
         // A normal start can replace the ended actor with the same saved
@@ -4175,7 +4156,7 @@ done
         assert!(process(&host, 1, resume.clone()).is_err());
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .same_actor(&reopened)
         );
         std::fs::rename(&original_home, &parked).unwrap();
@@ -4195,7 +4176,7 @@ done
             Default::default(),
         )
         .unwrap();
-        let different = host.lock().unwrap().chats[&source.id].handle.clone();
+        let different = host.lock().unwrap().chats[&source.id].handle();
         confirm_saved_conversation(
             &different,
             conversation,
@@ -4211,7 +4192,7 @@ done
         );
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .same_actor(&different)
         );
         process(&host, 2, ClientRequest::ChatClose { chat_id: source.id }).unwrap();
@@ -4499,11 +4480,8 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
                 BTreeMap::new(),
             );
             Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -4574,7 +4552,7 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
     let mut retained = {
         let mut state = host.lock().unwrap();
         state.register_client(2);
-        let mut retained = state.chats[&chat_id].session.clone();
+        let mut retained = state.chats[&chat_id].session();
         retained.proof = Some(state.proof().clone());
         retained
     };
@@ -4598,7 +4576,7 @@ fn managed_cli_keeps_the_active_actor_and_close_retires_both_views() {
     ));
     assert!(
         host.lock().unwrap().chats[&chat_id]
-            .handle
+            .handle()
             .same_actor(&handle)
     );
     view(2, session, recipe).unwrap();
@@ -4857,11 +4835,8 @@ fn control_client_closes_chat_as(slow: bool, return_terminal: bool, provider: Pr
             BTreeMap::new(),
         );
         Record {
-            execution_instance: __exec_instance,
             console_recipe: None,
             paired_terminal: None,
-            session: __session,
-            handle: __handle,
             source_process: None,
             completion_observed: false,
             stream: __stream,
@@ -5015,11 +4990,8 @@ fn agent_addresses_reach_every_subscriber_and_each_new_one() {
         state.chats.insert(
             chat_id,
             Record {
-                execution_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session,
-                handle: handle.clone(),
                 source_process: None,
                 stream,
                 completion_observed: false,
@@ -5154,11 +5126,8 @@ fn a_schedule_reaches_a_hidden_subscriber_as_its_outline() {
                 BTreeMap::new(),
             );
             Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -5279,11 +5248,8 @@ fn acknowledgement_race(before_rearm: bool) {
                 BTreeMap::from([(1, Observation::default()), (2, Observation::default())]),
             );
             Record {
-                execution_instance: __exec_instance,
                 console_recipe: None,
                 paired_terminal: None,
-                session: __session,
-                handle: __handle,
                 source_process: None,
                 completion_observed: false,
                 stream: __stream,
@@ -5480,7 +5446,7 @@ end
     )
     .unwrap();
     assert!(matches!(response, ServerResponse::ChatAttached { .. }));
-    let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+    let handle = host.lock().unwrap().chats[&session.id].handle();
     let environment = handle.execution_environment();
     let path = &environment.0["PATH"];
     assert_eq!(

@@ -55,7 +55,7 @@ struct ExitedOutdated {
 }
 
 fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<Candidate> {
-    let handle = &record.handle;
+    let handle = &record.handle();
     let generation = handle.resident_generation();
     let outdated_actor = is_outdated_actor(record);
     if state.held_followups.is_held(id)
@@ -67,11 +67,11 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
             .chat_work_instances
             .get(&id)
             .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance && work.has_pending()
+                *instance == record.execution_instance() && work.has_pending()
             })
-        || !match record.session.launch.provider {
+        || !match record.session().launch.provider {
             Provider::Claude | Provider::Antigravity => true,
-            Provider::Codex => cfg!(target_os = "linux") && record.session.owns_codex_listener(),
+            Provider::Codex => cfg!(target_os = "linux") && record.session().owns_codex_listener(),
             _ => false,
         }
         || !can_stop(state, id, record)
@@ -83,8 +83,8 @@ fn idle_candidate(state: &HostState, id: TerminalId, record: &Record) -> Option<
     }
     Some(Candidate {
         id,
-        instance: record.execution_instance,
-        provider: record.session.launch.provider,
+        instance: record.execution_instance(),
+        provider: record.session().launch.provider,
         handle: handle.clone(),
         generation,
         finished_at: handle.finished_at(),
@@ -97,7 +97,7 @@ fn exited_outdated_candidate(
     id: TerminalId,
     record: &Record,
 ) -> Option<ExitedOutdated> {
-    let handle = &record.handle;
+    let handle = &record.handle();
     if !is_outdated_actor(record)
         || !handle.is_completed()
         || handle.is_close_only()
@@ -105,7 +105,7 @@ fn exited_outdated_candidate(
         || record.returning_terminal()
         || record.paired_terminal.is_some()
         || record
-            .session
+            .session()
             .terminal
             .as_ref()
             .is_some_and(|terminal| state.terminals.contains_key(&terminal.id))
@@ -123,7 +123,7 @@ fn exited_outdated_candidate(
             .chat_work_instances
             .get(&id)
             .is_some_and(|(instance, work)| {
-                *instance == record.execution_instance && work.has_pending()
+                *instance == record.execution_instance() && work.has_pending()
             })
         || handle.confirmed_session_id().is_none()
         || handle.failure().is_some()
@@ -132,7 +132,7 @@ fn exited_outdated_candidate(
     }
     Some(ExitedOutdated {
         id,
-        instance: record.execution_instance,
+        instance: record.execution_instance(),
         handle: handle.clone(),
     })
 }
@@ -338,7 +338,7 @@ impl Retirement {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         let record = state.chats.get(&id)?;
         if !serving(&state)
-            || !record.handle.same_attachment(&candidate.handle)
+            || !record.handle().same_attachment(&candidate.handle)
             || (!candidate.outdated_actor
                 && pane
                     .as_ref()
@@ -352,7 +352,7 @@ impl Retirement {
         {
             return None;
         }
-        let source = record.session.clone();
+        let source = record.session();
         let fence = Reservation::closing(host, &mut state, &source).ok()?;
         state
             .retiring_providers
@@ -497,13 +497,13 @@ fn retire_exited_outdated(
             return true;
         };
         if !serving(&state)
-            || !record.handle.same_attachment(&candidate.handle)
+            || !record.handle().same_attachment(&candidate.handle)
             || !exited_outdated_candidate(&state, id, record)
                 .is_some_and(|current| current.instance == candidate.instance)
         {
             return false;
         }
-        let source = record.session.clone();
+        let source = record.session();
         let Ok(fence) = Reservation::closing(host, &mut state, &source) else {
             return false;
         };
@@ -657,7 +657,7 @@ mod tests {
         .unwrap() else {
             panic!("first Send did not start its pane");
         };
-        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&session.id].handle();
         agent_execution::tests::eventually(
             || handle.is_ready(),
             "first provider did not become ready",
@@ -833,7 +833,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let (source, handle) = {
             let state = host.lock().unwrap();
             let record = &state.chats[&bound.id];
-            (record.current_session(), record.handle.clone())
+            (record.current_session(), record.handle())
         };
         assert_eq!(handle.confirmed_session_id().as_deref(), Some(thread));
         super::super::require_reproducible_codex_account(&source, &handle).unwrap();
@@ -954,7 +954,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             session
         };
         assert_eq!(session.id, source.id);
-        let successor = host.lock().unwrap().chats[&session.id].handle.clone();
+        let successor = host.lock().unwrap().chats[&session.id].handle();
         agent_execution::tests::eventually(
             || successor.confirmed_session_id().as_deref() == Some(thread),
             "Codex did not confirm its original thread",
@@ -1008,7 +1008,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         // either a newer running state (withdrawing it) or closure (keeping it) (#8051).
         let unconfirmed =
             DeliberateClose::record(&host, source.id, CloseReason::IdleProvider).unwrap();
-        let running_handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let running_handle = host.lock().unwrap().chats[&source.id].handle();
         let recorded_gen = running_handle.observe_next_update();
         unconfirmed.defer_until_settled();
         assert!(
@@ -1032,7 +1032,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         sweep.collect(&host, now);
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .provider_parked()
         );
         assert!(
@@ -1066,7 +1066,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         .unwrap() else {
             panic!("the original conversation did not reopen");
         };
-        let handle = host.lock().unwrap().chats[&session.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&session.id].handle();
         assert!(
             !handed.closed_on_purpose(),
             "reopening a parked conversation withdraws its earlier deliberate-close record (#8051)"
@@ -1128,7 +1128,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         assert_eq!(handle.requests().len(), 1);
 
         Sweep::default().collect(&host, u64::MAX);
@@ -1177,7 +1177,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &authority, request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let holder = handle.actor_identity().unwrap().record.holder;
         let provider = handle.provider_process().unwrap();
         let helper = ContinueHelper(PinnedProcess::open(holder.pid as u32).unwrap());
@@ -1269,7 +1269,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         Sweep::default().collect(&host, u64::MAX);
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .provider_parked()
         );
         assert!(
@@ -1298,7 +1298,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             r#"{"totalTokens":424242,"maxTokens":1000000}"#,
         )
         .unwrap();
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let provider = handle.provider_process().unwrap();
         let client = 17;
         crate::host::chat::process(
@@ -1378,7 +1378,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &authority, request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         assert!(handle.actor_identity().is_some());
         let process = handle.provider_process().unwrap();
         let expiry = deadline(handle.finished_at().unwrap(), None);
@@ -1580,7 +1580,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         Sweep::default().collect(&host, u64::MAX);
         assert!(
             host.lock().unwrap().chats[&source.id]
-                .handle
+                .handle()
                 .provider_parked()
         );
 
@@ -1642,7 +1642,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &authority, request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let settings_applied = |snapshot: &chat::Snapshot| {
             snapshot.permission_mode.as_deref() == Some("acceptEdits")
                 && snapshot
@@ -1715,7 +1715,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let (reopened, resumed_conversation) = confirmed_conversation(&host, &path, &next);
         assert_eq!(resumed_conversation, conversation);
         assert_eq!(reopened.launch.recipe, source.launch.recipe);
-        let reopened_handle = host.lock().unwrap().chats[&reopened.id].handle.clone();
+        let reopened_handle = host.lock().unwrap().chats[&reopened.id].handle();
         assert!(settings_applied(&reopened_handle.snapshot(None).unwrap()));
         let received = std::fs::read_to_string(frames).unwrap();
         let before_prompt = received.split_once("first prompt").unwrap().0;
@@ -1746,9 +1746,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let state = host.lock().unwrap();
             let record = &state.chats[&source.id];
             (
-                record.handle.clone(),
-                record.handle.actor_identity().unwrap().record.holder,
-                record.handle.provider_process().unwrap(),
+                record.handle(),
+                record.handle().actor_identity().unwrap().record.holder,
+                record.handle().provider_process().unwrap(),
             )
         };
         let _outdated = super::outdated_test_override::mark(source.id);
@@ -1762,10 +1762,10 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         {
             let mut state = host.lock().unwrap();
             let record = state.chats.get_mut(&source.id).unwrap();
-            let saved_terminal = record.session.terminal.replace(Box::new(
+            let saved_terminal = record.session().terminal.replace(Box::new(
                 crate::terminal_ipc::TerminalDescriptor::relaunchable(
                     TerminalId::new(),
-                    record.session.launch.recipe.clone(),
+                    record.session().launch.recipe.clone(),
                     None,
                 )
                 .session,
@@ -1774,7 +1774,11 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                 .expect("stale terminal-origin metadata must not pin an outdated idle actor");
             assert!(candidate.outdated_actor);
             assert!(candidate.due(&state, agent_execution::now(), agent_execution::now()));
-            state.chats.get_mut(&source.id).unwrap().session.terminal = saved_terminal;
+            state
+                .chats
+                .get_mut(&source.id)
+                .unwrap()
+                .set_terminal(saved_terminal);
         }
 
         // Rotating at the current timestamp (no 30-minute idle wait) stops the
@@ -1840,9 +1844,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let record = state.chats.get_mut(&source.id).unwrap();
             record.stream().subscribers.insert(42, true);
             (
-                record.handle.clone(),
-                record.handle.actor_identity().unwrap().record.holder,
-                record.handle.provider_process().unwrap(),
+                record.handle(),
+                record.handle().actor_identity().unwrap().record.holder,
+                record.handle().provider_process().unwrap(),
             )
         };
         let _outdated = super::outdated_test_override::mark(source.id);
@@ -1891,7 +1895,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
         let accepted = agent_execution::submit(&host, &Authority::default(), request).unwrap();
         assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
         let (source, _) = confirmed_conversation(&host, &path, &accepted);
-        let handle = host.lock().unwrap().chats[&source.id].handle.clone();
+        let handle = host.lock().unwrap().chats[&source.id].handle();
         let _outdated = super::outdated_test_override::mark(source.id);
         assert_eq!(handle.requests().len(), 1);
 
@@ -1935,9 +1939,9 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
             let state = host.lock().unwrap();
             let record = &state.chats[&source.id];
             (
-                record.handle.clone(),
-                record.handle.actor_identity().unwrap().record.holder,
-                record.handle.provider_process().unwrap(),
+                record.handle(),
+                record.handle().actor_identity().unwrap().record.holder,
+                record.handle().provider_process().unwrap(),
             )
         };
         let _outdated = super::outdated_test_override::mark_legacy(source.id);
@@ -2021,9 +2025,6 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                     BTreeMap::new(),
                 );
                 Record {
-                    session: __session,
-                    handle: __handle,
-                    execution_instance: __exec_instance,
                     console_recipe: None,
                     paired_terminal: None,
                     source_process: None,
@@ -2031,7 +2032,7 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
                     stream: __stream,
                 }
             };
-            assert!(unconfirmed_record.handle.confirmed_session_id().is_none());
+            assert!(unconfirmed_record.handle().confirmed_session_id().is_none());
             assert!(idle_candidate(&state, unconfirmed_id, &unconfirmed_record).is_none());
             assert!(
                 exited_outdated_candidate(&state, unconfirmed_id, &unconfirmed_record).is_none()
