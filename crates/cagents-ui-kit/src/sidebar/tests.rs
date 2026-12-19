@@ -17208,6 +17208,36 @@ fn a_channel_describes_the_members_its_badge_counts() {
         row("main", 1, agent).tooltip_for_test(),
         "main\nClaude Code, idle"
     );
+
+    // #8079: branch appears in tooltip and accessible name only when the title
+    // does not already contain it.
+    let named = row("Webhook retries", 1, agent).with_branch(Some("feat/webhook-retries".into()));
+    assert_eq!(
+        named.tooltip_for_test(),
+        "Webhook retries\nClaude Code, idle\nBranch: feat/webhook-retries"
+    );
+    assert_eq!(
+        named.accessible_name_for_test(),
+        "Open channel Webhook retries, Claude Code, idle, Branch: feat/webhook-retries"
+    );
+    let matching = row(
+        "New channel · feat/webhook-retries",
+        0,
+        ChannelMembers::default(),
+    )
+    .with_branch(Some("feat/webhook-retries".into()));
+    assert!(!matching.tooltip_for_test().contains("Branch:"));
+    assert!(!matching.accessible_name_for_test().contains("Branch:"));
+    // A title that merely contains a short branch name as a substring ("Domain"
+    // contains "main") must still show its branch.
+    let substring =
+        row("Domain model", 0, ChannelMembers::default()).with_branch(Some("main".into()));
+    assert!(substring.tooltip_for_test().contains("Branch: main"));
+    assert!(
+        substring
+            .accessible_name_for_test()
+            .contains("Branch: main")
+    );
 }
 
 /// How many scrollables an element mounts, and the height it lays out at

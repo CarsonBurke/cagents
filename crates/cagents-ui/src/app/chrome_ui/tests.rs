@@ -2646,3 +2646,185 @@ fn dismissing_a_header_popup_returns_to_its_control() {
         );
     }
 }
+
+/// #8079: A main-checkout Git channel whose title differs from its branch shows
+/// its checkout branch once in the workspace header when no on-screen pane
+/// inspector is showing its Workspace section, hides it while one is visible,
+/// clips long branch names cleanly within its width budget, and yields to four
+/// complete tabs at narrow widths.
+#[test]
+fn channel_branch_caption_shows_once_when_inspector_is_closed_and_yields_at_narrow_width() {
+    use crate::model::{ChannelId, ChannelTitleSource, ProjectChannel, WorktreeId};
+
+    let mut app = tab_fixture(2, 1_200.0);
+    let project_id = ProjectId::new();
+    let repo = PathBuf::from("/tmp/project");
+    let primary = SidebarWorktree::new(
+        WorktreeId::new(),
+        repo.clone(),
+        Some("feat/webhook-retries".into()),
+        false,
+        false,
+        None,
+        None,
+        None,
+    );
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project_id,
+        RepositoryId::new(),
+        "project".into(),
+        repo.join(".git"),
+        vec![primary],
+        Vec::new(),
+    ));
+    let channel_id = ChannelId::new();
+    let cards: Vec<_> = app.workspace.order().collect();
+    {
+        let durable = Arc::make_mut(&mut app.durable);
+        durable.channels.push(ProjectChannel {
+            id: channel_id,
+            project_id,
+            title: "Webhook retries".into(),
+            title_source: ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: false,
+            focused: cards.first().copied(),
+            cards: cards.clone(),
+            checkout: None,
+        });
+        durable.active_channel = Some(channel_id);
+    }
+    app.refresh_sidebar_channels();
+
+    // 1. Inspector closed: branch caption appears once in the header beside controls.
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    let caption = bounds
+        .get("chrome.channel-branch")
+        .expect("channel branch caption should mount when inspector is closed");
+    assert!(caption.width > 0.0 && caption.width <= 160.1, "{caption:?}");
+    assert_eq!(
+        app.active_channel_branch().map(|(branch, _, _)| branch),
+        Some("feat/webhook-retries")
+    );
+
+    // Sidebar channel tooltip & accessible name include the branch because title differs.
+    let row = &app.sidebar_model.projects[0].channels[0];
+    assert!(
+        row.tooltip_for_test()
+            .contains("Branch: feat/webhook-retries"),
+        "{}",
+        row.tooltip_for_test()
+    );
+    assert!(
+        row.accessible_name_for_test()
+            .contains("Branch: feat/webhook-retries"),
+        "{}",
+        row.accessible_name_for_test()
+    );
+
+    // 2. Inspector open on a visible pane: caption hides so branch is not duplicated.
+    let first_card = cards[0];
+    app.open_pane_inspector_now(first_card);
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    assert!(
+        !bounds.contains_key("chrome.channel-branch"),
+        "caption hides while a pane inspector is visible"
+    );
+
+    // Closing the inspector restores the header caption.
+    drop(app.set_pane_inspector_open(first_card, false));
+    app.settle_pane_inspectors();
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    assert!(bounds.contains_key("chrome.channel-branch"));
+
+    // 3. Long branch name stays capped within 160px.
+    app.sidebar_model.projects[0].worktrees[0].branch =
+        Some("feat/webhook-retries-with-exponential-backoff-and-jitter".into());
+    let (bounds, _) = mounted_header(&app, 1_200.0);
+    let long = bounds["chrome.channel-branch"];
+    assert!(long.width <= 160.1, "long branch should clip: {long:?}");
+
+    // 4. Missing primary checkout never misattributes a linked worktree's branch.
+    app.sidebar_model.projects[0].worktrees[0].path = PathBuf::from("/tmp/project-linked");
+    assert!(
+        app.active_channel_branch().is_none(),
+        "main-checkout channel must not borrow a linked worktree's branch"
+    );
+    app.sidebar_model.projects[0].worktrees[0].path = repo.clone();
+
+    // 5. Detached HEAD and Folder projects show no branch caption.
+    app.sidebar_model.projects[0].worktrees[0].detached = true;
+    assert!(app.active_channel_branch().is_none());
+    app.sidebar_model.projects[0].worktrees[0].detached = false;
+    app.sidebar_model.projects[0].kind = crate::model::ProjectKind::Folder;
+    assert!(app.active_channel_branch().is_none());
+    app.sidebar_model.projects[0].kind = crate::model::ProjectKind::Git;
+
+    // 6. Narrow widths: extreme narrow (560px) omits the caption so tabs keep
+    //    their floor, 640px always fits >= 4 complete tabs, and 900px window
+    //    (848px workspace) keeps the branch caption visible alongside >= 4 tabs.
+    let mut narrow = tab_fixture(10, 560.0);
+    narrow.core.window.show_close = true;
+    narrow.sidebar_model.projects = app.sidebar_model.projects.clone();
+    {
+        let durable = Arc::make_mut(&mut narrow.durable);
+        let cards: Vec<_> = narrow.workspace.order().collect();
+        durable.channels.push(ProjectChannel {
+            id: channel_id,
+            project_id,
+            title: "Webhook retries".into(),
+            title_source: ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: false,
+            focused: cards.first().copied(),
+            cards,
+            checkout: None,
+        });
+        durable.active_channel = Some(channel_id);
+    }
+    let (bounds_560, viewport_560) = mounted_header(&narrow, 560.0);
+    assert!(
+        !bounds_560.contains_key("chrome.channel-branch"),
+        "560px header omits caption to keep room for complete tabs"
+    );
+    let visible_560 = narrow
+        .workspace
+        .order()
+        .filter(|id| {
+            let tab = bounds_560[&card_control_id(*id, "tab").to_string()];
+            tab.x >= viewport_560.x
+                && tab.x + tab.width <= viewport_560.x + viewport_560.width + 0.1
+        })
+        .count();
+    assert!(visible_560 >= 4, "only {visible_560} tabs fit at 560px");
+
+    narrow.workspace.resize_viewport(640.0);
+    let (bounds_640, viewport_640) = mounted_header(&narrow, 640.0);
+    let visible_640 = narrow
+        .workspace
+        .order()
+        .filter(|id| {
+            let tab = bounds_640[&card_control_id(*id, "tab").to_string()];
+            tab.x >= viewport_640.x
+                && tab.x + tab.width <= viewport_640.x + viewport_640.width + 0.1
+        })
+        .count();
+    assert!(visible_640 >= 4, "only {visible_640} tabs fit at 640px");
+
+    narrow.workspace.resize_viewport(848.0);
+    let (bounds_848, viewport_848) = mounted_header(&narrow, 848.0);
+    assert!(
+        bounds_848.contains_key("chrome.channel-branch"),
+        "900px window (848px workspace) keeps the channel branch caption visible"
+    );
+    let visible_848 = narrow
+        .workspace
+        .order()
+        .filter(|id| {
+            let tab = bounds_848[&card_control_id(*id, "tab").to_string()];
+            tab.x >= viewport_848.x
+                && tab.x + tab.width <= viewport_848.x + viewport_848.width + 0.1
+        })
+        .count();
+    assert!(visible_848 >= 4, "only {visible_848} tabs fit at 848px");
+}

@@ -860,6 +860,9 @@ pub struct SidebarChannel {
     /// the row's loop mark says it, such as "Every 10 minutes · next 01:30".
     /// `None` when none of them will.
     pub scheduled: Option<String>,
+    /// The Git branch of this channel's checkout, shown in the row's tooltip
+    /// and accessible name when the channel's title does not already name it.
+    pub branch: Option<String>,
     /// The live agents and plain terminals in the channel, which its glyph
     /// column draws as the lead's mark and a count. A fixed-size tally, so comparing rows stays
     /// as cheap as comparing their other fields.
@@ -916,6 +919,13 @@ impl SidebarChannel {
     /// [`Self::scheduled`].
     pub fn with_scheduled(mut self, scheduled: Option<String>) -> Self {
         self.scheduled = scheduled;
+        self.describe();
+        self
+    }
+
+    /// The Git branch of this channel's checkout; see [`Self::branch`].
+    pub fn with_branch(mut self, branch: Option<String>) -> Self {
+        self.branch = branch;
         self.describe();
         self
     }
@@ -983,11 +993,22 @@ impl SidebarChannel {
         };
         let attention = self.attention.without(described).description();
         let scheduled = self.scheduled.as_deref().map(scheduled_line);
-        for part in [Some(members.as_str()), Some(attention.as_str())]
-            .into_iter()
-            .chain([scheduled.as_deref(), self.notification_preview.as_deref()])
-            .flatten()
-            .filter(|part| !part.is_empty())
+        let branch = self
+            .branch
+            .as_deref()
+            .filter(|branch| {
+                !branch.is_empty() && !self.title.split(" · ").any(|part| part == *branch)
+            })
+            .map(|branch| format!("Branch: {branch}"));
+        for part in [
+            Some(members.as_str()),
+            branch.as_deref(),
+            Some(attention.as_str()),
+        ]
+        .into_iter()
+        .chain([scheduled.as_deref(), self.notification_preview.as_deref()])
+        .flatten()
+        .filter(|part| !part.is_empty())
         {
             tooltip.push('\n');
             tooltip.push_str(part);
@@ -1023,6 +1044,7 @@ impl SidebarChannel {
             attention: AttentionSummary::card(activity, unread, None),
             notification_preview: None,
             scheduled: None,
+            branch: None,
             members: ChannelMembers::default(),
             chats,
             has_panes,

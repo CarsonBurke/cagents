@@ -2206,7 +2206,7 @@ impl Cagents {
             .into()
     }
 
-    fn workspace_header_width(&self) -> f32 {
+    fn workspace_base_header_width(&self) -> f32 {
         let count = usize::from(self.core.window.show_close)
             + usize::from(self.core.window.show_maximize && cosmic::config::show_maximize())
             + usize::from(self.core.window.show_minimize && cosmic::config::show_minimize());
@@ -2249,20 +2249,142 @@ impl Cagents {
         } else {
             0.0
         };
-        let width = controls
-            + update
-            + notice
-            + worktrees
-            + commands
-            + candidates
-            + inspectors
-            + slots
-            + 16.0;
+        controls + update + notice + worktrees + commands + candidates + inspectors + slots + 16.0
+    }
+
+    fn workspace_header_width(&self) -> f32 {
+        let branch = match (self.channel_branch_budget(), self.active_channel_branch()) {
+            (Some(budget), Some((branch, _, _))) => {
+                // Estimate bounded width for short branch names (e.g. `main`)
+                // so pre-`TabsMeasured` tab sizing does not over-reserve 160px.
+                let estimated = (branch.chars().count() as f32 * 7.2
+                    + 2.0 * space::XS
+                    + f32::from(design::LEADING_ICON_SIZE)
+                    + space::XS)
+                    .min(budget);
+                estimated + Self::workflow_header_divider_width() + 2.0 * space::XXS
+            }
+            _ => 0.0,
+        };
+        let width = self.workspace_base_header_width() + branch;
         if self.workspace.viewport_width() > 0.0 {
             width.min(self.workspace.viewport_width())
         } else {
             width
         }
+    }
+
+    fn workflow_header_divider_width() -> f32 {
+        2.0 * space::XS + design::BORDER_WIDTH
+    }
+
+    fn workflow_header_divider<'a>() -> Element<'a, Message> {
+        widget::container(
+            widget::container(iced::widget::Space::new())
+                .width(Length::Fixed(design::BORDER_WIDTH))
+                .height(Length::Fixed(18.0))
+                .class(cosmic::theme::Container::custom(|theme| {
+                    widget::container::Style {
+                        background: Some(iced::Background::Color(design::rule(theme))),
+                        ..Default::default()
+                    }
+                })),
+        )
+        .padding([0.0, space::XS])
+        .center_y(Length::Shrink)
+        .into()
+    }
+
+    /// The active channel's Git checkout branch when no on-screen pane
+    /// inspector is showing its Workspace/Source control header, so a person
+    /// knows which branch a channel's agents work on even with worktrees hidden
+    /// in the sidebar and inspectors closed (#8079).
+    fn active_channel_branch(&self) -> Option<(&str, &str, &Path)> {
+        if self.slots_shown() {
+            return None;
+        }
+        let has_viewport = self.workspace.viewport_width() > 0.0;
+        if self.workspace.shown().any(|id| {
+            (!has_viewport || self.workspace.is_in_viewport(id))
+                && self.pane_inspectors.is_visible(id)
+                && self.workspace_open(id)
+        }) {
+            return None;
+        }
+        let active_id = self.durable.active_channel?;
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == active_id)?;
+        let project = self
+            .sidebar_model
+            .projects
+            .iter()
+            .find(|project| project.id == channel.project_id)?;
+        if project.kind != crate::model::ProjectKind::Git {
+            return None;
+        }
+        let worktree = match channel.checkout.as_deref() {
+            Some(checkout) => std::iter::once(checkout)
+                .chain(
+                    self.known_worktree_roots
+                        .aliases(checkout)
+                        .iter()
+                        .map(PathBuf::as_path),
+                )
+                .find_map(|candidate| project.worktrees.iter().find(|wt| wt.path == candidate))?,
+            None => super::channel_ui::primary_worktree(project)?,
+        };
+        let branch = super::channel_ui::worktree_branch_name(worktree)?;
+        Some((branch, project.name.as_str(), worktree.path.as_path()))
+    }
+
+    /// Maximum horizontal width allowed for the quiet channel-branch caption in
+    /// the top bar while keeping room for at least four tabs at narrow widths.
+    fn channel_branch_budget(&self) -> Option<f32> {
+        const MIN_WIDTH: f32 = 92.0;
+        const MAX_WIDTH: f32 = 160.0;
+        // Room for four narrowest tabs, the `+` button, and strip insets.
+        const MIN_TABS_RESERVE: f32 = 340.0;
+
+        self.active_channel_branch()?;
+        let viewport = self.workspace.viewport_width();
+        if viewport <= 0.0 {
+            return None;
+        }
+        let base = self.workspace_base_header_width()
+            + self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
+            + self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
+            + Self::workflow_header_divider_width()
+            + 2.0 * space::XXS;
+        let room = viewport - base - MIN_TABS_RESERVE;
+        (room >= MIN_WIDTH).then_some(room.min(MAX_WIDTH))
+    }
+
+    fn channel_branch_caption(&self) -> Option<Element<'_, Message>> {
+        let budget = self.channel_branch_budget()?;
+        let (branch, project, path) = self.active_channel_branch()?;
+        let content = widget::container(
+            widget::row::with_children(vec![
+                crate::ui_controls::passive_icon(Icon::Branch.handle(), design::LEADING_ICON_SIZE),
+                crate::ui_controls::FadeText::caption(branch)
+                    .accessible_name(format!("Channel branch: {branch}"))
+                    .width(Length::Shrink)
+                    .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center),
+        )
+        .id(widget::Id::new("chrome.channel-branch"))
+        .padding([0.0, space::XS])
+        .max_width(budget)
+        .center_y(design::PRIMARY_CONTROL_SIZE);
+        let note = format!("{project} · {}", crate::ui_controls::display_path(path));
+        Some(tooltip(
+            content,
+            crate::interaction::RichTip::new(branch).note(note),
+        ))
     }
 
     /// Keeps the hovered tab the one under the pointer as tabs close.
@@ -2456,28 +2578,19 @@ impl Cagents {
     /// names every pane and marks the focused one, so there is no separate
     /// pager, and each pane carries its own inspector toggle.
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
-        let mut items: Vec<Element<'_, Message>> = self
+        let mut items: Vec<Element<'_, Message>> = Vec::new();
+        if let Some(branch) = self.channel_branch_caption() {
+            items.push(branch);
+            items.push(Self::workflow_header_divider());
+        }
+        let slots: Vec<Element<'_, Message>> = self
             .slots_add_control()
             .into_iter()
             .chain(self.slots_control())
             .collect();
-        if !items.is_empty() {
-            items.push(
-                widget::container(
-                    widget::container(iced::widget::Space::new())
-                        .width(Length::Fixed(design::BORDER_WIDTH))
-                        .height(Length::Fixed(18.0))
-                        .class(cosmic::theme::Container::custom(|theme| {
-                            widget::container::Style {
-                                background: Some(iced::Background::Color(design::rule(theme))),
-                                ..Default::default()
-                            }
-                        })),
-                )
-                .padding([0.0, space::XS])
-                .center_y(Length::Shrink)
-                .into(),
-            );
+        if !slots.is_empty() {
+            items.extend(slots);
+            items.push(Self::workflow_header_divider());
         }
         items.push(self.header_controls());
         items.push(widget::row::with_children(self.update_control()).into());
