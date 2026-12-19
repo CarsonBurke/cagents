@@ -49,6 +49,8 @@ pub(super) const LOOK_INTERVAL: Duration = Duration::from_secs(2);
 /// How many reads of [`super::subagent_records::SCAN_STEPS`] of the parent's
 /// steps one look may take to catch up with a long conversation.
 const SCANS_PER_LOOK: usize = 8;
+/// The spawns of one turn remembered for calls the stream has yet to show.
+const MAX_SPAWNED: usize = 1024;
 
 /// A subagent as its `invoke_subagent` call lists it.
 struct Listing {
@@ -78,8 +80,10 @@ impl Listing {
 struct Watch {
     /// Its conversation, once known.
     child: Option<String>,
-    /// The parent's step that started it, once read.
-    spawn: Option<i64>,
+    /// Whether the next look reads it again though it finished: a read
+    /// after the parent acted found its conversation missing or busy. Set
+    /// only by such a read, so a conversation gone for good is tried once.
+    revisit: bool,
     stamp: Option<Stamp>,
     state: Option<ChildState>,
     /// The step at which it was listed finished.
@@ -149,6 +153,10 @@ pub(super) struct Subagents {
     /// Subagents of earlier turns their records showed still at work as
     /// their turn ended, watched until they finish.
     background: Vec<String>,
+    /// This turn's spawns read from the parent's conversation, by listed
+    /// ID: the step that started each and, once named, its child. A call
+    /// can reach the stream after its spawn was read.
+    spawned: HashMap<String, (i64, Option<String>)>,
 }
 
 /// The child session a tool call ID names, where it is a subagent's.
@@ -759,6 +767,7 @@ impl Subagents {
         self.watch.retain(|id, _| background.contains(id));
         self.spawn_cursor = None;
         self.parent_stamp = None;
+        self.spawned.clear();
         self.next_look = (!self.background.is_empty()).then(|| Instant::now() + LOOK_INTERVAL);
         self.recheck = false;
         self.unmatched.clear();
@@ -817,6 +826,7 @@ impl Subagents {
             .zip(session)
             .and_then(|(records, session)| records.latest_step(session));
         self.parent_stamp = None;
+        self.spawned.clear();
     }
 
     /// When this turn's subagents are next to be looked at.
@@ -872,7 +882,8 @@ impl Subagents {
             .chain(&self.background)
             .filter_map(|id| self.watch.get(id))
             .any(|watch| watch.finished.is_none());
-        self.next_look = (working || self.recheck).then(|| now + LOOK_INTERVAL);
+        let revisit = self.watch.values().any(|watch| watch.revisit);
+        self.next_look = (working || self.recheck || revisit).then(|| now + LOOK_INTERVAL);
         events
     }
 
@@ -888,23 +899,32 @@ impl Subagents {
             let Some(watch) = self.watch.get_mut(id) else {
                 continue;
             };
-            if watch.finished.is_some() && !recheck {
+            let finished = watch.finished.is_some();
+            if finished && !recheck && !watch.revisit {
                 continue;
             }
+            // A read the parent's act asked for is tried once more if the
+            // conversation is missing or busy.
+            let retry = finished && recheck;
+            watch.revisit = false;
             let Some(child) = watch.child.as_deref() else {
                 continue;
             };
-            let stamp = records.stamp(child);
+            // A conversation that is missing, or changed but cannot be read
+            // as while agy writes it, is read at the next look rather than
+            // taken as it was.
+            let Some(stamp) = records.stamp(child) else {
+                watch.revisit = retry;
+                continue;
+            };
             let previous = watch.state;
-            let changed = stamp.is_some() && stamp != watch.stamp;
+            let changed = watch.stamp != Some(stamp);
             if changed {
-                // A conversation that changed but cannot be read, as while
-                // agy writes it, is read at the next look rather than taken
-                // as it was.
                 let Some(state) = records.child(child) else {
+                    watch.revisit = retry;
                     continue;
                 };
-                watch.stamp = stamp;
+                watch.stamp = Some(stamp);
                 watch.state = Some(state);
             }
             let Some(state) = watch.state else {
@@ -969,18 +989,25 @@ impl Subagents {
             return;
         }
         let stamp = records.stamp(session);
-        if stamp.is_none() || stamp == self.parent_stamp {
-            return;
+        if stamp.is_some() && stamp != self.parent_stamp {
+            self.read_spawns(records, session, stamp);
         }
-        // A spawn read before agy named its child is read again by itself.
-        for watch in self
-            .watch
-            .values_mut()
-            .filter(|watch| watch.child.is_none())
-        {
-            if let Some(step) = watch.spawn {
-                watch.child = records
-                    .spawn_at(session, step)
+        for (id, watch) in &mut self.watch {
+            if watch.child.is_none()
+                && let Some((_, Some(child))) = self.spawned.get(id)
+            {
+                watch.child = Some(child.clone());
+            }
+        }
+    }
+
+    /// Reads the parent's spawns since the last read, and again each read
+    /// before agy named its child.
+    fn read_spawns(&mut self, records: &Records, session: &str, stamp: Option<Stamp>) {
+        for (step, child) in self.spawned.values_mut() {
+            if child.is_none() {
+                *child = records
+                    .spawn_at(session, *step)
                     .and_then(|spawn| spawn.child);
             }
         }
@@ -990,11 +1017,9 @@ impl Subagents {
                 return;
             };
             for spawn in scan.spawns {
-                if let Some(watch) = self.watch.get_mut(&listed(&spawn.call)) {
-                    watch.spawn.get_or_insert(spawn.step);
-                    if let Some(child) = spawn.child {
-                        watch.child.get_or_insert(child);
-                    }
+                let id = listed(&spawn.call);
+                if self.spawned.len() < MAX_SPAWNED || self.spawned.contains_key(&id) {
+                    self.spawned.insert(id, (spawn.step, spawn.child));
                 }
             }
             after = scan.through;

@@ -193,7 +193,8 @@ impl Records {
             .is_some_and(|record| record.state.as_deref() == Some(KILLED))
     }
 
-    /// When the conversation `id` last changed, as its files show.
+    /// When the conversation `id` last changed, as its files show. `None`
+    /// while it has no database, or its files cannot be read.
     pub fn stamp(&self, id: &str) -> Option<Stamp> {
         uuid::Uuid::try_parse(id).ok()?;
         let directory = self.0.join("conversations");
@@ -205,7 +206,7 @@ impl Records {
                 Err(_) => return None,
             }
         }
-        Some(stamp)
+        stamp.0[0].is_some().then_some(stamp)
     }
 
     fn missing(&self, id: &str) -> bool {
