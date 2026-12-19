@@ -835,6 +835,234 @@ const ALREADY_STARTED: &str = "This conversation has already started, so it can'
 const FIRST_SEND_WORKSPACE_UNAVAILABLE: &str =
     "The workspace was unavailable. Your draft is still here. Send it again after reconnecting.";
 
+/// Explains why a newly sent draft started on a different account than the
+/// draft showed under Automatic account routing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AccountRouteNotice {
+    pub(super) account_id: AccountId,
+    pub(super) account_label: String,
+    pub(super) previous_label: Option<String>,
+    pub(super) previous_blocked: bool,
+    pub(super) reason: crate::commands::RoutingReason,
+    pub(super) expanded: bool,
+}
+
+impl AccountRouteNotice {
+    fn bp_percent(bp: u16) -> u32 {
+        (u32::from(bp) + 50) / 100
+    }
+
+    fn reset_day_phrase(calendar: &crate::ui_controls::Calendar, reset_ms: u64) -> String {
+        let Some(at) = crate::ui_controls::timestamp_ms(reset_ms) else {
+            return "soon".into();
+        };
+        if at <= calendar.at() {
+            return "soon".into();
+        }
+        let moment = calendar.moment(at);
+        let day = moment
+            .split_once(" at ")
+            .map_or(moment.as_str(), |(d, _)| d);
+        match day {
+            "Today" => "today".into(),
+            "Tomorrow" => "tomorrow".into(),
+            other => format!("on {other}"),
+        }
+    }
+
+    fn reset_moment_phrase(
+        calendar: &crate::ui_controls::Calendar,
+        reset_ms: u64,
+    ) -> Option<String> {
+        let at = crate::ui_controls::timestamp_ms(reset_ms)?;
+        if at <= calendar.at() {
+            return Some("soon".into());
+        }
+        let moment = calendar.moment(at);
+        if let Some(rest) = moment.strip_prefix("Today") {
+            Some(format!("today{rest}"))
+        } else if let Some(rest) = moment.strip_prefix("Tomorrow") {
+            Some(format!("tomorrow{rest}"))
+        } else {
+            Some(format!("on {moment}"))
+        }
+    }
+
+    pub(super) fn summary(&self) -> String {
+        let calendar = crate::ui_controls::Calendar::now();
+        self.summary_with(&calendar)
+    }
+
+    pub(super) fn summary_with(&self, calendar: &crate::ui_controls::Calendar) -> String {
+        use crate::commands::RoutingReason;
+        if self.previous_blocked && !matches!(self.reason, RoutingReason::Capacity { .. }) {
+            return match self.previous_label.as_deref() {
+                Some(prev) => format!(
+                    "Started on {} — {prev} wasn't available",
+                    self.account_label
+                ),
+                None => format!(
+                    "Started on {} — the draft's account wasn't available",
+                    self.account_label
+                ),
+            };
+        }
+        match &self.reason {
+            RoutingReason::Capacity {
+                safe: true,
+                reset_ms: Some(reset_ms),
+                ..
+            } => format!(
+                "Started on {} — more of its allowance resets {}",
+                self.account_label,
+                Self::reset_day_phrase(calendar, *reset_ms)
+            ),
+            RoutingReason::Capacity {
+                safe: true,
+                reset_ms: None,
+                ..
+            } => format!(
+                "Started on {} — more allowance available before reset",
+                self.account_label
+            ),
+            RoutingReason::Capacity { safe: false, .. } => format!(
+                "Started on {} — least likely to stall ongoing work",
+                self.account_label
+            ),
+            RoutingReason::PaceSurplus {
+                reset_ms: Some(reset_ms),
+                ..
+            } => format!(
+                "Started on {} — more usage to spare before it resets {}",
+                self.account_label,
+                Self::reset_day_phrase(calendar, *reset_ms)
+            ),
+            RoutingReason::PaceSurplus { reset_ms: None, .. } => {
+                format!("Started on {} — more usage to spare", self.account_label)
+            }
+            RoutingReason::MissingUsage { .. } => format!(
+                "Started on {} — usage figures weren't available to compare",
+                self.account_label
+            ),
+            RoutingReason::SelectedAccount => format!(
+                "Started on {} — chosen automatically for this chat",
+                self.account_label
+            ),
+            RoutingReason::UserOverride => format!(
+                "Started on {} — chosen for this conversation",
+                self.account_label
+            ),
+        }
+    }
+
+    pub(super) fn details(&self) -> String {
+        let calendar = crate::ui_controls::Calendar::now();
+        self.details_with(&calendar)
+    }
+
+    pub(super) fn details_with(&self, calendar: &crate::ui_controls::Calendar) -> String {
+        use crate::account::routing::{ScoredWindow, UsageGap};
+        use crate::commands::RoutingReason;
+
+        let blocked_failover =
+            self.previous_blocked && !matches!(self.reason, RoutingReason::Capacity { .. });
+        let context = match self.previous_label.as_deref() {
+            Some(prev) if blocked_failover => format!(
+                "Draft showed {prev}, which wasn't available for a new chat. Automatic routing started this conversation on {}.",
+                self.account_label
+            ),
+            Some(prev) => format!(
+                "Draft showed {prev}. Automatic routing started this conversation on {}.",
+                self.account_label
+            ),
+            None if blocked_failover => format!(
+                "The draft's account wasn't available for a new chat, so automatic routing started this conversation on {}.",
+                self.account_label
+            ),
+            None => format!(
+                "Automatic routing started this conversation on {}.",
+                self.account_label
+            ),
+        };
+        let evidence = match &self.reason {
+            RoutingReason::Capacity {
+                remaining_basis_points,
+                committed_basis_points,
+                risk_basis_points,
+                risk_window,
+                safe,
+                reset_ms,
+            } => {
+                let mut text = format!(
+                    "{}% of its allowance left",
+                    Self::bp_percent(*remaining_basis_points)
+                );
+                if *committed_basis_points >= 50 {
+                    text.push_str(&format!(
+                        ", about {}% expected for work in progress",
+                        Self::bp_percent(*committed_basis_points)
+                    ));
+                }
+                if let Some(when) =
+                    reset_ms.and_then(|ms| Self::reset_moment_phrase(calendar, ms))
+                {
+                    text.push_str(&format!(", resets {when}"));
+                }
+                text.push('.');
+                if *safe {
+                    text.push_str(
+                        " Using this account saves allowance that would otherwise expire unused.",
+                    );
+                } else {
+                    let window_label = match risk_window {
+                        ScoredWindow::Other => "its allowance",
+                        window => window.allowance(),
+                    };
+                    text.push_str(&format!(
+                        " Every account is tight right now (~{}% chance of running out before {window_label} resets); this one stalls the least work.",
+                        Self::bp_percent(*risk_basis_points),
+                    ));
+                }
+                Some(text)
+            }
+            RoutingReason::PaceSurplus {
+                remaining_basis_points,
+                window_remaining_basis_points,
+                reset_ms,
+                ..
+            } => {
+                let when = reset_ms
+                    .and_then(|ms| Self::reset_moment_phrase(calendar, ms))
+                    .map_or_else(String::new, |w| format!(", resets {w}"));
+                Some(format!(
+                    "{}% left with {}% of its window to go{when}.",
+                    Self::bp_percent(*remaining_basis_points),
+                    Self::bp_percent(*window_remaining_basis_points)
+                ))
+            }
+            RoutingReason::MissingUsage { gap } => Some(
+                match gap {
+                    UsageGap::Missing => {
+                        "No usage reading was reported yet to compare accounts."
+                    }
+                    UsageGap::Stale => {
+                        "Recent usage readings were stale, so accounts couldn't be compared by capacity."
+                    }
+                    UsageGap::Incomplete => {
+                        "Usage figures were incomplete, so accounts couldn't be compared by capacity."
+                    }
+                }
+                .into(),
+            ),
+            RoutingReason::SelectedAccount | RoutingReason::UserOverride => None,
+        };
+        match evidence {
+            Some(evidence) => format!("{context} {evidence}"),
+            None => context,
+        }
+    }
+}
+
 /// The save intent is private until this exact writer accepts it. Neither
 /// shared views nor a provider may borrow a candidate from a pending save.
 #[derive(Clone)]
@@ -855,6 +1083,7 @@ struct DraftStartCheckpoint {
     /// The permission mode to verify before giving the draft to the provider.
     expected_permission: Option<String>,
     automatic_account: bool,
+    route_notice: Option<AccountRouteNotice>,
 }
 
 #[derive(Clone)]
@@ -3959,6 +4188,9 @@ pub(super) struct Runtime {
     /// this conversation stopped, now returned to the composer unsent. Shown
     /// beside the draft until it is sent or the notice is dismissed.
     restored_waiting: Option<RestoredWaiting>,
+    /// Dismissible note shown when a newly sent draft started on a different
+    /// account than the draft displayed under Automatic routing.
+    account_route_notice: Option<AccountRouteNotice>,
     queue_draft_position: QueueDraftPosition,
     /// The provider queue a parked runtime last saved, by entry, as a parked
     /// runtime does not refresh the snapshot a live one compares against.

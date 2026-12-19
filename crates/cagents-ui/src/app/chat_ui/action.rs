@@ -400,6 +400,10 @@ pub enum Action {
     DismissRestoredWaiting(Target),
     /// Puts away the composer's note of something that didn't happen.
     DismissComposerNote(Target),
+    /// Shows or hides the capacity details on the account-routing notice.
+    ToggleRoutingNotice(Target),
+    /// Puts away the notice saying why a new chat started on another account.
+    DismissRoutingNotice(Target),
     /// The provider took a side question, by its identifier, or refused it.
     SideQuestionSent(Target, String, Result<(), String>),
     SideQuestionExpired(Target, String),
@@ -919,6 +923,8 @@ impl Action {
             Self::SendQueuedNow(..) => "SendQueuedNow",
             Self::DismissRestoredWaiting(..) => "DismissRestoredWaiting",
             Self::DismissComposerNote(..) => "DismissComposerNote",
+            Self::ToggleRoutingNotice(..) => "ToggleRoutingNotice",
+            Self::DismissRoutingNotice(..) => "DismissRoutingNotice",
             Self::SideQuestionSent(..) => "SideQuestionSent",
             Self::SideQuestionExpired(..) => "SideQuestionExpired",
             Self::DismissSideQuestion(..) => "DismissSideQuestion",

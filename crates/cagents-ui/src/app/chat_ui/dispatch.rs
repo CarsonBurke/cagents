@@ -3462,6 +3462,18 @@ impl Cagents {
                     runtime.dismiss_composer_note();
                 }
             }
+            Action::ToggleRoutingNotice(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target)
+                    && let Some(notice) = &mut runtime.account_route_notice
+                {
+                    notice.expanded = !notice.expanded;
+                }
+            }
+            Action::DismissRoutingNotice(target) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.account_route_notice = None;
+                }
+            }
             Action::SideQuestionSent(target, id, result) => {
                 return self.side_question_sent(target, id, result);
             }
