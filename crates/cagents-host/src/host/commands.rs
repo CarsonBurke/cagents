@@ -76,12 +76,9 @@ pub(super) fn manage(
                 .or_else(|| {
                     let session = session?;
                     host.chat_presentation().title(session).or_else(|| {
-                        let state = host.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                        state
-                            .terminals
-                            .get(&session)
-                            .and_then(|terminal| terminal.conversation_title())
-                            .map(str::to_owned)
+                        host.presentation()
+                            .hosted_terminal(session)
+                            .and_then(|(_, title, ..)| title)
                     })
                 })
                 .and_then(|name| crate::names::normalize_card_name(&name))

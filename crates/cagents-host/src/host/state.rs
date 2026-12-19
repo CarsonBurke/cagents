@@ -925,11 +925,6 @@ impl TerminalRecord {
             .map(|(_, title)| title.as_str())
     }
 
-    /// The title the terminal last set, as its pane shows it.
-    pub(super) fn display_title(&self) -> Option<&str> {
-        self.display_title.as_deref()
-    }
-
     /// What that title calls the agent last reported running here.
     fn agent_terminal_title(&self) -> Option<&str> {
         self.agent_provider?
@@ -2973,6 +2968,7 @@ impl HostState {
             terminal_id,
             handle.clone(),
             session.launch.working_directory.clone(),
+            crate::agent_execution::console_agent(&session.launch).is_some(),
         );
         self.terminals.insert(
             terminal_id,

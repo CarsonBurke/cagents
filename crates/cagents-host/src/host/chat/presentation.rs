@@ -279,6 +279,55 @@ impl SharedChatPresentation {
             .contains_key(&id)
     }
 
+    /// Captures all hosted chat workers for directory projection without
+    /// acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn hosted_entries(
+        &self,
+    ) -> Vec<(TerminalId, Provider, PathBuf, Handle, bool)> {
+        let streams: Vec<_> = self
+            .streams
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .map(|(&id, stream)| (id, stream.clone()))
+            .collect();
+        let retiring: BTreeSet<TerminalId> = self
+            .retiring_providers
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        streams
+            .into_iter()
+            .map(|(id, stream)| {
+                let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+                (
+                    id,
+                    guard.provider,
+                    guard.working_directory.clone(),
+                    guard.handle.clone(),
+                    retiring.contains(&id),
+                )
+            })
+            .collect()
+    }
+
+    /// Captures one hosted chat worker for point directory lookup without
+    /// acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn hosted_entry(
+        &self,
+        id: TerminalId,
+    ) -> Option<(Provider, PathBuf, Handle, bool)> {
+        let stream = self.stream(id)?;
+        let retiring = self.is_retiring(id);
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some((
+            guard.provider,
+            guard.working_directory.clone(),
+            guard.handle.clone(),
+            retiring,
+        ))
+    }
+
     fn snapshot_streams(&self) -> Vec<(TerminalId, Arc<Mutex<ChatStream>>)> {
         self.streams
             .lock()

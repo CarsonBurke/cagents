@@ -60,6 +60,12 @@ pub(in crate::host) struct PresentationWorker {
     /// Latest provider-reported conversation title for terminal notifications,
     /// mirrored from `TerminalRecord::conversation_title`.
     pub(in crate::host) conversation_title: Option<String>,
+    /// Latest terminal display/OSC title, mirrored from
+    /// `TerminalRecord::display_title`.
+    pub(in crate::host) display_title: Option<String>,
+    /// Whether this terminal is a managed agent's console, excluded from
+    /// directory listings to avoid presenting the same conversation twice.
+    pub(in crate::host) is_console_agent: bool,
     /// Whether explicit closure has fenced attention alerts for this worker.
     /// Lives on the worker record so fence storage follows record lifetime.
     pub(in crate::host) notification_closed: bool,
@@ -126,6 +132,7 @@ impl SharedPresentation {
         id: TerminalId,
         handle: TerminalHandle,
         working_directory: PathBuf,
+        is_console_agent: bool,
     ) {
         self.lock().workers.insert(
             id,
@@ -133,10 +140,90 @@ impl SharedPresentation {
                 handle,
                 working_directory,
                 conversation_title: None,
+                display_title: None,
+                is_console_agent,
                 notification_closed: false,
                 watermark: 0,
             },
         );
+    }
+
+    pub(in crate::host) fn set_display_title(
+        &self,
+        id: TerminalId,
+        expected: &TerminalHandle,
+        title: Option<String>,
+    ) {
+        let mut inner = self.lock();
+        if let Some(worker) = inner
+            .workers
+            .get_mut(&id)
+            .filter(|worker| worker.handle.same_worker(expected))
+        {
+            worker.display_title = title;
+        }
+    }
+
+    pub(in crate::host) fn set_working_directory(
+        &self,
+        id: TerminalId,
+        expected: &TerminalHandle,
+        path: PathBuf,
+    ) {
+        let mut inner = self.lock();
+        if let Some(worker) = inner
+            .workers
+            .get_mut(&id)
+            .filter(|worker| worker.handle.same_worker(expected))
+        {
+            worker.working_directory = path;
+        }
+    }
+
+    /// Captures non-console terminal metadata for the session directory without
+    /// acquiring `HostMutex<HostState>`, suppressing any terminal paired with a
+    /// chat in `exclude_chats`.
+    pub(in crate::host) fn hosted_terminals(
+        &self,
+        exclude_chats: &std::collections::HashSet<TerminalId>,
+    ) -> Vec<(
+        TerminalId,
+        PathBuf,
+        Option<String>,
+        Option<String>,
+        TerminalHandle,
+    )> {
+        let inner = self.lock();
+        inner
+            .workers
+            .iter()
+            .filter(|(id, worker)| !exclude_chats.contains(id) && !worker.is_console_agent)
+            .map(|(&id, worker)| {
+                (
+                    id,
+                    worker.working_directory.clone(),
+                    worker.conversation_title.clone(),
+                    worker.display_title.clone(),
+                    worker.handle.clone(),
+                )
+            })
+            .collect()
+    }
+
+    /// Captures one terminal's metadata for a point directory lookup without
+    /// acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn hosted_terminal(
+        &self,
+        id: TerminalId,
+    ) -> Option<(PathBuf, Option<String>, Option<String>, TerminalHandle)> {
+        let inner = self.lock();
+        let worker = inner.workers.get(&id)?;
+        Some((
+            worker.working_directory.clone(),
+            worker.conversation_title.clone(),
+            worker.display_title.clone(),
+            worker.handle.clone(),
+        ))
     }
 
     pub(in crate::host) fn terminal_ids(&self) -> Vec<TerminalId> {

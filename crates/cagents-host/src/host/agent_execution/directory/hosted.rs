@@ -1,5 +1,6 @@
-//! Captures membership under the host lock and reads mutable worker metadata
-//! after releasing it.
+//! Captures membership under leaf-locked presentation state and reads mutable
+//! worker metadata after releasing it, without serializing on
+//! `HostMutex<HostState>`.
 
 use super::SharedHost;
 use crate::host::chat::Availability;
@@ -10,6 +11,7 @@ use crate::{
     model::TerminalId,
     terminal::TerminalHandle,
 };
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 /// A hosted session as observed by the directory and mailbox.
@@ -60,54 +62,35 @@ enum Worker {
 
 impl Hosted {
     fn capture(host: &SharedHost) -> Vec<Self> {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        let mut sessions = Vec::with_capacity(state.chats.len() + state.terminals.len());
-        for (id, record) in &state.chats {
-            sessions.push(Self::chat(&state, *id, record));
+        let chats = host.chat_presentation().hosted_entries();
+        let chat_ids: HashSet<TerminalId> = chats.iter().map(|(id, ..)| *id).collect();
+        let terminals = host.presentation().hosted_terminals(&chat_ids);
+        let hooks = host.terminal_hooks();
+        let mut sessions = Vec::with_capacity(chats.len() + terminals.len());
+        for (id, provider, directory, handle, retiring) in chats {
+            sessions.push(Self {
+                id,
+                directory,
+                worker: Worker::Chat {
+                    provider,
+                    handle,
+                    retiring,
+                },
+            });
         }
-        for (id, record) in &state.terminals {
-            // The chat's own terminal or a managed agent's console would
-            // present the same conversation a second time.
-            if !state.chats.contains_key(id)
-                && crate::agent_execution::console_agent(&record.session.launch).is_none()
-            {
-                sessions.push(Self::terminal(&state, *id, record));
-            }
+        for (id, directory, title, display_title, handle) in terminals {
+            sessions.push(Self {
+                id,
+                directory,
+                worker: Worker::Terminal {
+                    title,
+                    display_title,
+                    handle,
+                    hook: hooks.get(id),
+                },
+            });
         }
         sessions
-    }
-
-    fn chat(
-        state: &super::super::HostState,
-        id: TerminalId,
-        record: &crate::host::chat::Record,
-    ) -> Self {
-        Self {
-            id,
-            directory: record.session.launch.recipe.working_directory.clone(),
-            worker: Worker::Chat {
-                provider: record.session.launch.provider,
-                handle: record.handle.clone(),
-                retiring: state.retiring_providers.contains_key(&id),
-            },
-        }
-    }
-
-    fn terminal(
-        state: &super::super::HostState,
-        id: TerminalId,
-        record: &crate::host::state::TerminalRecord,
-    ) -> Self {
-        Self {
-            id,
-            directory: record.current_directory().to_path_buf(),
-            worker: Worker::Terminal {
-                title: record.conversation_title().map(str::to_owned),
-                display_title: record.display_title().map(str::to_owned),
-                handle: record.handle.clone(),
-                hook: state.terminal_hooks.get(id),
-            },
-        }
     }
 
     fn project(self, include_stopped: bool, now: u64) -> Option<Live> {
@@ -198,12 +181,29 @@ pub(in crate::host::agent_execution) fn live_session(
     host: &SharedHost,
     id: TerminalId,
 ) -> Option<Live> {
-    let session = {
-        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(record) = state.chats.get(&id) {
-            Hosted::chat(&state, id, record)
-        } else {
-            Hosted::terminal(&state, id, state.terminals.get(&id)?)
+    let session = if let Some((provider, directory, handle, retiring)) =
+        host.chat_presentation().hosted_entry(id)
+    {
+        Hosted {
+            id,
+            directory,
+            worker: Worker::Chat {
+                provider,
+                handle,
+                retiring,
+            },
+        }
+    } else {
+        let (directory, title, display_title, handle) = host.presentation().hosted_terminal(id)?;
+        Hosted {
+            id,
+            directory,
+            worker: Worker::Terminal {
+                title,
+                display_title,
+                handle,
+                hook: host.terminal_hooks().get(id),
+            },
         }
     };
     session.project(false, super::super::now())
@@ -391,5 +391,44 @@ mod tests {
         assert_eq!(captured[0].id, id);
         assert!(captured[0].exited);
         assert!(captured[0].chat.is_some());
+    }
+
+    #[test]
+    fn hosted_directory_capture_and_lookup_do_not_block_on_host_mutex() {
+        let host = crate::host::service::test_host();
+        let chat_id = TerminalId::new();
+        let terminal_id = TerminalId::new();
+        add_chat(&host, chat_id, Handle::fixture_waiting_remote());
+        let fixture = crate::terminal::RenderStreamFixture::new(|_| {});
+        let recipe = crate::model::LaunchRecipe::shell("/repo/leaf".into()).unwrap();
+        {
+            let mut state = host.lock().unwrap();
+            state.register_client(1);
+            state.reserve_spawn(terminal_id).unwrap();
+            state
+                .finish_spawn(
+                    1,
+                    crate::terminal_ipc::TerminalDescriptor::relaunchable(
+                        terminal_id,
+                        recipe,
+                        None,
+                    )
+                    .session,
+                    fixture.handle.clone(),
+                    false,
+                )
+                .unwrap();
+        }
+
+        let _host_guard = host.lock().unwrap();
+        let sessions = live_sessions(&host);
+        assert_eq!(sessions.len(), 2);
+        assert!(live_session(&host, chat_id).is_some());
+        assert_eq!(
+            live_session(&host, terminal_id)
+                .expect("terminal lookup succeeds while HostMutex is held")
+                .directory,
+            PathBuf::from("/repo/leaf")
+        );
     }
 }

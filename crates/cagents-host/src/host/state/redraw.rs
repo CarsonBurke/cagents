@@ -692,12 +692,13 @@ pub(super) fn record_event_from(
         let mut agent_renamed = false;
         if let WireTerminalEvent::TitleChanged { title } = &wire_event {
             let before = record.agent_terminal_title().map(str::to_owned);
-            record.display_title = Some(
-                title
-                    .chars()
-                    .take(crate::terminal_ipc::MAX_TERMINAL_TITLE_CHARACTERS)
-                    .collect(),
-            );
+            let clamped: String = title
+                .chars()
+                .take(crate::terminal_ipc::MAX_TERMINAL_TITLE_CHARACTERS)
+                .collect();
+            record.display_title = Some(clamped.clone());
+            host.presentation()
+                .set_display_title(terminal_id, &record.handle, Some(clamped));
             agent_renamed = record.agent_terminal_title() != before.as_deref();
         }
         if let WireTerminalEvent::ConversationTitleChanged { title } = &wire_event {
@@ -721,6 +722,8 @@ pub(super) fn record_event_from(
         }
         if let WireTerminalEvent::WorkingDirectoryChanged { path } = &wire_event {
             record.working_directory = Some((sequence, path.clone()));
+            host.presentation()
+                .set_working_directory(terminal_id, &record.handle, path.clone());
         }
         let provider_changed = match &wire_event {
             WireTerminalEvent::AgentActivityChanged { activity } => {
