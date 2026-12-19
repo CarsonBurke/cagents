@@ -330,7 +330,7 @@ impl Cagents {
         // The pointer's coming and going is reported whatever is open, so a
         // hold does not outlast the dialog.
         if self.modal_is_open()
-            && !answers_discard_confirmation(&action)
+            && !action.answers_confirmation()
             && !matches!(action, SidebarAction::ListHover(_))
         {
             return ControlFlow::Break(Task::none());
@@ -468,17 +468,7 @@ impl Cagents {
         };
         // Only the confirmation the mounted dialog describes may run; a
         // stale or forged one does nothing.
-        if matches!(
-            action,
-            SidebarAction::ConfirmStageConflictMarkers { .. }
-                | SidebarAction::ConfirmAbortOperation { .. }
-        ) && self
-            .sidebar_state
-            .pending_git_confirmation()
-            .map(sidebar::GitConfirmation::confirm_action)
-            .as_ref()
-            != Some(&action)
-        {
+        if !self.sidebar_state.accepts_confirmation(&action) {
             return ControlFlow::Break(Task::none());
         }
         self.sidebar_state.apply(&action);

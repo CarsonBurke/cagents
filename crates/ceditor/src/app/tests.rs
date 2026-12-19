@@ -5477,6 +5477,16 @@ fn a_modal_refuses_editor_input_but_never_an_async_completion() {
             result: Err("fixture".into()),
         }
     ));
+    assert!(repository_action_allowed_while_modal(
+        &RepositoryAction::FileListUnchanged {
+            identity: cagents_ui_kit::repository_widget::AsyncIdentity {
+                card,
+                worktree: PathBuf::from("/repo"),
+                path: PathBuf::new(),
+                generation: 1,
+            },
+        }
+    ));
 }
 
 #[test]

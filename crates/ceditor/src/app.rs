@@ -1081,38 +1081,16 @@ fn repository_task(task: iced::Task<RepositoryAction>) -> Task<Message> {
 
 /// Whether a repository action is allowed to land while a modal is up.
 ///
-/// Input a reader could aim at the pane behind an overlay is refused, but a
-/// completion is not input: dropping one strands whatever it completes. A
-/// dropped page render leaves the document viewer reading "Rendering page"
-/// for a page it will never draw, because accepting the result is the only
-/// thing that clears the fence.
+/// Async completions and timers are shared in
+/// [`RepositoryAction::allowed_while_modal`]; standalone `ceditor` also
+/// dispatches `Save` (from its save-before-close prompt) and `Reload` (for
+/// tabs refreshed after a discard) while a modal can still be open.
 fn repository_action_allowed_while_modal(action: &RepositoryAction) -> bool {
-    matches!(
-        action,
-        RepositoryAction::FilesLoaded { .. }
-            | RepositoryAction::DirectoryListed { .. }
-            | RepositoryAction::DirectorySearchLoaded { .. }
-            | RepositoryAction::FileLoaded { .. }
-            | RepositoryAction::FileLoadedAt { .. }
-            | RepositoryAction::DocumentChanged { .. }
-            | RepositoryAction::DocumentReloaded { .. }
-            | RepositoryAction::DiffLoaded { .. }
-            | RepositoryAction::DiffBasisResolved { .. }
-            | RepositoryAction::DiffBasisRefreshed { .. }
-            | RepositoryAction::WorkingDiffDue { .. }
-            | RepositoryAction::WorkingDiffLoaded { .. }
-            | RepositoryAction::FindLoaded { .. }
-            | RepositoryAction::FindReplacementLoaded { .. }
-            | RepositoryAction::SaveFinished { .. }
-            | RepositoryAction::RetainedSaveFinished { .. }
-            | RepositoryAction::PdfPageRendered { .. }
-            | RepositoryAction::DiagramsRendered { .. }
-            | RepositoryAction::MarkdownDue { .. }
-            | RepositoryAction::AutoSaveDue { .. }
-            | RepositoryAction::ReadingDue { .. }
-            | RepositoryAction::Save { .. }
-            | RepositoryAction::Reload { .. }
-    )
+    action.allowed_while_modal()
+        || matches!(
+            action,
+            RepositoryAction::Save { .. } | RepositoryAction::Reload { .. }
+        )
 }
 
 use cagents_ui_kit::editor_assistance::language_server_failure;

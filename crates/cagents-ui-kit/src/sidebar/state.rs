@@ -1613,6 +1613,34 @@ impl SidebarState {
         self.git_confirmation.as_ref()
     }
 
+    /// Whether a confirmation `action` matches the dialog currently mounted in
+    /// this sidebar state. Non-confirmation actions always return `true`.
+    ///
+    /// Only the exact request displayed by the mounted dialog may destroy
+    /// files or run a confirmed Git mutation; stale or forged confirmations
+    /// return `false`.
+    pub fn accepts_confirmation(&self, action: &SidebarAction) -> bool {
+        match action {
+            SidebarAction::ConfirmDiscard { key, request } => {
+                request.confirmed
+                    && self.pending_discard().is_some_and(|pending| {
+                        pending.key == *key
+                            && pending.request.worktree == request.worktree
+                            && pending.request.tracked == request.tracked
+                            && pending.request.untracked == request.untracked
+                    })
+            }
+            SidebarAction::ConfirmStageConflictMarkers { .. }
+            | SidebarAction::ConfirmAbortOperation { .. } => {
+                self.pending_git_confirmation()
+                    .map(GitConfirmation::confirm_action)
+                    .as_ref()
+                    == Some(action)
+            }
+            _ => true,
+        }
+    }
+
     pub fn publish_draft(&self) -> Option<&PublishDraft> {
         self.publish.as_ref()
     }

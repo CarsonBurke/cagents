@@ -1182,6 +1182,44 @@ impl RepositoryAction {
             | Self::RetainedSaveFinished { identity, .. } => identity.card,
         }
     }
+
+    /// Whether this action is an async completion, watcher update, or debounce
+    /// timer that must still land while a modal dialog is open.
+    ///
+    /// User input aimed at a pane behind a modal is refused, whereas dropping
+    /// a completion strands whatever it completes (for example, a dropped
+    /// `PdfPageRendered` leaves the viewer reading "Rendering page", and a
+    /// dropped `FileListUnchanged` or `DirectoryListed` strands the file list
+    /// behind its debounce).
+    pub fn allowed_while_modal(&self) -> bool {
+        matches!(
+            self,
+            Self::FilesLoaded { .. }
+                | Self::FileListUnchanged { .. }
+                | Self::DirectoryListed { .. }
+                | Self::DirectorySearchLoaded { .. }
+                | Self::FileLoaded { .. }
+                | Self::FileLoadedAt { .. }
+                | Self::DocumentChanged { .. }
+                | Self::DocumentReloaded { .. }
+                | Self::DiffLoaded { .. }
+                | Self::DiffBasisResolved { .. }
+                | Self::DiffBasisRefreshed { .. }
+                | Self::SaveFinished { .. }
+                | Self::DeviceSaveFinished { .. }
+                | Self::RetainedSaveFinished { .. }
+                | Self::PdfPageRendered { .. }
+                | Self::WorkingDiffDue { .. }
+                | Self::WorkingDiffLoaded { .. }
+                | Self::DiskComparisonLoaded { .. }
+                | Self::FindLoaded { .. }
+                | Self::FindReplacementLoaded { .. }
+                | Self::AutoSaveDue { .. }
+                | Self::ReadingDue { .. }
+                | Self::MarkdownDue { .. }
+                | Self::DiagramsRendered { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
