@@ -41,6 +41,7 @@ use std::{
 pub(in crate::host) struct ChatStream {
     pub(in crate::host) handle: Handle,
     pub(super) execution_instance: uuid::Uuid,
+    pub(super) session: crate::chat::Session,
     pub(super) provider: Provider,
     pub(super) recipe: crate::model::LaunchRecipe,
     pub(super) initial_session_id: Option<String>,
@@ -53,16 +54,18 @@ impl ChatStream {
     pub(in crate::host) fn new(
         handle: Handle,
         execution_instance: uuid::Uuid,
-        provider: Provider,
-        recipe: crate::model::LaunchRecipe,
-        initial_session_id: Option<String>,
+        session: crate::chat::Session,
         subscribers: BTreeMap<ClientId, bool>,
         observations: BTreeMap<ClientId, Observation>,
     ) -> Self {
+        let provider = session.launch.provider;
+        let recipe = session.launch.recipe.clone();
+        let initial_session_id = session.launch.session_id.clone();
         let working_directory = recipe.working_directory.clone();
         Self {
             handle,
             execution_instance,
+            session,
             provider,
             recipe,
             initial_session_id,
@@ -82,9 +85,7 @@ impl ChatStream {
         Arc::new(Mutex::new(Self::new(
             handle,
             execution_instance,
-            session.launch.provider,
-            session.launch.recipe.clone(),
-            session.launch.session_id.clone(),
+            session.clone(),
             subscribers,
             observations,
         )))
@@ -282,6 +283,50 @@ impl SharedChatPresentation {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&id)
+    }
+
+    /// Whether `id` is currently hosted under the given native execution
+    /// instance, checked without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn has_execution_instance(
+        &self,
+        id: TerminalId,
+        instance: uuid::Uuid,
+    ) -> bool {
+        let Some(stream) = self.stream(id) else {
+            return false;
+        };
+        stream
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .execution_instance
+            == instance
+    }
+
+    /// Captures the mirrored session and actor handle for a matching native
+    /// execution instance without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn observation_target(
+        &self,
+        id: TerminalId,
+        instance: uuid::Uuid,
+    ) -> Option<(crate::chat::Session, Handle)> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        (guard.execution_instance == instance)
+            .then(|| (guard.session.clone(), guard.handle.clone()))
+    }
+
+    /// Captures a hosted chat's launch and confirmed provider conversation ID
+    /// for transcript lookups without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn transcript_source(
+        &self,
+        id: TerminalId,
+    ) -> Option<(crate::chat::Launch, Option<String>)> {
+        let stream = self.stream(id)?;
+        let guard = stream.lock().unwrap_or_else(|p| p.into_inner());
+        Some((
+            guard.session.launch.clone(),
+            guard.handle.confirmed_session_id(),
+        ))
     }
 
     /// Captures all hosted chat workers for directory projection without
@@ -762,7 +807,9 @@ impl Record {
 
     pub(in crate::host) fn set_launch_session_id(&mut self, session_id: Option<String>) {
         self.session.launch.session_id.clone_from(&session_id);
-        self.stream().initial_session_id = session_id;
+        let mut stream = self.stream();
+        stream.session.launch.session_id.clone_from(&session_id);
+        stream.initial_session_id = session_id;
     }
 
     #[cfg(test)]
@@ -776,6 +823,7 @@ impl Record {
         let mut stream = self.stream();
         stream.handle = self.handle.clone();
         stream.execution_instance = self.execution_instance;
+        stream.session = self.session.clone();
     }
 }
 

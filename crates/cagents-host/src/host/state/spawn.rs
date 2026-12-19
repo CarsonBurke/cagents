@@ -1107,6 +1107,10 @@ pub(super) fn start_terminal_view_owned_reserved(
             .expect("installed original parent");
         record.options = options.clone();
         if execution_recipe.is_some() && record.set_resume_hint(session.resume_hint.as_deref()) {
+            let handle = record.handle.clone();
+            state
+                .presentation
+                .set_resume_hint(terminal_id, &handle, session.resume_hint.clone());
             state.inventory_generation += 1;
         }
         state.publication_pending.insert(

@@ -57,6 +57,13 @@ fn allocate_viewport_epoch(last: &mut u64) -> u64 {
 pub(in crate::host) struct PresentationWorker {
     pub(in crate::host) handle: TerminalHandle,
     pub(super) working_directory: PathBuf,
+    /// Effective launch recipe mirrored from `TerminalRecord::execution_launch`
+    /// so peer presenter lookups never serialize on `HostMutex<HostState>`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) execution_launch: crate::model::LaunchRecipe,
+    /// Latest provider resume hint mirrored from `TerminalRecord::session.resume_hint`
+    /// so transcript source lookups never serialize on `HostMutex<HostState>`.
+    pub(super) resume_hint: Option<String>,
     /// Latest provider-reported conversation title for terminal notifications,
     /// mirrored from `TerminalRecord::conversation_title`.
     pub(in crate::host) conversation_title: Option<String>,
@@ -132,6 +139,8 @@ impl SharedPresentation {
         id: TerminalId,
         handle: TerminalHandle,
         working_directory: PathBuf,
+        execution_launch: crate::model::LaunchRecipe,
+        resume_hint: Option<String>,
         is_console_agent: bool,
     ) {
         self.lock().workers.insert(
@@ -139,6 +148,8 @@ impl SharedPresentation {
             PresentationWorker {
                 handle,
                 working_directory,
+                execution_launch,
+                resume_hint,
                 conversation_title: None,
                 display_title: None,
                 is_console_agent,
@@ -146,6 +157,49 @@ impl SharedPresentation {
                 watermark: 0,
             },
         );
+    }
+
+    pub(in crate::host) fn set_resume_hint(
+        &self,
+        id: TerminalId,
+        expected: &TerminalHandle,
+        hint: Option<String>,
+    ) {
+        let mut inner = self.lock();
+        if let Some(worker) = inner
+            .workers
+            .get_mut(&id)
+            .filter(|worker| worker.handle.same_worker(expected))
+        {
+            worker.resume_hint = hint;
+        }
+    }
+
+    /// Finds the live terminal whose authenticated holder and root process
+    /// match a peer's kernel ancestry without acquiring `HostMutex<HostState>`.
+    #[cfg(target_os = "linux")]
+    pub(in crate::host) fn find_live_by_holder(
+        &self,
+        holder: &crate::daemon::holder_registry::Process,
+        root: &crate::daemon::holder_registry::Process,
+    ) -> Option<(TerminalId, crate::model::LaunchRecipe)> {
+        let inner = self.lock();
+        inner.workers.iter().find_map(|(id, worker)| {
+            let identity = worker.handle.holder_identity()?;
+            (!worker.handle.is_completed() && identity.root == *root && identity.holder == *holder)
+                .then(|| (*id, worker.execution_launch.clone()))
+        })
+    }
+
+    /// Captures a hosted terminal's handle and mirrored resume hint for
+    /// transcript lookups without acquiring `HostMutex<HostState>`.
+    pub(in crate::host) fn transcript_source(
+        &self,
+        id: TerminalId,
+    ) -> Option<(TerminalHandle, Option<String>)> {
+        let inner = self.lock();
+        let worker = inner.workers.get(&id)?;
+        Some((worker.handle.clone(), worker.resume_hint.clone()))
     }
 
     pub(in crate::host) fn set_display_title(
