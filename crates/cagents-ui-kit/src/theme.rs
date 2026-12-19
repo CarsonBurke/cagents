@@ -453,9 +453,12 @@ impl DocumentToneSync {
 /// Watches the desktop shell's light/dark mode configuration so both
 /// `cagents-ui` and `ceditor` receive a normal application message (whose
 /// returned task libcosmic honours) when the system theme flips.
-pub fn watch_system_theme_mode<M: 'static>(
+///
+/// `message` must be a non-capturing closure (zero-sized) because iced's
+/// `Subscription::map` asserts a zero-sized mapper at monomorphization time.
+pub fn watch_system_theme_mode<M: 'static, F: Fn() -> M + Send + Clone + 'static>(
     core: &cosmic::Core,
-    message: fn() -> M,
+    message: F,
 ) -> cosmic::iced::Subscription<M> {
     core.watch_config::<cosmic::cosmic_theme::ThemeMode>(cosmic::cosmic_theme::THEME_MODE_ID)
         .map(move |_| message())
@@ -502,6 +505,12 @@ mod document_tone_tests {
         assert!(sync.mark_stale_for(AppTheme::System));
         assert!(!sync.mark_stale_for(AppTheme::Light));
         assert!(!sync.is_stale());
+    }
+
+    #[test]
+    fn watch_system_theme_mode_monomorphizes_with_non_capturing_closure() {
+        let core = cosmic::Core::default();
+        let _subscription = watch_system_theme_mode(&core, || ());
     }
 }
 
