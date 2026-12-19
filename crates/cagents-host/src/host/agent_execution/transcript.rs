@@ -2125,9 +2125,41 @@ mod tests {
                 placement: std::collections::BTreeMap::new(),
             };
             let exited = add_exited_terminals(&worker_host, &mut listing);
-            let _ = done_tx.send((resolved, conversations, live_source, ceiling_handle, exited));
+            let non_completed = worker_host
+                .chat_presentation()
+                .non_completed_chat(chat_id)
+                .is_some();
+            let owned_handle = worker_host
+                .chat_presentation()
+                .non_completed_handle_for_process(&session_for_worker)
+                .is_some();
+            let completed_instance = worker_host
+                .chat_presentation()
+                .completed_execution_instance_for_process(&session_for_worker)
+                .is_none();
+            let session_present = worker_host.chat_presentation().session(chat_id).is_some();
+            let not_close_only = !worker_host.chat_presentation().is_close_only(chat_id);
+            let other_provider = !worker_host
+                .chat_presentation()
+                .hosts_other_live_native_provider(
+                    chat_id,
+                    &crate::daemon::holder_registry::Process { pid: 1, start: 1 },
+                );
+            let _ = done_tx.send((
+                resolved,
+                conversations,
+                live_source,
+                ceiling_handle,
+                exited,
+                non_completed
+                    && owned_handle
+                    && completed_instance
+                    && session_present
+                    && not_close_only
+                    && other_provider,
+            ));
         });
-        let (resolved, conversations, live_source, ceiling_handle, exited) = done_rx
+        let (resolved, conversations, live_source, ceiling_handle, exited, chat_reads_ok) = done_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("transcript and authority helpers must not block on HostMutex");
         let resolved = resolved.expect("hosted chat source");
@@ -2141,6 +2173,7 @@ mod tests {
         );
         assert!(live_source);
         assert!(ceiling_handle);
+        assert!(chat_reads_ok);
         exited.expect("add_exited_terminals must succeed without HostMutex");
         worker.join().unwrap();
     }

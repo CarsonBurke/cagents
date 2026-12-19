@@ -1721,15 +1721,11 @@ fn hosted_native_provider(
         return false;
     };
     let provider = crate::daemon::holder_registry::Process { pid, start };
-    let state = host.lock().unwrap_or_else(|p| p.into_inner());
-    !state.shutting_down()
-        && state.startup_state() == crate::terminal_ipc::StartupState::Ready
-        && state.chats.values().any(|record| {
-            record.session.id != terminal
-                && record.session.terminal.is_none()
-                && record.session.proof.as_ref() == Some(state.proof())
-                && record.handle.hosts_live_native_provider(&provider)
-        })
+    !host.shutting_down()
+        && host.startup_state() == crate::terminal_ipc::StartupState::Ready
+        && host
+            .chat_presentation()
+            .hosts_other_live_native_provider(terminal, &provider)
 }
 
 fn process_wire_request(
