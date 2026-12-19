@@ -708,7 +708,7 @@ pub(super) fn launch_variable(recipe: &LaunchRecipe, name: &str) -> Option<Strin
         .filter(|value| !value.is_empty())
 }
 
-pub(super) fn claude_launch_homes(
+pub(crate) fn claude_launch_homes(
     recipe: &LaunchRecipe,
 ) -> Option<(Option<std::path::PathBuf>, std::path::PathBuf)> {
     let resolve = |path: std::path::PathBuf| {
@@ -726,6 +726,64 @@ pub(super) fn claude_launch_homes(
         .map(resolve)
         .or_else(|| user_home.as_ref().map(|home| home.join(".claude")))?;
     Some((user_home, root))
+}
+
+/// Every Claude settings file that applies to `recipe` (user, project, local,
+/// primary worktree checkout, and managed policy including `managed-settings.d`
+/// and `CLAUDE_CODE_MANAGED_SETTINGS_PATH`). Returns `Err(())` if an expected
+/// directory (such as `managed-settings.d`) cannot be enumerated.
+#[cfg(feature = "host")]
+pub(crate) fn claude_permission_settings_files(
+    recipe: &LaunchRecipe,
+    session_root: &std::path::Path,
+    bare: bool,
+) -> Result<Vec<std::path::PathBuf>, ()> {
+    use std::io::ErrorKind;
+
+    let mut files = Vec::new();
+    if !bare {
+        files.push(session_root.join("settings.json"));
+        files.push(session_root.join("settings.local.json"));
+        let canonical_cwd = std::fs::canonicalize(&recipe.working_directory).map_err(|_| ())?;
+        if let Some(primary) = claude_local_checkout(&canonical_cwd) {
+            files.push(primary.join(".claude/settings.local.json"));
+        }
+        for directory in canonical_cwd.ancestors() {
+            files.push(directory.join(".claude/settings.json"));
+            files.push(directory.join(".claude/settings.local.json"));
+        }
+    }
+    let managed = super::managed_permission::claude_managed_directory();
+    files.push(managed.join("managed-settings.json"));
+    let drop_in_dir = managed.join("managed-settings.d");
+    match std::fs::read_dir(&drop_in_dir) {
+        Ok(entries) => {
+            let mut drop_ins = Vec::new();
+            for entry in entries {
+                let entry = entry.map_err(|_| ())?;
+                if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                    continue;
+                }
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    drop_ins.push(path);
+                }
+            }
+            drop_ins.sort_unstable();
+            files.extend(drop_ins);
+        }
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+        Err(_) => return Err(()),
+    }
+    if let Some(override_path) = launch_variable(recipe, "CLAUDE_CODE_MANAGED_SETTINGS_PATH") {
+        let candidate = std::path::PathBuf::from(override_path);
+        if candidate.is_absolute() {
+            files.push(candidate);
+        } else {
+            return Err(());
+        }
+    }
+    Ok(files)
 }
 
 pub(super) fn claude_project_setting(

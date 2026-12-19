@@ -201,6 +201,24 @@ impl Authority {
     }
 }
 
+/// One live agent CLI observed in the presenting process's ancestry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PresentedAgent {
+    pub launch: crate::model::LaunchRecipe,
+    /// Kernel `(pid, start_time_ticks)` of this agent process when observed
+    /// from the OS process tree. `None` only in synthetic unit tests.
+    pub process: Option<(i32, u64)>,
+}
+
+impl PresentedAgent {
+    pub fn launch(launch: crate::model::LaunchRecipe) -> Self {
+        Self {
+            launch,
+            process: None,
+        }
+    }
+}
+
 /// What the daemon saw of the process that opened a connection from inside
 /// one of its terminals, read from the kernel's process tree when the
 /// connection opened. Nothing a client sends can set it.
@@ -214,9 +232,10 @@ pub struct Presenter {
     /// The terminal whose first process the presenting process descends
     /// from, without having left its process tree.
     pub terminal: TerminalId,
-    /// The launch of each agent CLI between the presenting process and that
-    /// first process, both included, innermost first.
-    pub agents: Vec<crate::model::LaunchRecipe>,
+    /// The launch and process identity of each agent CLI between the
+    /// presenting process and that first process, both included, innermost
+    /// first.
+    pub agents: Vec<PresentedAgent>,
     /// Whether the final entry in [`Self::agents`] is the terminal's own first
     /// process (whose settings-derived ceiling was snapshotted when cagents
     /// launched it as a provider CLI), rather than a process observed inside a

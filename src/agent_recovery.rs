@@ -565,7 +565,7 @@ pub fn observed_launch_from_hint(hint: &str) -> Option<LaunchRecipe> {
     }
 }
 
-#[cfg(feature = "host")]
+#[cfg(all(feature = "host", any(target_os = "linux", test)))]
 fn bounded_read(path: impl AsRef<Path>, limit: usize) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     fs::File::open(path)
@@ -1075,6 +1075,40 @@ impl ClaudeProcessRecord {
 }
 
 #[cfg(feature = "host")]
+fn read_regular_owned_bounded(path: impl AsRef<Path>, limit: usize) -> Option<Vec<u8>> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(path)
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        // SAFETY: `geteuid` has no preconditions and returns the effective UID.
+        let uid = unsafe { libc::geteuid() };
+        if meta.uid() != uid {
+            return None;
+        }
+        file
+    };
+    #[cfg(not(unix))]
+    let file = {
+        let file = fs::File::open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        file
+    };
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64).read_to_end(&mut bytes).ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+#[cfg(feature = "host")]
 fn read_claude_process_record(
     session_root: &Path,
     pid: i32,
@@ -1083,7 +1117,8 @@ fn read_claude_process_record(
     if !session_root.is_absolute() {
         return None;
     }
-    let record = bounded_read(claude_process_record(session_root, pid), MAX_HINT_BYTES)?;
+    let record =
+        read_regular_owned_bounded(claude_process_record(session_root, pid), MAX_HINT_BYTES)?;
     let record: serde_json::Value = serde_json::from_slice(&record).ok()?;
     let started = record["procStart"]
         .as_str()
@@ -1098,6 +1133,33 @@ fn read_claude_process_record(
             .map(str::to_owned),
         interactive: record["kind"] == "interactive" && record["parkedJobId"].is_null(),
     })
+}
+
+/// Live interactive Claude Code session ID published for `(pid, start)` in
+/// `sessions/<pid>.json`.
+///
+/// - `Some(Some(id))`: record matches `(pid, start)` and names an interactive
+///   session UUID.
+/// - `Some(None)`: record matches `(pid, start)` but is parked or has no
+///   session ID yet — outranks argv, so callers must not fall back to
+///   `--resume`.
+/// - `None`: no record for `(pid, start)` (for example, an older Claude CLI).
+#[cfg(feature = "host")]
+pub(crate) fn claude_live_session_id(
+    session_root: &Path,
+    pid: i32,
+    start: u64,
+) -> Option<Option<String>> {
+    let record = read_claude_process_record(session_root, pid, start)?;
+    Some(record.interactive.then_some(record.id).flatten())
+}
+
+/// Whether `pid` still refers to the same process start time `start`.
+#[cfg(feature = "host")]
+pub(crate) fn process_identity_matches(pid: i32, start: u64) -> bool {
+    ProcessView::native(pid)
+        .identity()
+        .is_some_and(|(_, current)| current == start)
 }
 
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]

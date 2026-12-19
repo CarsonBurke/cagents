@@ -10,6 +10,9 @@
 
 use crate::agent::Provider;
 
+#[cfg(feature = "host")]
+mod claude_live;
+
 /// What an agent may do without anyone approving it, from strictest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tier {
@@ -478,9 +481,9 @@ impl Ceiling {
         }
     }
 
-    /// A provider CLI's mode as its terminal launched it. A person can change
-    /// it in the terminal afterwards, as with Claude's Shift+Tab, which the
-    /// launch does not show.
+    /// A provider CLI's mode as its terminal launched it. For Claude Code
+    /// terminals, [`Self::claude_terminal_live`] refines this with the live
+    /// `permissionMode` recorded in the process's transcript after launch.
     #[cfg(feature = "host")]
     pub fn launched(recipe: &crate::model::LaunchRecipe) -> Self {
         Self::launched_reading(recipe, Settings::Current, ClaudeSettings::Configured)
@@ -920,6 +923,40 @@ impl Ceiling {
                 ))
             };
         };
+        // A Claude terminal that enables interactive bypass switching (or
+        // passes bypass directly alongside an unparsed flag) must be refused
+        // unless the starter may approve everything itself (#7856). Scan raw
+        // arguments before `--` so an unknown CLI flag cannot hide these flags.
+        if provider == Provider::Claude {
+            let mut raw = arguments.iter().map(String::as_str);
+            for argument in raw.by_ref() {
+                if argument == "--" {
+                    break;
+                }
+                let flag = argument.split_once('=').map_or(argument, |(flag, _)| flag);
+                if flag == "--allow-dangerously-skip-permissions" {
+                    return Err(format!(
+                        "{}, {so} it can't start a {} terminal with --allow-dangerously-skip-permissions. Ask the person to start the terminal.",
+                        self.describe("This agent"),
+                        provider.label(),
+                    ));
+                }
+                if flag == "--dangerously-skip-permissions" {
+                    return Err(format!(
+                        "{}, {so} it can't start a terminal running {} in bypassPermissions mode. Start it in a mode within this agent's own, or ask the person to start the terminal.",
+                        self.describe("This agent"),
+                        provider.label(),
+                    ));
+                }
+            }
+            if launched_options(provider, arguments).is_none() {
+                return Err(format!(
+                    "{}, {so} it can't start a {} terminal with options cagents can't confirm. Ask the person to start the terminal.",
+                    self.describe("This agent"),
+                    provider.label(),
+                ));
+            }
+        }
         // Before any cap its account settings set, which can change after the
         // terminal starts.
         let mode = launched_mode(

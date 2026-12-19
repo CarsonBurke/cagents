@@ -1375,3 +1375,97 @@ fn candidate_writes_decline_readmission_once_exit_is_reserved() {
         assert_eq!(error, ProtocolError::daemon_shutdown_committed());
     });
 }
+
+#[test]
+fn person_shell_acts_as_user_for_candidate_writes() {
+    let (temp, host, _repo, worktree) = fixture();
+    install_execution_registry(&host, &temp.path().join("model.sqlite3"));
+    let shell_id = TerminalId::new();
+    let shell = crate::model::LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: worktree,
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let session = crate::model::TerminalSession {
+        owned_codex_listener: None,
+        recovery_origin: None,
+        predecessor: None,
+        id: shell_id,
+        launch: shell.clone(),
+        transcript_path: None,
+        resume_hint: None,
+        continuity: crate::model::TerminalContinuity::RelaunchAvailable {
+            recipe: shell,
+            last_exit: None,
+        },
+    };
+    client::process_request(
+        &host,
+        USER,
+        ClientRequest::Spawn {
+            session,
+            options: crate::terminal_ipc::TerminalSpawnOptions::default(),
+        },
+    )
+    .unwrap();
+    let authority = agent_execution::registry(&host)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .retained_agent_authority(shell_id)
+        .unwrap();
+
+    let mut as_agent = authority.clone();
+    as_agent.presented_by(Arc::new(crate::agent_execution::Presenter {
+        terminal: shell_id,
+        agents: vec![],
+        root_is_agent: false,
+        person: false,
+    }));
+    assert!(matches!(
+        actor(&host, &as_agent).unwrap(),
+        Actor::Session { session, .. } if session == shell_id
+    ));
+
+    let mut mismatched = authority.clone();
+    mismatched.presented_by(Arc::new(crate::agent_execution::Presenter {
+        terminal: TerminalId::new(),
+        agents: vec![],
+        root_is_agent: false,
+        person: true,
+    }));
+    assert!(matches!(
+        actor(&host, &mismatched).unwrap(),
+        Actor::Session { session, .. } if session == shell_id
+    ));
+    assert!(
+        agent_execution::candidates::author(&host, &mismatched)
+            .unwrap()
+            .is_some()
+    );
+
+    let mut as_person = authority;
+    as_person.presented_by(Arc::new(crate::agent_execution::Presenter {
+        terminal: shell_id,
+        agents: vec![],
+        root_is_agent: false,
+        person: true,
+    }));
+    assert!(matches!(actor(&host, &as_person).unwrap(), Actor::User));
+    assert!(
+        agent_execution::candidates::author(&host, &as_person)
+            .unwrap()
+            .is_none(),
+        "a person's own shell must not stamp agent author metadata"
+    );
+
+    let _ = client::process_request(
+        &host,
+        USER,
+        ClientRequest::ShutdownTerminal {
+            terminal_id: shell_id,
+        },
+    );
+}

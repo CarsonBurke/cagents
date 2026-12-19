@@ -30,6 +30,9 @@ pub(in crate::host) fn author(
     let (Origin::Child { parent }, Some(session)) = (origin, session) else {
         return Err("This action needs the authority of a session hosted on this daemon".into());
     };
+    if super::presenter::person_in(authority, session) {
+        return Ok(None);
+    }
     let transcript_item = super::transcript::latest_item(host, session).or_else(|| {
         let handle = host
             .lock()

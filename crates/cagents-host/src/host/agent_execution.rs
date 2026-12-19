@@ -196,37 +196,109 @@ fn session_ceiling(
             // Without the kernel's word on which agent CLIs the caller runs
             // under, a terminal keeps the mode it launched in: a process that
             // left the terminal's process tree may have left a stricter
-            // agent's.
-            let Some(presenter) = presenter.filter(|presenter| presenter.terminal == source.id)
-            else {
-                return Ok(launched);
-            };
-            // What started the terminal: the agent CLI it runs as, the agent
-            // that started it, or the person.
+            // agent's. A direct Claude terminal still follows transcript
+            // tightening (never loosening) so a detached child cannot bypass
+            // a Shift+Tab downgrade, and any agent-started terminal still stays
+            // within its starter's live ceiling.
             let launched_provider =
                 crate::agent::Provider::launched(&source.launch).map(|(provider, _)| provider);
-            let standing = if launched_provider.is_some() {
-                Some(launched)
-            } else {
-                terminal_starter_ceiling(host, source.id, depth)?
+            let claude_root_process = || {
+                host.presentation()
+                    .live_worker_handle(source.id)
+                    .and_then(|handle| {
+                        // Prefer the terminal's actual root process identity
+                        // over a foreground child agent process so a child
+                        // Claude cannot mask a downgraded root Claude.
+                        handle
+                            .holder_identity()
+                            .map(|identity| (identity.root.pid, identity.root.start))
+                            .or_else(|| {
+                                handle
+                                    .cached_agent_process()
+                                    .filter(|process| {
+                                        process.provider == crate::agent::Provider::Claude
+                                    })
+                                    .map(|process| (process.pid, process.start))
+                            })
+                    })
+            };
+            let starter = terminal_starter_ceiling(host, source.id, depth)?;
+            let Some(presenter) = presenter.filter(|presenter| presenter.terminal == source.id)
+            else {
+                let effective = if launched_provider == Some(crate::agent::Provider::Claude) {
+                    Ceiling::claude_terminal_live(
+                        &source.launch,
+                        claude_root_process(),
+                        launched,
+                        false,
+                    )
+                } else {
+                    launched
+                };
+                return Ok(match starter {
+                    Some(starter) => effective.within(starter),
+                    None => effective,
+                });
             };
             let last_agent = presenter.agents.len().checked_sub(1);
+            let root_is_snapshotted_claude = launched_provider
+                == Some(crate::agent::Provider::Claude)
+                && presenter.root_is_agent
+                && last_agent.is_some_and(|last| {
+                    crate::agent::Provider::launched(&presenter.agents[last].launch)
+                        .map(|(provider, _)| provider)
+                        == Some(crate::agent::Provider::Claude)
+                });
+            let standing = if root_is_snapshotted_claude {
+                // The root Claude entry in `presenter.agents` below takes
+                // `launched` as its live baseline so Shift+Tab loosening works
+                // when safe; chaining raw static `launched` here would clamp it.
+                starter
+            } else if launched_provider.is_some() {
+                // Even when the root Claude process is not in `presenter.agents`
+                // (for example, when `terminal_starter_ceiling` inspects a
+                // direct Claude terminal whose foreground process is `bash`),
+                // apply transcript tightening so a Shift+Tab downgrade on the
+                // starter propagates to its children.
+                let root = if launched_provider == Some(crate::agent::Provider::Claude) {
+                    Ceiling::claude_terminal_live(
+                        &source.launch,
+                        claude_root_process(),
+                        launched.clone(),
+                        false,
+                    )
+                } else {
+                    launched.clone()
+                };
+                Some(match starter {
+                    Some(starter) => root.within(starter),
+                    None => root,
+                })
+            } else {
+                starter
+            };
             Ok(standing
                 .into_iter()
-                .chain(presenter.agents.iter().enumerate().map(|(index, launch)| {
+                .chain(presenter.agents.iter().enumerate().map(|(index, agent)| {
                     // Only the terminal's own launched root process (still
                     // running the same provider) is already bounded by
                     // `launched_ceiling` above; any observed shell/child agent
                     // CLI caps settings-derived Claude modes at asking (#7870).
+                    let agent_provider =
+                        crate::agent::Provider::launched(&agent.launch).map(|(p, _)| p);
                     let is_snapshotted_root = presenter.root_is_agent
                         && Some(index) == last_agent
                         && launched_provider.is_some()
-                        && crate::agent::Provider::launched(launch).map(|(provider, _)| provider)
-                            == launched_provider;
-                    if is_snapshotted_root {
-                        Ceiling::terminal(launch, &session)
+                        && agent_provider == launched_provider;
+                    let baseline = if is_snapshotted_root {
+                        launched.clone()
                     } else {
-                        Ceiling::observed_terminal(launch, &session)
+                        Ceiling::observed_terminal(&agent.launch, &session)
+                    };
+                    if agent_provider == Some(crate::agent::Provider::Claude) {
+                        Ceiling::claude_terminal_live(&agent.launch, agent.process, baseline, true)
+                    } else {
+                        baseline
                     }
                 }))
                 .reduce(Ceiling::within)
@@ -285,7 +357,13 @@ fn terminal_starter_ceiling(
                     Some((process, is_root)) => {
                         use crate::model::agent_recovery::{ObservedProgram, observed_program};
                         match observed_program(process.pid, process.start) {
-                            Some(ObservedProgram::Agent(launch)) => (vec![launch], is_root),
+                            Some(ObservedProgram::Agent(launch)) => (
+                                vec![crate::agent_execution::PresentedAgent {
+                                    launch,
+                                    process: Some((process.pid, process.start)),
+                                }],
+                                is_root,
+                            ),
                             Some(ObservedProgram::Other) => (Vec::new(), false),
                             None => return Ceiling::unknown(),
                         }

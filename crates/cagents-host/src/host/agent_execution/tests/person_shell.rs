@@ -4,7 +4,7 @@
 //! inherits that agent's standing rather than asking for everything.
 use super::*;
 use crate::{
-    agent_execution::{Presenter, permission::Tier},
+    agent_execution::{PresentedAgent, Presenter, permission::Tier},
     host::client::process_request,
     model::{
         CardId, CardKind, ChannelId, LaunchRecipe, TerminalContinuity, TerminalId, TerminalSession,
@@ -155,9 +155,9 @@ fn the_persons_shell_acts_for_them_and_an_agents_terminal_inherits_its_standing(
 
     // An agent CLI they started there is held to its own mode, and nested
     // ones to the strictest among them.
-    let under = |terminal, agents| Presenter {
+    let under = |terminal, agents: Vec<LaunchRecipe>| Presenter {
         terminal,
-        agents,
+        agents: agents.into_iter().map(PresentedAgent::launch).collect(),
         root_is_agent: false,
         person: false,
     };
@@ -663,7 +663,7 @@ fn terminal_permission_ceiling_keeps_the_stricter_of_launch_snapshot_and_live_se
         let mut auth = authority(session);
         auth.presented_by(Arc::new(Presenter {
             terminal: session,
-            agents: vec![launch],
+            agents: vec![PresentedAgent::launch(launch)],
             root_is_agent: true,
             person: false,
         }));
@@ -673,7 +673,7 @@ fn terminal_permission_ceiling_keeps_the_stricter_of_launch_snapshot_and_live_se
         let mut auth = authority(session);
         auth.presented_by(Arc::new(Presenter {
             terminal: session,
-            agents,
+            agents: agents.into_iter().map(PresentedAgent::launch).collect(),
             root_is_agent,
             person: false,
         }));
@@ -1084,7 +1084,7 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
         .unwrap();
     observed_auth.presented_by(Arc::new(Presenter {
         terminal: person_shell.id,
-        agents: vec![claude_recipe],
+        agents: vec![PresentedAgent::launch(claude_recipe)],
         root_is_agent: false,
         person: false,
     }));
@@ -1110,4 +1110,230 @@ fn claude_sandbox_enabled_refuses_terminals_and_browsers_even_after_settings_edi
         Authority::default(),
         Operation::Close(accepted.agent.id),
     );
+}
+
+/// #7856: Claude terminals follow live `permissionMode` changes from their
+/// transcript (both direct Claude terminals and Claude CLIs started in a shell),
+/// while an agent-started Claude terminal stays capped at its starter's ceiling
+/// even if its transcript switches to `bypassPermissions`.
+#[cfg(target_os = "linux")]
+#[test]
+fn claude_terminals_follow_live_transcript_mode_and_stay_within_starter_ceiling() {
+    if isolated(
+        "host::agent_execution::tests::person_shell::claude_terminals_follow_live_transcript_mode_and_stay_within_starter_ceiling",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let root = path.parent().unwrap().to_owned();
+    let project = root.join("project");
+    let claude_config = root.join("claude-live-config");
+    let claude_bin = root.join("bin/claude");
+    std::fs::create_dir_all(&claude_config).unwrap();
+    let canonical_project = std::fs::canonicalize(&project).unwrap();
+    let session_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+
+    // Use this test process's real kernel (pid, start) so `process::clock::started_at`
+    // and `process_identity_matches` succeed authentically.
+    let pid = std::process::id() as i32;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    let after_comm = stat.rsplit_once(") ").unwrap().1;
+    let start: u64 = after_comm
+        .split_whitespace()
+        .nth(19)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    // Write `sessions/<pid>.json` binding this process to `session_id`.
+    let sessions_dir = claude_config.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::write(
+        sessions_dir.join(format!("{pid}.json")),
+        serde_json::json!({
+            "pid": pid,
+            "procStart": start.to_string(),
+            "sessionId": session_id,
+            "kind": "interactive",
+            "parkedJobId": null,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Create the exact Claude project history directory for `canonical_project`.
+    let project_key: String = canonical_project
+        .to_string_lossy()
+        .encode_utf16()
+        .map(|unit| {
+            char::from_u32(u32::from(unit))
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .unwrap_or('-')
+        })
+        .collect();
+    let transcript_dir = claude_config.join("projects").join(project_key);
+    std::fs::create_dir_all(&transcript_dir).unwrap();
+    let transcript_path = transcript_dir.join(format!("{session_id}.jsonl"));
+    let write_live_mode = |mode: &str| {
+        let now = jiff::Timestamp::now().to_string();
+        std::fs::write(
+            &transcript_path,
+            format!(
+                "{{\"type\":\"user\",\"sessionId\":\"{session_id}\",\"permissionMode\":\"{mode}\",\"timestamp\":\"{now}\"}}\n"
+            ),
+        )
+        .unwrap();
+    };
+
+    for client in [USER, LEAD] {
+        host.lock().unwrap().register_client(client);
+    }
+    let spawn_as = |client: u64, launch: LaunchRecipe| match process_request(
+        &host,
+        client,
+        ClientRequest::Spawn {
+            session: TerminalSession {
+                owned_codex_listener: None,
+                recovery_origin: None,
+                predecessor: None,
+                id: TerminalId::new(),
+                launch: launch.clone(),
+                transcript_path: None,
+                resume_hint: None,
+                continuity: TerminalContinuity::RelaunchAvailable {
+                    recipe: launch,
+                    last_exit: None,
+                },
+            },
+            options: TerminalSpawnOptions::default(),
+        },
+    ) {
+        Ok((ServerResponse::Spawned { terminal }, _, _)) => terminal.session,
+        other => panic!("unexpected spawn reply {other:?}"),
+    };
+    let authority = |session: TerminalId| {
+        registry(&host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .retained_agent_authority(session)
+            .unwrap()
+    };
+
+    let claude_default = LaunchRecipe {
+        program: claude_bin.to_string_lossy().into_owned(),
+        arguments: vec!["--permission-mode".into(), "default".into()],
+        working_directory: project.clone(),
+        environment: [(
+            "CLAUDE_CONFIG_DIR".into(),
+            claude_config.to_string_lossy().into_owned(),
+        )]
+        .into(),
+        unset_environment: Default::default(),
+    };
+    let shell_recipe = LaunchRecipe {
+        program: "/bin/sh".into(),
+        arguments: vec![],
+        working_directory: project.clone(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+
+    // 1. Direct Claude terminal opened by the person in `default` mode.
+    let direct = spawn_as(USER, claude_default.clone());
+    let mut direct_auth = authority(direct.id);
+    direct_auth.presented_by(Arc::new(Presenter {
+        terminal: direct.id,
+        agents: vec![PresentedAgent {
+            launch: claude_default.clone(),
+            process: Some((pid, start)),
+        }],
+        root_is_agent: true,
+        person: false,
+    }));
+    // No transcript yet: stays at Ask.
+    assert_eq!(
+        caller_ceiling(&host, &direct_auth).unwrap().unwrap().tier(),
+        Tier::Ask
+    );
+    // Person presses Shift+Tab -> bypassPermissions: live ceiling loosens to Full.
+    write_live_mode("bypassPermissions");
+    assert_eq!(
+        caller_ceiling(&host, &direct_auth).unwrap().unwrap().tier(),
+        Tier::Full
+    );
+    // Person presses Shift+Tab -> plan: live ceiling tightens to ReadOnly.
+    write_live_mode("plan");
+    assert_eq!(
+        caller_ceiling(&host, &direct_auth).unwrap().unwrap().tier(),
+        Tier::ReadOnly
+    );
+
+    // 2. Claude CLI started inside a shell the person opened also follows Shift+Tab.
+    let shell = spawn_as(USER, shell_recipe);
+    let mut shell_claude_auth = authority(shell.id);
+    shell_claude_auth.presented_by(Arc::new(Presenter {
+        terminal: shell.id,
+        agents: vec![PresentedAgent {
+            launch: claude_default.clone(),
+            process: Some((pid, start)),
+        }],
+        root_is_agent: false,
+        person: false,
+    }));
+    write_live_mode("bypassPermissions");
+    assert_eq!(
+        caller_ceiling(&host, &shell_claude_auth)
+            .unwrap()
+            .unwrap()
+            .tier(),
+        Tier::Full
+    );
+
+    // 3. A `default` agent spawns a child Claude terminal: even if the child's
+    //    transcript switches to `bypassPermissions`, the starter's `Ask` ceiling
+    //    caps the child at `Ask` so it cannot escalate above its starter.
+    let starter = spawn_as(
+        USER,
+        LaunchRecipe {
+            arguments: vec!["--permission-mode".into(), "default".into()],
+            environment: Default::default(),
+            ..claude_default.clone()
+        },
+    );
+    process_request(
+        &host,
+        LEAD,
+        ClientRequest::Authenticate {
+            authority: authority(starter.id),
+        },
+    )
+    .unwrap();
+    let child_claude = spawn_as(LEAD, claude_default.clone());
+    let mut child_auth = authority(child_claude.id);
+    child_auth.presented_by(Arc::new(Presenter {
+        terminal: child_claude.id,
+        agents: vec![PresentedAgent {
+            launch: claude_default,
+            process: Some((pid, start)),
+        }],
+        root_is_agent: true,
+        person: false,
+    }));
+    write_live_mode("bypassPermissions");
+    assert_eq!(
+        caller_ceiling(&host, &child_auth).unwrap().unwrap().tier(),
+        Tier::Ask,
+        "an agent-started Claude terminal must never exceed its starter's ceiling"
+    );
+
+    for id in [direct.id, shell.id, starter.id, child_claude.id] {
+        let _ = process_request(
+            &host,
+            USER,
+            ClientRequest::ShutdownTerminal { terminal_id: id },
+        );
+    }
 }
