@@ -1378,6 +1378,7 @@ fn editor() -> Editor {
         })),
         preference_generation: 0,
         settings_resets: 0,
+        system_url_opener: cagents_ui_kit::file_manager::SystemUrlOpener::default(),
     }
 }
 
@@ -6931,5 +6932,18 @@ fn copy_image_copies_the_pixels_a_tab_shows() {
     app.notice = None;
     let stale = app.clipboard_copy - 1;
     drop(app.update(Message::ImageEncoded(stale, Ok(png))));
+    assert_eq!(app.notice, None);
+}
+
+#[test]
+fn external_links_route_through_shared_system_url_opener() {
+    let mut app = editor();
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    app.system_url_opener =
+        cagents_ui_kit::file_manager::SystemUrlOpener::Recording(Arc::clone(&opened));
+    let url = cagents_ui_kit::file_manager::Url::parse("https://example.com/pull/42").unwrap();
+    let task = app.open_external_link(url.clone());
+    run_tasks_observing(&mut app, task, |_| {});
+    assert_eq!(*opened.lock().unwrap(), vec![url]);
     assert_eq!(app.notice, None);
 }

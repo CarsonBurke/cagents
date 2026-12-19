@@ -868,6 +868,8 @@ pub struct Editor {
     preference_generation: u64,
     /// How many times this editor has confirmed Reset all.
     settings_resets: u64,
+    /// Hands external URLs to the desktop; tests record them instead.
+    system_url_opener: cagents_ui_kit::file_manager::SystemUrlOpener,
 }
 
 /// One write-ordering lane per preference file ceditor owns.

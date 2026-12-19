@@ -131,6 +131,7 @@ impl Application for Editor {
             })),
             preference_generation: 0,
             settings_resets: 0,
+            system_url_opener: cagents_ui_kit::file_manager::SystemUrlOpener::default(),
         };
         match cagents_ui_kit::notifications_ui::Observer::bind_editor(
             flags.notification_window.clone(),
@@ -799,10 +800,8 @@ impl Application for Editor {
                         }) else {
                             return Task::none();
                         };
-                        let uri = match cagents::document_link::resolve(&source, uri) {
-                            Ok(cagents::document_link::DocumentLink::External(url)) => {
-                                url.to_string()
-                            }
+                        let url = match cagents::document_link::resolve(&source, uri) {
+                            Ok(cagents::document_link::DocumentLink::External(url)) => url,
                             Ok(cagents::document_link::DocumentLink::Local { path, fragment }) => {
                                 self.selection_epoch = self.selection_epoch.wrapping_add(1);
                                 let epoch = self.selection_epoch;
@@ -834,7 +833,7 @@ impl Application for Editor {
                                 return Task::none();
                             }
                         };
-                        return Self::open_external_link(uri);
+                        return self.open_external_link(url);
                     }
                     let find_preferences_changed = matches!(
                         &action,

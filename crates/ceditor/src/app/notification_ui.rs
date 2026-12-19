@@ -131,27 +131,12 @@ impl Editor {
             .filter(|notice| notice.event.target == Target::PullRequest(request.clone()))
             .map(|notice| notice.id)
             .collect::<Vec<_>>();
-        let acknowledge = iced::Task::perform(
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    let socket = cagents::terminal_ipc::daemon_socket_path()
-                        .map_err(|error| error.to_string())?;
-                    let mut client = cagents::control::ControlClient::connect(&socket)
-                        .map_err(|error| error.to_string())?;
-                    for id in ids {
-                        client
-                            .acknowledge_notification(id)
-                            .map_err(|error| error.to_string())?;
-                    }
-                    Ok(())
-                })
-                .await
-                .map_err(|error| error.to_string())
-                .and_then(|result| result)
-            },
-            |result| Message::Notification(Action::Reported(result)),
-        )
-        .map(cosmic::Action::App);
+        let acknowledge = self
+            .notifications
+            .observer
+            .acknowledge(ids)
+            .map(|action| Message::Notification(Action::Focus(action)))
+            .map(cosmic::Action::App);
         Task::batch([
             focus,
             review,
