@@ -54,9 +54,15 @@ fn allocate_viewport_epoch(last: &mut u64) -> u64 {
 
 /// Live terminal presentation handle and retained watermark tracked inside
 /// [`SharedPresentation`].
-pub(super) struct PresentationWorker {
-    pub(super) handle: TerminalHandle,
+pub(in crate::host) struct PresentationWorker {
+    pub(in crate::host) handle: TerminalHandle,
     pub(super) working_directory: PathBuf,
+    /// Latest provider-reported conversation title for terminal notifications,
+    /// mirrored from `TerminalRecord::conversation_title`.
+    pub(in crate::host) conversation_title: Option<String>,
+    /// Whether explicit closure has fenced attention alerts for this worker.
+    /// Lives on the worker record so fence storage follows record lifetime.
+    pub(in crate::host) notification_closed: bool,
     /// Finite presentation revisions outlive disconnected viewports. Hidden
     /// reconnects suppress replay instead of sending their retained revision.
     pub(super) watermark: u64,
@@ -122,9 +128,73 @@ impl SharedPresentation {
             PresentationWorker {
                 handle,
                 working_directory,
+                conversation_title: None,
+                notification_closed: false,
                 watermark: 0,
             },
         );
+    }
+
+    pub(in crate::host) fn terminal_ids(&self) -> Vec<TerminalId> {
+        self.lock().workers.keys().copied().collect()
+    }
+
+    pub(in crate::host) fn has_same_worker(
+        &self,
+        id: TerminalId,
+        expected: &TerminalHandle,
+    ) -> bool {
+        self.lock()
+            .workers
+            .get(&id)
+            .is_some_and(|worker| worker.handle.same_worker(expected))
+    }
+
+    pub(super) fn set_conversation_title(
+        &self,
+        id: TerminalId,
+        expected: &TerminalHandle,
+        title: Option<String>,
+    ) {
+        let mut inner = self.lock();
+        if let Some(worker) = inner
+            .workers
+            .get_mut(&id)
+            .filter(|worker| worker.handle.same_worker(expected))
+        {
+            worker.conversation_title = title;
+        }
+    }
+
+    pub(super) fn mark_notification_closed(&self, id: TerminalId, expected: &TerminalHandle) {
+        let mut inner = self.lock();
+        if let Some(worker) = inner
+            .workers
+            .get_mut(&id)
+            .filter(|worker| worker.handle.same_worker(expected))
+        {
+            worker.notification_closed = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::host) fn is_notification_closed(&self, id: TerminalId) -> bool {
+        self.lock()
+            .workers
+            .get(&id)
+            .is_some_and(|worker| worker.notification_closed)
+    }
+
+    /// Runs `visit` under the presentation lock across all live workers so
+    /// background activity polling and notification reconciliation observe
+    /// worker membership and closure fences without acquiring
+    /// `HostMutex<HostState>`.
+    pub(in crate::host) fn with_workers<R>(
+        &self,
+        visit: impl FnOnce(&BTreeMap<TerminalId, PresentationWorker>) -> R,
+    ) -> R {
+        let inner = self.lock();
+        visit(&inner.workers)
     }
 
     pub(in crate::host) fn working_directory(&self, id: TerminalId) -> Option<PathBuf> {

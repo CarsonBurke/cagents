@@ -3406,13 +3406,7 @@ fn assert_completed_native_confirmation_case(
         !actor.is_completed(),
         "a completed PTY does not authorize stopping its native actor"
     );
-    assert!(
-        !host
-            .lock()
-            .unwrap()
-            .notification_closed
-            .contains(&session.id)
-    );
+    assert!(!host.presentation().is_notification_closed(session.id));
     host.lock()
         .unwrap()
         .chats
@@ -3445,7 +3439,7 @@ fn assert_completed_native_confirmation_case(
     assert!(!host.lock().unwrap().chats.contains_key(&session.id));
     let state = host.lock().unwrap();
     assert!(!state.terminals.contains_key(&session.id));
-    assert!(!state.notification_closed.contains(&session.id));
+    assert!(!state.presentation.is_notification_closed(session.id));
 }
 
 #[test]

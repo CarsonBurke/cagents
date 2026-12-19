@@ -708,8 +708,15 @@ pub(super) fn record_event_from(
                 record.events.retain(|(_, event)| {
                     !matches!(event, WireTerminalEvent::ConversationTitleChanged { .. })
                 });
+                host.presentation()
+                    .set_conversation_title(terminal_id, &record.handle, None);
             } else {
                 record.conversation_title = Some((sequence, title.clone()));
+                host.presentation().set_conversation_title(
+                    terminal_id,
+                    &record.handle,
+                    Some(title.clone()),
+                );
             }
         }
         if let WireTerminalEvent::WorkingDirectoryChanged { path } = &wire_event {

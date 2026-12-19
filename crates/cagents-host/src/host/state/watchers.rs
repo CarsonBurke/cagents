@@ -94,6 +94,14 @@ impl SharedWatchers {
             .cloned()
     }
 
+    pub(in crate::host) fn deliveries_for(&self, clients: &[ClientId]) -> Vec<Arc<DeliveryQueue>> {
+        let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        clients
+            .iter()
+            .filter_map(|client| inner.deliveries.get(client).cloned())
+            .collect()
+    }
+
     pub(in crate::host) fn same_delivery(
         &self,
         client_id: ClientId,
